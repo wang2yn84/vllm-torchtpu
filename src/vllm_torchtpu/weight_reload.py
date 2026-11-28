@@ -1931,6 +1931,22 @@ def _decode_sparse_xor_pair(
     return idx_t, val_i16
 
 
+def _sparse_xor_bucket_len(n: int) -> int:
+    """Rounds ``n`` up to ``{1024, 2^k, 1.5 * 2^k}`` scatter lengths.
+
+    Real per-step deltas give every (layer, chunk) a different nnz. Padding to a
+    small fixed set of lengths keeps TPU ``index_select``/``index_copy`` on a
+    bounded number of compiled shapes (reused across steps) at <= 50% padding.
+    """
+    if n <= 0:
+        return 0
+    if n <= 1024:
+        return 1024
+    p = 1 << (n - 1).bit_length()
+    three_quarter = (p >> 1) + (p >> 2)
+    return three_quarter if n <= three_quarter else p
+
+
 def _enqueue_sparse_xor_tpu(
     param: nn.Parameter,
     idx_t: torch.Tensor,
@@ -1938,8 +1954,15 @@ def _enqueue_sparse_xor_tpu(
     hold_cpu_refs: list[torch.Tensor],
 ) -> bool:
     """Apply an in-place 16-bit sparse XOR scatter to a 2-byte live parameter."""
-    if idx_t.numel() == 0:
+    n = idx_t.numel()
+    if n == 0:
         return False
+    m = _sparse_xor_bucket_len(n)
+    if m > n:
+        # Pad by repeating the last (idx, xor) pair: duplicate writes carry the
+        # identical new value, so the scatter result stays exact and order-free.
+        idx_t = torch.cat([idx_t, idx_t[-1:].expand(m - n)])
+        val_i16 = torch.cat([val_i16, val_i16[-1:].expand(m - n)])
     device = param.device
     hold_cpu_refs.append(idx_t)
     hold_cpu_refs.append(val_i16)

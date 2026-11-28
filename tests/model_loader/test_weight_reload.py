@@ -2177,6 +2177,44 @@ def test_sparse_xor_v1_mid_apply_failure_poisons_step_id_against_retry(tmp_path)
     assert torch.equal(moe.w13_weight, w13_s0)
 
 
+def test_sparse_xor_bucketed_scatter_is_exact_with_duplicate_padding():
+    """Bucketed scatter lengths stay bounded and padded duplicates stay exact."""
+    from vllm_torchtpu.weight_reload import (
+        _enqueue_sparse_xor_tpu,
+        _sparse_xor_bucket_len,
+    )
+
+    assert _sparse_xor_bucket_len(0) == 0
+    assert _sparse_xor_bucket_len(1) == 1024
+    assert _sparse_xor_bucket_len(1024) == 1024
+    assert _sparse_xor_bucket_len(1025) == 1536
+    assert _sparse_xor_bucket_len(1536) == 1536
+    assert _sparse_xor_bucket_len(1537) == 2048
+    lens = {_sparse_xor_bucket_len(n) for n in range(1, 1 << 20, 997)}
+    assert len(lens) <= 2 * 20
+    for n in (1025, 3000, 70_001, 999_999):
+        m = _sparse_xor_bucket_len(n)
+        assert n <= m <= (3 * n) // 2 + 1
+
+    gen = torch.Generator().manual_seed(7)
+    base = torch.randn(64, 97, generator=gen, dtype=torch.bfloat16)
+    target = base.clone()
+    flat_t = target.reshape(-1)
+    pos = torch.randperm(flat_t.numel(), generator=gen)[:1300].sort().values
+    flat_t[pos] = torch.randn(pos.numel(), generator=gen, dtype=torch.bfloat16)
+    xor_i16 = torch.bitwise_xor(
+        base.view(torch.int16).reshape(-1), target.view(torch.int16).reshape(-1)
+    )
+    nz = torch.nonzero(xor_i16, as_tuple=False).reshape(-1)
+    param = torch.nn.Parameter(base.clone(), requires_grad=False)
+    holds: list[torch.Tensor] = []
+    assert _enqueue_sparse_xor_tpu(
+        param, nz.to(torch.int32), xor_i16[nz].contiguous(), holds
+    )
+    assert holds[0].numel() == _sparse_xor_bucket_len(nz.numel())
+    assert torch.equal(param.data, target)
+
+
 
 
 
