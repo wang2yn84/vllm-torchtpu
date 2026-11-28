@@ -64,6 +64,7 @@ import threading
 import time
 from typing import Any
 import warnings
+import zlib
 
 import torch
 import torch.nn as nn
@@ -84,6 +85,9 @@ EXPERT_ORDER_ATTR = "_tpu_expert_order"
 # kernel-layout weights (e.g. from RL trainers like Tunix/TorchTitan).
 TPU_KERNEL_FORMAT_KEY = "vllm_torchtpu_format"
 TPU_KERNEL_FORMAT_V1 = "tpu_kernel_v1"
+SPARSE_XOR_FORMAT_V1 = "sparse_xor_v1"
+STEP_ID_META_KEY = "vllm_torchtpu_step_id"
+BASE_STEP_ID_META_KEY = "vllm_torchtpu_base_step_id"
 
 # Bound peak host staging memory while keeping async H2D DMA saturated.
 # 2 GiB/rank accommodates ~12 full MoE layers of Qwen3-30B-A3B @ TP=8 (~4 syncs
@@ -240,7 +244,10 @@ class MappedSafetensorsReader:
 
     @property
     def is_tpu_kernel_format(self) -> bool:
-        return self.metadata.get(TPU_KERNEL_FORMAT_KEY) == TPU_KERNEL_FORMAT_V1
+        return self.metadata.get(TPU_KERNEL_FORMAT_KEY) in (
+            TPU_KERNEL_FORMAT_V1,
+            SPARSE_XOR_FORMAT_V1,
+        )
 
     def __enter__(self) -> MappedSafetensorsReader:
         root = pathlib.Path(self.weights_dir)
@@ -309,6 +316,17 @@ class MappedSafetensorsReader:
                 count=math.prod(ref.shape),
             )
         return flat.reshape(ref.shape)
+
+    def raw_bytes(self, ref: _TensorRef) -> memoryview:
+        """Return a zero-copy read-only byte memoryview into the shard mmap.
+
+        Callers must release the returned memoryview (e.g. via ``with``) before
+        ``close()`` is called so the underlying ``mmap`` unmaps deterministically.
+        """
+        if ref.nbytes == 0:
+            return memoryview(b"")
+        mm = self._mmaps[ref.file_idx]
+        return memoryview(mm)[ref.offset : ref.offset + ref.nbytes]
 
     def close(self) -> None:
         if not self._mmaps:
@@ -399,18 +417,19 @@ def _is_vocab_parallel_embedding(module: nn.Module) -> bool:
 
 
 def _linear_kind(module: nn.Module) -> str | None:
-    # Match exact standard linear classes only (not MRO subclasses): custom
-    # subclasses such as GdnColumnParallelLinear / GdnInterleavedColumnParallelLinear
-    # inherit from MergedColumnParallelLinear with custom head-group de-interleaving
-    # and Q/K replication in weight_loader, and must route to fallback.
+    # Match exact standard linear classes plus TPU-safe subclasses whose weight
+    # storage and sharding match the standard loader. Custom interleaved/quantized
+    # subclasses (e.g. GdnInterleavedColumnParallelLinear) still route to fallback.
     cls_name = type(module).__name__
     if cls_name == "QKVParallelLinear":
         return "qkv"
+    if cls_name == "GdnColumnParallelLinear":
+        return "gdn_col"
     if cls_name == "MergedColumnParallelLinear":
         return "merged_col"
     if cls_name == "ColumnParallelLinear":
         return "col"
-    if cls_name == "RowParallelLinear":
+    if cls_name in ("RowParallelLinear", "TpuRowParallelLinear"):
         return "row"
     if cls_name == "ReplicatedLinear":
         return "replicated"
@@ -492,6 +511,8 @@ class _LinearTarget:
     router_order: tuple[int, ...] | None = None
     # Whether parent module has derived buffers that must be refreshed on write
     has_derived_buffers: bool = False
+    # For "gdn_col": checkpoint output segment sizes (e.g. [2048, 2048, 4096, 4096])
+    gdn_checkpoint_sizes: tuple[int, ...] = ()
 
 
 @dataclass
@@ -509,6 +530,8 @@ class _VocabEmbedTarget:
     added_end: int
     num_added: int
     org_vocab_size: int
+    tp_rank: int = 0
+    tp_size: int = 1
 
 
 @dataclass
@@ -529,6 +552,7 @@ class _ResolvedCheckpointKey:
     shard_key: Any = None
     global_eid: int | None = None
     is_bias: bool = False
+    chunk_tag: str | None = None
 
 
 def _contiguous_runs(indices: list[int]) -> list[tuple[int, int, int]]:
@@ -768,6 +792,9 @@ class ModelReloadPlan:
         self.exact_map: dict[str, _ResolvedCheckpointKey] = {}
         # Known module prefixes whose weights must go to fallback (e.g. FP8/MLA/GDN)
         self.fallback_prefixes: set[str] = set()
+        # Reverse packed module leaf map (e.g. "in_proj_qkv" -> "in_proj_qkvz")
+        # for accurate touched_prefixes computation on fallback reloads.
+        self.reverse_packed_map: dict[str, set[str]] = {}
         # Parameter ids covered by the fast plan (to avoid duplicate direct mapping)
         self._claimed_param_ids: set[int] = set()
         # Expert shard name mapping per MoE prefix: e.g. {"gate_proj": "w1", ...}
@@ -781,6 +808,9 @@ class ModelReloadPlan:
         }
         # Track param ids so we detect if model parameters were replaced
         self._param_id_signature: tuple[int, ...] = ()
+        # Optional monotonic step id tracked across full/delta reloads for
+        # crash-safe sparse_xor_v1 delta chain validation.
+        self.last_step_id: str | None = None
         self._build()
 
     def is_valid_for(self, model: nn.Module) -> bool:
@@ -870,6 +900,9 @@ class ModelReloadPlan:
 
     def _build(self) -> None:
         packed_map = self._collect_packed_mappings()
+        for packed_leaf, sub_leaves in packed_map.items():
+            for sub in sub_leaves:
+                self.reverse_packed_map.setdefault(sub, set()).add(packed_leaf)
         router_orders = self._collect_router_orders()
         derived_ids = self._collect_derived_buffer_modules()
 
@@ -989,18 +1022,31 @@ class ModelReloadPlan:
                 if weight is None or si is None:
                     self.fallback_prefixes.add(prefix)
                     continue
+                num_org_val = int(si.num_org_elements)
+                org_start_val = int(si.org_vocab_start_index)
+                org_vocab_val = int(module.org_vocab_size)
+                inferred_tp_rank = (
+                    org_start_val // num_org_val if num_org_val > 0 else 0
+                )
+                inferred_tp_size = (
+                    max(1, (org_vocab_val + num_org_val - 1) // num_org_val)
+                    if num_org_val > 0
+                    else 1
+                )
                 vt = _VocabEmbedTarget(
                     prefix=prefix,
                     module=module,
                     weight=weight,
-                    org_start=int(si.org_vocab_start_index),
+                    org_start=org_start_val,
                     org_end=int(si.org_vocab_end_index),
-                    num_org=int(si.num_org_elements),
+                    num_org=num_org_val,
                     num_org_padded=int(si.num_org_elements_padded),
                     added_start=int(si.added_vocab_start_index),
                     added_end=int(si.added_vocab_end_index),
                     num_added=int(si.num_added_elements),
-                    org_vocab_size=int(module.org_vocab_size),
+                    org_vocab_size=org_vocab_val,
+                    tp_rank=int(getattr(module, "tp_rank", inferred_tp_rank)),
+                    tp_size=int(getattr(module, "tp_size", inferred_tp_size)),
                 )
                 self.vocab_targets[prefix] = vt
                 self._claimed_param_ids.add(id(weight))
@@ -1063,7 +1109,8 @@ class ModelReloadPlan:
                 self.fallback_prefixes.add(prefix)
 
         # Pass 2: Register remaining exact-shape parameters (RMSNorm, QK norm,
-        # e_score_correction_bias, etc.) not owned by a fallback prefix.
+        # e_score_correction_bias, etc.) not owned by a fallback prefix and
+        # without a custom sharded weight_loader (e.g. GDN A_log / dt_bias).
         for name, param in self.model.named_parameters():
             if id(param) in self._claimed_param_ids:
                 continue
@@ -1071,6 +1118,10 @@ class ModelReloadPlan:
                 name == fp or name.startswith(fp + ".")
                 for fp in self.fallback_prefixes
             ):
+                continue
+            p_wl = getattr(param, "weight_loader", None)
+            if callable(p_wl) and getattr(p_wl, "__name__", "") != "default_weight_loader":
+                self.fallback_prefixes.add(name)
                 continue
             dt = _DirectCopyTarget(
                 name=name,
@@ -1128,6 +1179,63 @@ class ModelReloadPlan:
                 if lt.bias is not None:
                     self.exact_map[f"{p_dot}{sub}.bias"] = _ResolvedCheckpointKey(
                         kind="linear_bias", target=lt, shard_key=sid, is_bias=True
+                    )
+            return True
+
+        if lt.kind == "gdn_col":
+            ckpt_sizes = [int(x) for x in getattr(module, "checkpoint_sizes", ())]
+            rep_factors = [int(x) for x in getattr(module, "replication_factors", ())]
+            part_sizes = [int(x) for x in getattr(module, "output_partition_sizes", ())]
+            if (
+                not ckpt_sizes
+                or len(ckpt_sizes) != len(rep_factors)
+                or len(ckpt_sizes) != len(part_sizes)
+            ):
+                return False
+            off = 0
+            keys = []
+            for idx, (full_sz, rep, loc_sz) in enumerate(
+                zip(ckpt_sizes, rep_factors, part_sizes)
+            ):
+                if rep <= 0 or loc_sz <= 0 or full_sz % loc_sz != 0:
+                    return False
+                src_rank = lt.tp_rank // rep
+                if (src_rank + 1) * loc_sz > full_sz:
+                    return False
+                lt.shards[idx] = (off, loc_sz, src_rank * loc_sz, loc_sz)
+                off += loc_sz
+                keys.append(idx)
+            lt.all_shard_keys = tuple(keys)
+            lt.gdn_checkpoint_sizes = tuple(ckpt_sizes)
+            sub_names = packed_map.get(leaf, [])
+            if len(sub_names) == len(ckpt_sizes):
+                for sub, idx in zip(sub_names, keys):
+                    self.exact_map[f"{p_dot}{sub}.weight"] = _ResolvedCheckpointKey(
+                        kind="linear", target=lt, shard_key=idx, is_bias=False
+                    )
+                    if lt.bias is not None:
+                        self.exact_map[f"{p_dot}{sub}.bias"] = _ResolvedCheckpointKey(
+                            kind="linear_bias", target=lt, shard_key=idx, is_bias=True
+                        )
+            elif (
+                len(sub_names) == 2
+                and len(ckpt_sizes) == 4
+                and sub_names[0].endswith("qkv")
+            ):
+                # Qwen3.5 GDN in_proj_qkvz: in_proj_qkv packs (Q, K, V) = (0, 1, 2),
+                # in_proj_z packs Z = 3.
+                self.exact_map[f"{p_dot}{sub_names[0]}.weight"] = _ResolvedCheckpointKey(
+                    kind="linear", target=lt, shard_key=(0, 1, 2), is_bias=False
+                )
+                self.exact_map[f"{p_dot}{sub_names[1]}.weight"] = _ResolvedCheckpointKey(
+                    kind="linear", target=lt, shard_key=3, is_bias=False
+                )
+                if lt.bias is not None:
+                    self.exact_map[f"{p_dot}{sub_names[0]}.bias"] = _ResolvedCheckpointKey(
+                        kind="linear_bias", target=lt, shard_key=(0, 1, 2), is_bias=True
+                    )
+                    self.exact_map[f"{p_dot}{sub_names[1]}.bias"] = _ResolvedCheckpointKey(
+                        kind="linear_bias", target=lt, shard_key=3, is_bias=True
                     )
             return True
 
@@ -1251,6 +1359,7 @@ class ModelReloadPlan:
                 return None
             return hit
         # Per-expert MoE pattern: "<moe_prefix>.<eid>.<proj>.<weight|bias>"
+        # or chunked fused MoE pattern: "<moe_prefix>.<w13_tpu_kn|w2_tpu_kn|expert_ids|gate_up_proj|down_proj>.c<k>"
         marker = ".experts."
         idx = norm_name.find(marker)
         if idx >= 0:
@@ -1271,6 +1380,58 @@ class ModelReloadPlan:
                             global_eid=eid,
                             is_bias=(attr == "bias"),
                         )
+                elif len(parts) == 2 and parts[1].startswith("c") and parts[1][1:].isdigit():
+                    chunk_map = {
+                        "w13_tpu_kn": "kernel_w13",
+                        "w2_tpu_kn": "kernel_w2",
+                        "expert_ids": "expert_ids",
+                        "gate_up_proj": "fused_w13",
+                        "down_proj": "fused_w2",
+                    }
+                    skey = chunk_map.get(parts[0])
+                    if skey is not None:
+                        return _ResolvedCheckpointKey(
+                            kind="moe_fused",
+                            target=moe,
+                            shard_key=skey,
+                            chunk_tag=parts[1],
+                        )
+                    xor_map = {
+                        "w13_xor_idx_z": ("w13", "idx_z"),
+                        "w13_xor_val_z": ("w13", "val_z"),
+                        "w2_xor_idx_z": ("w2", "idx_z"),
+                        "w2_xor_val_z": ("w2", "val_z"),
+                        "w13_xor_idx": ("w13", "idx"),
+                        "w13_xor_val": ("w13", "val"),
+                        "w2_xor_idx": ("w2", "idx"),
+                        "w2_xor_val": ("w2", "val"),
+                    }
+                    xkey = xor_map.get(parts[0])
+                    if xkey is not None:
+                        return _ResolvedCheckpointKey(
+                            kind="moe_sparse_xor",
+                            target=moe,
+                            shard_key=xkey,
+                            chunk_tag=parts[1],
+                        )
+        # Per-rank sparse XOR on vocab embeddings/lm_head: "<vocab_prefix>.xor_<idx|val>[_z].r<rank>"
+        for v_sfx, v_kind in (
+            (".xor_idx_z.r", "idx_z"),
+            (".xor_val_z.r", "val_z"),
+            (".xor_idx.r", "idx"),
+            (".xor_val.r", "val"),
+        ):
+            v_pos = norm_name.rfind(v_sfx)
+            if v_pos > 0:
+                v_pfx = norm_name[:v_pos]
+                r_str = norm_name[v_pos + len(v_sfx) :]
+                if r_str.isdigit() and v_pfx in self.vocab_targets:
+                    return _ResolvedCheckpointKey(
+                        kind="vocab_sparse_xor",
+                        target=self.vocab_targets[v_pfx],
+                        shard_key=v_kind,
+                        chunk_tag=f"r{r_str}",
+                    )
         return None
 
 
@@ -1297,6 +1458,18 @@ def _apply_linear_target(
     w_dtype = lt.weight.dtype
 
     if weight_shards:
+        if lt.gdn_checkpoint_sizes and any(isinstance(k, tuple) for k in weight_shards):
+            expanded_w: dict[Any, torch.Tensor] = {}
+            for sid, src in weight_shards.items():
+                if isinstance(sid, tuple):
+                    off = 0
+                    for sub_id in sid:
+                        sz = lt.gdn_checkpoint_sizes[sub_id]
+                        expanded_w[sub_id] = src.narrow(0, off, sz)
+                        off += sz
+                else:
+                    expanded_w[sid] = src
+            weight_shards = expanded_w
         if None in weight_shards:
             # Whole (or pre-fused) weight matrix arrived under module's own name.
             src = weight_shards[None]
@@ -1308,7 +1481,7 @@ def _apply_linear_target(
                 loc_in = lt.weight.shape[0] if lt.is_flipped else lt.weight.shape[1]
                 if lt.tp_size > 1 and src.shape[1] != loc_in:
                     src = src.narrow(1, lt.tp_rank * loc_in, loc_in)
-            elif lt.kind in ("qkv", "merged_col"):
+            elif lt.kind in ("qkv", "merged_col", "gdn_col"):
                 # Pre-fused checkpoint [N_full, K] -> split per shard & reassemble.
                 parts = []
                 cur = 0
@@ -1325,6 +1498,8 @@ def _apply_linear_target(
                                 lt.module.total_num_kv_heads
                                 * getattr(lt.module, "v_head_size", lt.module.head_size)
                             )
+                    elif lt.kind == "gdn_col":
+                        full_sz = int(lt.gdn_checkpoint_sizes[sid])
                     else:
                         full_sz = int(lt.module.output_sizes[sid])
                     sub = src.narrow(0, cur, full_sz)
@@ -1532,6 +1707,14 @@ def _prepare_fused_moe_cpu(
                 staged = local_src
                 if staged.dtype != param.dtype or not staged.is_contiguous():
                     staged = staged.to(dtype=param.dtype).contiguous()
+                if (
+                    moe.pad_size == 0
+                    and len(local_slots) == e_loc
+                    and local_slots[0] == 0
+                    and local_slots[-1] == e_loc - 1
+                    and tuple(staged.shape) == tuple(param.shape)
+                ):
+                    return "kernel_exact_w13", staged, local_slots
             return "kernel_w13", staged, local_slots
         else:
             if tp_size > 1 and local_src.shape[1] != i_tp:
@@ -1541,6 +1724,14 @@ def _prepare_fused_moe_cpu(
                 staged = local_src
                 if staged.dtype != param.dtype or not staged.is_contiguous():
                     staged = staged.to(dtype=param.dtype).contiguous()
+                if (
+                    moe.pad_size == 0
+                    and len(local_slots) == e_loc
+                    and local_slots[0] == 0
+                    and local_slots[-1] == e_loc - 1
+                    and tuple(staged.shape) == tuple(param.shape)
+                ):
+                    return "kernel_exact_w2", staged, local_slots
             return "kernel_w2", staged, local_slots
 
     local_src, local_slots = _select_local_experts_3d(
@@ -1655,6 +1846,114 @@ def _apply_fused_moe_tensor(
         expert_ids=expert_ids,
     )
     return _enqueue_fused_moe_tpu(moe, prepared, hold_cpu_refs)
+
+
+def _decode_sparse_xor_pair(
+    reader: MappedSafetensorsReader,
+    idx_ref: _TensorRef,
+    val_ref: _TensorRef,
+    *,
+    idx_compressed: bool,
+    val_compressed: bool,
+    n_elem: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode and validate one ``sparse_xor_v1`` ``(idx, xor_val)`` pair on CPU.
+
+    Returns contiguous ``(idx_t, val_i16)`` tensors. When ``n_elem < 2**31``,
+    ``idx_t`` is kept as ``int32`` to halve H2D PCIe bandwidth and widened to
+    ``int64`` on TPU right before ``index_select``/``index_copy``.
+    """
+    use_i32_h2d = n_elem < (1 << 31)
+    if idx_compressed:
+        if idx_ref.nbytes == 0:
+            return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int16)
+        with reader.raw_bytes(idx_ref) as mv:
+            raw_idx = zlib.decompress(mv)
+        if not raw_idx:
+            return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int16)
+        if len(raw_idx) % 4 != 0:
+            raise ValueError(
+                f"Corrupt sparse_xor_v1 idx payload length {len(raw_idx)} "
+                f"for {idx_ref.name!r}."
+            )
+        if use_i32_h2d:
+            idx_t = torch.frombuffer(bytearray(raw_idx), dtype=torch.int32)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                idx_t = torch.frombuffer(raw_idx, dtype=torch.int32).to(torch.int64) & 0xFFFFFFFF
+    else:
+        idx_view = reader.view(idx_ref).reshape(-1)
+        if idx_view.numel() == 0:
+            return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int16)
+        if use_i32_h2d and idx_view.dtype == torch.int32:
+            idx_t = idx_view.contiguous()
+        elif use_i32_h2d:
+            idx_t = idx_view.to(torch.int32).contiguous()
+        else:
+            idx_t = idx_view.to(torch.int64).contiguous()
+
+    nnz = int(idx_t.numel())
+    if val_compressed:
+        if val_ref.nbytes == 0:
+            raw_val = b""
+        else:
+            with reader.raw_bytes(val_ref) as mv:
+                raw_val = zlib.decompress(mv)
+        if len(raw_val) != nnz * 2:
+            raise ValueError(
+                f"sparse_xor_v1 val byte length {len(raw_val)} != 2 * nnz "
+                f"({nnz * 2}) for {val_ref.name!r}."
+            )
+        val_i16 = torch.frombuffer(bytearray(raw_val), dtype=torch.int16)
+    else:
+        val_view = reader.view(val_ref).reshape(-1)
+        if val_view.element_size() != 2:
+            raise ValueError(
+                f"sparse_xor_v1 val tensor {val_ref.name!r} must have 2-byte "
+                f"elements, got {val_view.dtype}."
+            )
+        if int(val_view.numel()) != nnz:
+            raise ValueError(
+                f"sparse_xor_v1 val len {int(val_view.numel())} != idx len {nnz} "
+                f"for {val_ref.name!r}."
+            )
+        val_i16 = val_view.view(torch.int16).contiguous()
+
+    if nnz > 0:
+        lo = int(idx_t.min())
+        hi = int(idx_t.max())
+        if lo < 0 or hi >= n_elem:
+            raise ValueError(
+                f"sparse_xor_v1 index range [{lo}, {hi}] out of bounds for "
+                f"numel={n_elem} ({idx_ref.name!r})."
+            )
+    return idx_t, val_i16
+
+
+def _enqueue_sparse_xor_tpu(
+    param: nn.Parameter,
+    idx_t: torch.Tensor,
+    val_i16: torch.Tensor,
+    hold_cpu_refs: list[torch.Tensor],
+) -> bool:
+    """Apply an in-place 16-bit sparse XOR scatter to a 2-byte live parameter."""
+    if idx_t.numel() == 0:
+        return False
+    device = param.device
+    hold_cpu_refs.append(idx_t)
+    hold_cpu_refs.append(val_i16)
+    idx_d = idx_t.to(device, non_blocking=True)
+    if idx_d.dtype != torch.int64:
+        idx_d = idx_d.to(torch.int64)
+    val_d = val_i16.to(device, non_blocking=True)
+    flat_i16 = param.data.view(torch.int16).reshape(-1)
+    new_vals = torch.bitwise_xor(flat_i16.index_select(0, idx_d), val_d)
+    updated = flat_i16.index_copy(0, idx_d, new_vals)
+    param.data.copy_(
+        updated.reshape(param.shape).view(param.dtype), non_blocking=True
+    )
+    return True
 
 
 def _select_local_experts_3d(
@@ -1851,21 +2150,41 @@ def _invoke_guarded_inplace_reload(
                 mod.register_buffer(bname, buf, persistent=False)
 
 
+def _expand_touched_prefixes(
+    norm_names: Iterable[str],
+    reverse_packed_map: Mapping[str, set[str]] | None = None,
+) -> set[str]:
+    """Compute live module prefixes touched by normalized fallback tensor names."""
+    touched: set[str] = set()
+    for name in norm_names:
+        if "." not in name:
+            continue
+        mod_pfx = name.rpartition(".")[0]
+        touched.add(mod_pfx)
+        if reverse_packed_map:
+            parent, sep, leaf = mod_pfx.rpartition(".")
+            for packed_leaf in reverse_packed_map.get(leaf, ()):
+                touched.add(f"{parent}{sep}{packed_leaf}" if sep else packed_leaf)
+    return touched
+
+
 def _run_fallback_weights(
     vllm_config: Any,
     model: nn.Module,
     fallback_weights: list[tuple[str, torch.Tensor]],
     *,
     is_checkpoint_format: bool,
+    touched_prefixes: set[str] | None = None,
 ) -> None:
     """Safely reload quantized/custom weights via per-module reset + stock reload."""
     if not fallback_weights:
         return
     # Identify ONLY the modules touched by fallback_weights so we never wipe
     # _tpu_weight_flipped or _tpu_online_fp8_processed on untouched modules.
-    touched_prefixes = {
-        name.rpartition(".")[0] for name, _ in fallback_weights if "." in name
-    }
+    if touched_prefixes is None:
+        touched_prefixes = {
+            name.rpartition(".")[0] for name, _ in fallback_weights if "." in name
+        }
     _invoke_guarded_inplace_reload(
         vllm_config,
         model,
@@ -1890,14 +2209,20 @@ def _refresh_derived_buffers(
         ):
             continue
         # GDN conv1d requires fresh_buffer backing to avoid tt_jit_as_strided.
+        # Refresh only when conv1d itself was updated (not unrelated GDN linears).
         conv1d = getattr(mod, "conv1d", None)
         mod_cls = type(mod).__name__
         if conv1d is not None and ("GatedDeltaNet" in mod_cls or "Gdn" in mod_cls):
-            w = getattr(conv1d, "weight", None)
-            if w is not None:
-                if fresh_buffer_fn is None:
-                    from vllm_torchtpu.utils import fresh_buffer as fresh_buffer_fn
-                w.data = fresh_buffer_fn(w)
+            conv1d_pfx = f"{mod_name}.conv1d" if mod_name else "conv1d"
+            if any(
+                dp == conv1d_pfx or dp.startswith(conv1d_pfx + ".")
+                for dp in dirty_prefixes
+            ):
+                w = getattr(conv1d, "weight", None)
+                if w is not None:
+                    if fresh_buffer_fn is None:
+                        from vllm_torchtpu.utils import fresh_buffer as fresh_buffer_fn
+                    w.data = fresh_buffer_fn(w)
 
 
 def _infer_model_device(model: nn.Module) -> torch.device:
@@ -1921,6 +2246,20 @@ def _reload_from_mapped_reader(
     stats.is_kernel_format = effective_kernel_fmt
     device = _infer_model_device(model)
     budget = max(1, window_bytes)
+    base_step_id = reader.metadata.get(BASE_STEP_ID_META_KEY)
+    step_id = reader.metadata.get(STEP_ID_META_KEY)
+    if base_step_id is not None and plan.last_step_id != base_step_id:
+        raise ValueError(
+            f"Delta reload base_step_id mismatch: checkpoint requires "
+            f"{base_step_id!r}, live model is at {plan.last_step_id!r}. "
+            "Perform a full keyframe reload to re-establish baseline."
+        )
+
+    def _commit_step_id() -> None:
+        if step_id is not None:
+            plan.last_step_id = step_id
+        elif base_step_id is None:
+            plan.last_step_id = None
 
     # Pure pre-sharded kernel-format directory (is_checkpoint_format=False):
     # copy exact-shape live parameters directly with non_blocking=True + 1 sync!
@@ -2005,6 +2344,7 @@ def _reload_from_mapped_reader(
             stats.t_sync_s += time.perf_counter() - t_s0
             hold_refs.clear()
         _refresh_derived_buffers(model, dirty_pfxs)
+        _commit_step_id()
         return
 
     # Group tensor refs by target in O(N) without touching tensor data yet!
@@ -2012,13 +2352,18 @@ def _reload_from_mapped_reader(
     moe_w2_refs: dict[str, dict[int, _TensorRef]] = {}
     moe_w13_b_refs: dict[str, dict[int, list[_TensorRef | None]]] = {}
     moe_w2_b_refs: dict[str, dict[int, _TensorRef]] = {}
-    moe_fused_refs: list[tuple[_MoETarget, str, _TensorRef]] = []
-    moe_fused_expert_ids_refs: dict[str, _TensorRef] = {}
+    moe_fused_refs: list[tuple[_MoETarget, str, str | None, _TensorRef]] = []
+    moe_fused_expert_ids_refs: dict[tuple[int, str, str | None], _TensorRef] = {}
+    moe_fused_expert_ids_by_tag: dict[tuple[str, str | None], _TensorRef] = {}
+    moe_xor_groups: dict[tuple[str, str | None, str], dict[str, _TensorRef]] = {}
+    moe_xor_targets: dict[tuple[str, str | None, str], _MoETarget] = {}
     linear_w_refs: dict[str, dict[Any, _TensorRef]] = {}
     linear_b_refs: dict[str, dict[Any, _TensorRef]] = {}
     vocab_refs: list[tuple[_VocabEmbedTarget, _TensorRef]] = []
-    direct_refs: list[tuple[_DirectCopyTarget, _TensorRef]] = []
-    fallback_refs: list[tuple[str, _TensorRef]] = []
+    vocab_xor_groups: dict[tuple[str, str], dict[str, _TensorRef]] = {}
+    vocab_xor_targets: dict[str, _VocabEmbedTarget] = {}
+    direct_refs: list[tuple[_DirectCopyTarget, str, str, _TensorRef]] = []
+    fallback_refs: list[tuple[str, str, _TensorRef]] = []
 
     for ref in reader.entries:
         norm_res = plan.normalize_name_and_shard(
@@ -2029,7 +2374,7 @@ def _reload_from_mapped_reader(
         fb_name, norm, mapped_sid = norm_res
         resolved = plan.resolve(norm, mapped_shard_id=mapped_sid)
         if resolved is None:
-            fallback_refs.append((fb_name, ref))
+            fallback_refs.append((fb_name, norm, ref))
             continue
         if resolved.kind == "moe_expert":
             moe: _MoETarget = resolved.target
@@ -2065,9 +2410,21 @@ def _reload_from_mapped_reader(
         elif resolved.kind == "moe_fused":
             stats.n_fast_tensors += 1
             if resolved.shard_key == "expert_ids":
-                moe_fused_expert_ids_refs[resolved.target.prefix] = ref
+                moe_fused_expert_ids_refs[
+                    (ref.file_idx, resolved.target.prefix, resolved.chunk_tag)
+                ] = ref
+                moe_fused_expert_ids_by_tag[
+                    (resolved.target.prefix, resolved.chunk_tag)
+                ] = ref
             else:
-                moe_fused_refs.append((resolved.target, resolved.shard_key, ref))
+                moe_fused_refs.append(
+                    (resolved.target, resolved.shard_key, resolved.chunk_tag, ref)
+                )
+        elif resolved.kind == "moe_sparse_xor":
+            which, sub_kind = resolved.shard_key
+            gkey = (resolved.target.prefix, resolved.chunk_tag, which)
+            moe_xor_groups.setdefault(gkey, {})[sub_kind] = ref
+            moe_xor_targets[gkey] = resolved.target
         elif resolved.kind == "linear":
             stats.n_fast_tensors += 1
             linear_w_refs.setdefault(resolved.target.prefix, {})[
@@ -2081,9 +2438,119 @@ def _reload_from_mapped_reader(
         elif resolved.kind == "vocab":
             stats.n_fast_tensors += 1
             vocab_refs.append((resolved.target, ref))
+        elif resolved.kind == "vocab_sparse_xor":
+            assert resolved.chunk_tag is not None
+            vkey = (resolved.target.prefix, resolved.chunk_tag)
+            vocab_xor_groups.setdefault(vkey, {})[resolved.shard_key] = ref
+            vocab_xor_targets[resolved.target.prefix] = resolved.target
         elif resolved.kind == "direct":
             stats.n_fast_tensors += 1
-            direct_refs.append((resolved.target, ref))
+            direct_refs.append((resolved.target, fb_name, norm, ref))
+
+    # Pre-resolve expert_ids and validate sparse_xor_v1 contracts atomically
+    # BEFORE mutating any parameter so mismatched/malformed deltas leave live
+    # weights untouched.
+    fused_eids_by_file: dict[tuple[int, str, str | None], list[int]] = {
+        k: [int(x) for x in reader.view(eref).tolist()]
+        for k, eref in moe_fused_expert_ids_refs.items()
+    }
+    fused_eids_by_tag: dict[tuple[str, str | None], list[int]] = {
+        k: [int(x) for x in reader.view(eref).tolist()]
+        for k, eref in moe_fused_expert_ids_by_tag.items()
+    }
+
+    def _lookup_eids(
+        moe_i: _MoETarget, ctag: str | None, ref_i: _TensorRef
+    ) -> list[int] | None:
+        eids = fused_eids_by_file.get((ref_i.file_idx, moe_i.prefix, ctag))
+        if eids is not None:
+            return eids
+        eids = fused_eids_by_tag.get((moe_i.prefix, ctag))
+        if eids is not None or ctag is None:
+            return eids
+        return fused_eids_by_file.get((ref_i.file_idx, moe_i.prefix, None))
+
+    local_moe_xor_items: list[
+        tuple[_MoETarget, nn.Parameter, _TensorRef, _TensorRef, bool, bool]
+    ] = []
+    for (pfx, ctag, which), ref_map in sorted(moe_xor_groups.items()):
+        moe_i = moe_xor_targets[(pfx, ctag, which)]
+        sample_ref = next(iter(ref_map.values()))
+        eids_i = _lookup_eids(moe_i, ctag, sample_ref)
+        if eids_i is not None and not any(
+            int(e) in moe_i.global_to_local for e in eids_i
+        ):
+            stats.n_skipped_nonlocal += len(ref_map)
+            continue
+        idx_ref = ref_map.get("idx_z") or ref_map.get("idx")
+        val_ref = ref_map.get("val_z") or ref_map.get("val")
+        if idx_ref is None or val_ref is None:
+            raise ValueError(
+                f"Incomplete sparse_xor_v1 pair for {pfx}.{which}.{ctag}: "
+                f"keys={sorted(ref_map)}"
+            )
+        param_i = moe_i.w13_weight if which == "w13" else moe_i.w2_weight
+        if param_i.element_size() != 2:
+            raise ValueError(
+                f"sparse_xor_v1 requires 2-byte MoE weight, got {param_i.dtype} "
+                f"for {pfx}.{which}."
+            )
+        if moe_i.pad_size != 0:
+            raise ValueError(
+                f"sparse_xor_v1 requires pad_size==0 for {pfx}, got {moe_i.pad_size}."
+            )
+        if eids_i is not None:
+            expected_slots = [[i] for i in range(moe_i.local_num_experts)]
+            actual_slots = [moe_i.global_to_local.get(int(e)) for e in eids_i]
+            if (
+                len(eids_i) != moe_i.local_num_experts
+                or actual_slots != expected_slots
+            ):
+                raise ValueError(
+                    f"sparse_xor_v1 expert_ids layout mismatch for {pfx}.{ctag}; "
+                    "perform a full keyframe reload."
+                )
+        elif not _is_identity_expert_map(moe_i):
+            raise ValueError(
+                f"sparse_xor_v1 missing expert_ids for non-identity MoE map {pfx}."
+            )
+        stats.n_fast_tensors += 2
+        local_moe_xor_items.append(
+            (
+                moe_i,
+                param_i,
+                idx_ref,
+                val_ref,
+                "idx_z" in ref_map,
+                "val_z" in ref_map,
+            )
+        )
+
+    local_vocab_xor_items: list[
+        tuple[_VocabEmbedTarget, _TensorRef, _TensorRef, bool, bool]
+    ] = []
+    for (pfx, ctag), ref_map in sorted(vocab_xor_groups.items()):
+        vt_i = vocab_xor_targets[pfx]
+        rank_k = int(ctag[1:])
+        if rank_k != vt_i.tp_rank:
+            stats.n_skipped_nonlocal += len(ref_map)
+            continue
+        idx_ref = ref_map.get("idx_z") or ref_map.get("idx")
+        val_ref = ref_map.get("val_z") or ref_map.get("val")
+        if idx_ref is None or val_ref is None:
+            raise ValueError(
+                f"Incomplete sparse_xor_v1 vocab pair for {pfx}.{ctag}: "
+                f"keys={sorted(ref_map)}"
+            )
+        if vt_i.weight.element_size() != 2:
+            raise ValueError(
+                f"sparse_xor_v1 requires 2-byte vocab weight, got "
+                f"{vt_i.weight.dtype} for {pfx}."
+            )
+        stats.n_fast_tensors += 2
+        local_vocab_xor_items.append(
+            (vt_i, idx_ref, val_ref, "idx_z" in ref_map, "val_z" in ref_map)
+        )
 
     dirty_prefixes: set[str] = set()
     dirty_moe_layers: set[str] = set()
@@ -2198,18 +2665,34 @@ def _reload_from_mapped_reader(
 
     # 2. Fused 3D MoE tensors (HF 3D or pre-transposed TPU kernel format)
     # Parallelize CPU TP-slicing across `_get_gather_pool()` + double-buffer windows!
+    dirty_fused_slots: dict[str, set[int]] = {}
     if moe_fused_refs:
         pool = _get_gather_pool()
-        fused_eids: dict[str, list[int]] = {
-            pfx: [int(x) for x in reader.view(eref).tolist()]
-            for pfx, eref in moe_fused_expert_ids_refs.items()
-        }
+
+        # Pre-filter non-local chunks BEFORE staging/windowing so EP=8 ranks
+        # skip 7/8 of chunks in O(1) without ever touching their tensor bytes!
+        local_fused_refs: list[
+            tuple[_MoETarget, str, str | None, _TensorRef, list[int] | None]
+        ] = []
+        for moe_i, skey_i, ctag_i, ref_i in moe_fused_refs:
+            eids_i = _lookup_eids(moe_i, ctag_i, ref_i)
+            if eids_i is not None and not any(
+                int(e) in moe_i.global_to_local for e in eids_i
+            ):
+                stats.n_skipped_nonlocal += 1
+                continue
+            local_fused_refs.append((moe_i, skey_i, ctag_i, ref_i, eids_i))
+
         budget = max(1, window_bytes)
-        f_windows: list[list[tuple[_MoETarget, str, _TensorRef]]] = []
-        cur_fw: list[tuple[_MoETarget, str, _TensorRef]] = []
+        f_windows: list[
+            list[tuple[_MoETarget, str, str | None, _TensorRef, list[int] | None]]
+        ] = []
+        cur_fw: list[
+            tuple[_MoETarget, str, str | None, _TensorRef, list[int] | None]
+        ] = []
         cur_fb = 0
-        for item in moe_fused_refs:
-            moe_i, skey_i, ref_i = item
+        for item in local_fused_refs:
+            moe_i, skey_i, ctag_i, ref_i, _ = item
             est = max(1, ref_i.nbytes // max(1, moe_i.tp_size))
             if cur_fw and cur_fb + est > budget:
                 f_windows.append(cur_fw)
@@ -2221,40 +2704,112 @@ def _reload_from_mapped_reader(
             f_windows.append(cur_fw)
 
         def _prep_fused(
-            item: tuple[_MoETarget, str, _TensorRef],
+            item: tuple[_MoETarget, str, str | None, _TensorRef, list[int] | None],
         ) -> tuple[_MoETarget, tuple[str, torch.Tensor, list[int]] | None]:
-            moe_i, skey_i, ref_i = item
+            moe_i, skey_i, _, ref_i, eids_i = item
             src = reader.view(ref_i)
             return moe_i, _prepare_fused_moe_cpu(
                 moe_i,
                 skey_i,
                 src,
                 is_kernel_format=effective_kernel_fmt,
-                expert_ids=fused_eids.get(moe_i.prefix),
+                expert_ids=eids_i,
             )
 
-        cur_ffuts = [pool.submit(_prep_fused, item) for item in f_windows[0]]
-        for fw_idx in range(len(f_windows)):
+        if f_windows:
+            cur_ffuts = [pool.submit(_prep_fused, item) for item in f_windows[0]]
+            for fw_idx in range(len(f_windows)):
+                t_g0 = time.perf_counter()
+                for fut in cur_ffuts:
+                    moe_i, prepared = fut.result()
+                    stats.t_cpu_gather_s += time.perf_counter() - t_g0
+                    t_x0 = time.perf_counter()
+                    prev_len = len(hold_cpu_refs)
+                    n_exp = _enqueue_fused_moe_tpu(moe_i, prepared, hold_cpu_refs)
+                    _track_held(prev_len)
+                    stats.t_tpu_h2d_xform_s += time.perf_counter() - t_x0
+                    if n_exp > 0 and prepared is not None:
+                        dirty_moe_layers.add(moe_i.prefix)
+                        dirty_fused_slots.setdefault(moe_i.prefix, set()).update(
+                            prepared[2]
+                        )
+                        dirty_prefixes.add(moe_i.prefix)
+                    t_g0 = time.perf_counter()
+                if fw_idx + 1 < len(f_windows):
+                    cur_ffuts = [
+                        pool.submit(_prep_fused, item)
+                        for item in f_windows[fw_idx + 1]
+                    ]
+                _flush_window()
+
+    # 2b. Sparse 16-bit XOR MoE deltas (``sparse_xor_v1``)
+    if local_moe_xor_items:
+        pool = _get_gather_pool()
+        x_windows: list[
+            list[tuple[_MoETarget, nn.Parameter, _TensorRef, _TensorRef, bool, bool]]
+        ] = []
+        cur_xw: list[
+            tuple[_MoETarget, nn.Parameter, _TensorRef, _TensorRef, bool, bool]
+        ] = []
+        cur_xb = 0
+        for x_item in local_moe_xor_items:
+            _, _, idx_r, val_r, idx_c, val_c = x_item
+            # Conservatively estimate uncompressed host buffer size (~4x compressed).
+            est = max(
+                1,
+                idx_r.nbytes * (4 if idx_c else 1) + val_r.nbytes * (4 if val_c else 1),
+            )
+            if cur_xw and cur_xb + est > budget:
+                x_windows.append(cur_xw)
+                cur_xw = []
+                cur_xb = 0
+            cur_xw.append(x_item)
+            cur_xb += est
+        if cur_xw:
+            x_windows.append(cur_xw)
+
+        def _prep_moe_xor(
+            x_item: tuple[_MoETarget, nn.Parameter, _TensorRef, _TensorRef, bool, bool],
+        ) -> tuple[_MoETarget, nn.Parameter, torch.Tensor, torch.Tensor]:
+            moe_i, param_i, idx_r, val_r, idx_c, val_c = x_item
+            idx_t, val_i16 = _decode_sparse_xor_pair(
+                reader,
+                idx_r,
+                val_r,
+                idx_compressed=idx_c,
+                val_compressed=val_c,
+                n_elem=int(param_i.numel()),
+            )
+            return moe_i, param_i, idx_t, val_i16
+
+        cur_xfuts = [pool.submit(_prep_moe_xor, it) for it in x_windows[0]]
+        for xw_idx in range(len(x_windows)):
             t_g0 = time.perf_counter()
-            for fut in cur_ffuts:
-                moe_i, prepared = fut.result()
+            for fut in cur_xfuts:
+                moe_i, param_i, idx_t, val_i16 = fut.result()
                 stats.t_cpu_gather_s += time.perf_counter() - t_g0
                 t_x0 = time.perf_counter()
                 prev_len = len(hold_cpu_refs)
-                n_exp = _enqueue_fused_moe_tpu(moe_i, prepared, hold_cpu_refs)
+                mutated = _enqueue_sparse_xor_tpu(
+                    param_i, idx_t, val_i16, hold_cpu_refs
+                )
                 _track_held(prev_len)
                 stats.t_tpu_h2d_xform_s += time.perf_counter() - t_x0
-                if n_exp > 0:
-                    if moe_i.prefix not in dirty_moe_layers:
-                        dirty_moe_layers.add(moe_i.prefix)
-                        stats.n_moe_experts_updated += n_exp
+                dirty_moe_layers.add(moe_i.prefix)
+                dirty_fused_slots.setdefault(moe_i.prefix, set()).update(
+                    range(moe_i.local_num_experts)
+                )
+                if mutated:
                     dirty_prefixes.add(moe_i.prefix)
                 t_g0 = time.perf_counter()
-            if fw_idx + 1 < len(f_windows):
-                cur_ffuts = [
-                    pool.submit(_prep_fused, item) for item in f_windows[fw_idx + 1]
+            if xw_idx + 1 < len(x_windows):
+                cur_xfuts = [
+                    pool.submit(_prep_moe_xor, it) for it in x_windows[xw_idx + 1]
                 ]
             _flush_window()
+
+    for slots_set in dirty_fused_slots.values():
+        stats.n_moe_experts_updated += len(slots_set)
 
     stats.n_moe_layers_updated = len(dirty_moe_layers)
 
@@ -2295,13 +2850,52 @@ def _reload_from_mapped_reader(
             if held_bytes >= budget:
                 _flush_window()
 
+    # 4b. Sparse 16-bit XOR vocab deltas (``sparse_xor_v1``)
+    if local_vocab_xor_items:
+        pool = _get_gather_pool()
+
+        def _prep_vocab_xor(
+            v_item: tuple[_VocabEmbedTarget, _TensorRef, _TensorRef, bool, bool],
+        ) -> tuple[_VocabEmbedTarget, torch.Tensor, torch.Tensor]:
+            vt_i, idx_r, val_r, idx_c, val_c = v_item
+            idx_t, val_i16 = _decode_sparse_xor_pair(
+                reader,
+                idx_r,
+                val_r,
+                idx_compressed=idx_c,
+                val_compressed=val_c,
+                n_elem=int(vt_i.weight.numel()),
+            )
+            return vt_i, idx_t, val_i16
+
+        vfuts = [pool.submit(_prep_vocab_xor, it) for it in local_vocab_xor_items]
+        t_g0 = time.perf_counter()
+        for fut in vfuts:
+            vt_i, idx_t, val_i16 = fut.result()
+            stats.t_cpu_gather_s += time.perf_counter() - t_g0
+            t_x0 = time.perf_counter()
+            prev_len = len(hold_cpu_refs)
+            _enqueue_sparse_xor_tpu(vt_i.weight, idx_t, val_i16, hold_cpu_refs)
+            _track_held(prev_len)
+            stats.t_tpu_h2d_xform_s += time.perf_counter() - t_x0
+            stats.n_dense_params_updated += 1
+            dirty_prefixes.add(vt_i.prefix)
+            if held_bytes >= budget:
+                _flush_window()
+            t_g0 = time.perf_counter()
+
     # 5. Direct-copy parameters (norms, biases, etc.)
     if direct_refs:
-        for dt, ref in direct_refs:
+        for dt, fb_name, norm, ref in direct_refs:
             t_x0 = time.perf_counter()
             src = reader.view(ref)
             if dt.router_order is not None:
                 src = src[list(dt.router_order)]
+            if tuple(src.shape) != tuple(dt.param.shape):
+                # Defensive fallback if a custom sharded 1D param slipped into direct_targets.
+                stats.n_fast_tensors -= 1
+                fallback_refs.append((fb_name, norm, ref))
+                continue
             if src.dtype != dt.param.dtype or not src.is_contiguous():
                 src = src.to(dtype=dt.param.dtype).contiguous()
             prev_len = len(hold_cpu_refs)
@@ -2319,19 +2913,25 @@ def _reload_from_mapped_reader(
     # 6. Fallback weights (quantized / custom modules)
     if fallback_refs:
         t_f0 = time.perf_counter()
-        fb_materialized = [(norm, reader.view(ref).clone()) for norm, ref in fallback_refs]
+        fb_materialized = [
+            (fb_name, reader.view(ref).clone()) for fb_name, _, ref in fallback_refs
+        ]
+        fb_touched = _expand_touched_prefixes(
+            (norm for _, norm, _ in fallback_refs), plan.reverse_packed_map
+        )
         stats.n_fallback_tensors = len(fb_materialized)
         _run_fallback_weights(
             vllm_config,
             model,
             fb_materialized,
             is_checkpoint_format=is_checkpoint_format,
+            touched_prefixes=fb_touched,
         )
-        for norm, _ in fb_materialized:
-            dirty_prefixes.add(norm.rpartition(".")[0])
+        dirty_prefixes.update(fb_touched)
         stats.t_fallback_s += time.perf_counter() - t_f0
 
     _refresh_derived_buffers(model, dirty_prefixes)
+    _commit_step_id()
 
     # Detect whether this reload was partial
     total_model_params = len(plan.linear_targets) + len(plan.vocab_targets) + len(
@@ -2361,6 +2961,7 @@ def _reload_from_iterator(
     stats: FastReloadStats,
 ) -> None:
     """Fast streaming reload from an arbitrary ``(name, tensor)`` iterator."""
+    plan.last_step_id = None
     device = _infer_model_device(model)
     stats.is_kernel_format = not is_checkpoint_format
     hold_cpu_refs: list[torch.Tensor] = []
@@ -2491,6 +3092,7 @@ def _reload_from_iterator(
     linear_w_bufs: dict[str, dict[Any, torch.Tensor]] = {}
     linear_b_bufs: dict[str, dict[Any, torch.Tensor]] = {}
     fallback_weights: list[tuple[str, torch.Tensor]] = []
+    fallback_norms: list[str] = []
 
     def _apply_iter_fused_moe(
         moe_t: _MoETarget,
@@ -2581,6 +3183,7 @@ def _reload_from_iterator(
         resolved = plan.resolve(norm, mapped_shard_id=mapped_sid)
         if resolved is None:
             fallback_weights.append((fb_name, tensor))
+            fallback_norms.append(norm)
             continue
 
         if resolved.kind == "moe_expert":
@@ -2706,10 +3309,14 @@ def _reload_from_iterator(
             if held_bytes >= budget:
                 _flush_window()
         elif resolved.kind == "direct":
-            stats.n_fast_tensors += 1
-            t_x0 = time.perf_counter()
             dt = resolved.target
             src = tensor[list(dt.router_order)] if dt.router_order is not None else tensor
+            if tuple(src.shape) != tuple(dt.param.shape):
+                fallback_weights.append((fb_name, tensor))
+                fallback_norms.append(norm)
+                continue
+            stats.n_fast_tensors += 1
+            t_x0 = time.perf_counter()
             if src.dtype != dt.param.dtype or not src.is_contiguous():
                 src = src.to(dtype=dt.param.dtype).contiguous()
             prev_len = len(hold_cpu_refs)
@@ -2758,14 +3365,15 @@ def _reload_from_iterator(
     if fallback_weights:
         t_f0 = time.perf_counter()
         stats.n_fallback_tensors = len(fallback_weights)
+        fb_touched = _expand_touched_prefixes(fallback_norms, plan.reverse_packed_map)
         _run_fallback_weights(
             vllm_config,
             model,
             fallback_weights,
             is_checkpoint_format=is_checkpoint_format,
+            touched_prefixes=fb_touched,
         )
-        for norm, _ in fallback_weights:
-            dirty_prefixes.add(norm.rpartition(".")[0])
+        dirty_prefixes.update(fb_touched)
         stats.t_fallback_s += time.perf_counter() - t_f0
 
     _refresh_derived_buffers(model, dirty_prefixes)
@@ -2890,6 +3498,9 @@ def reload_weights_legacy(
     is_checkpoint_format: bool = True,
 ) -> None:
     """Legacy full-model reload used when ``VLLM_TPU_FAST_RELOAD=0``."""
+    cached_plan = getattr(model, "_tpu_fast_reload_plan", None)
+    if isinstance(cached_plan, ModelReloadPlan):
+        cached_plan.last_step_id = None
 
     def _invoke(it: Iterable[tuple[str, torch.Tensor]]) -> None:
         _invoke_guarded_inplace_reload(

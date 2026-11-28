@@ -49,6 +49,8 @@ def _write_safetensors(
         torch.bfloat16: "BF16",
         torch.float16: "F16",
         torch.float32: "F32",
+        torch.uint8: "U8",
+        torch.int16: "I16",
         torch.int32: "I32",
         torch.int64: "I64",
     }
@@ -59,7 +61,7 @@ def _write_safetensors(
     offset = 0
     for name, t in tensors.items():
         tc = t.detach().cpu().contiguous()
-        raw = tc.view(torch.uint8).numpy().tobytes()
+        raw = b"" if tc.numel() == 0 else tc.view(torch.uint8).numpy().tobytes()
         header[name] = {
             "dtype": dtype_codes[tc.dtype],
             "shape": list(tc.shape),
@@ -1488,6 +1490,591 @@ def test_mapped_reader_skips_tiny_file_and_prefused_qkv_bias_tp_split(tmp_path):
     # TP rank 1 gets Q[8:16], K[4:8] (offset 16+4=20..24), V[4:8] (offset 24+4=28..32).
     exp_b = torch.cat([full_b[8:16], full_b[20:24], full_b[28:32]], dim=0)
     assert torch.equal(model.qkv_proj.bias, exp_b)
+
+
+def test_qwen35_gdn_column_tpu_row_and_partial_in_proj_qkv(tmp_path):
+    """Qwen3.5 GdnColumnParallelLinear & TpuRowParallelLinear use fast path and support partial in_proj_qkv."""
+    from vllm_torchtpu.weight_reload import ModelReloadPlan, _linear_kind
+
+    class GdnColumnParallelLinear(MergedColumnParallelLinear):
+        def __init__(self, hidden_size, ckpt_sizes, rep_factors, tp_rank, tp_size):
+            self.checkpoint_sizes = list(ckpt_sizes)
+            self.replication_factors = list(rep_factors)
+            self.output_partition_sizes = [
+                (sz * rep) // tp_size for sz, rep in zip(ckpt_sizes, rep_factors)
+            ]
+            super().__init__(
+                hidden_size=hidden_size,
+                output_sizes=[sz * rep for sz, rep in zip(ckpt_sizes, rep_factors)],
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+            )
+
+    class TpuRowParallelLinear(RowParallelLinear):
+        pass
+
+    class _Qwen35GdnAttn(nn.Module):
+        def __init__(self, tp_rank, tp_size):
+            super().__init__()
+            # Q=16, K=16, V=32, Z=32 (hidden=16), tp=2 -> local [8, 8, 16, 16] = 48
+            self.in_proj_qkvz = GdnColumnParallelLinear(
+                hidden_size=16,
+                ckpt_sizes=[16, 16, 32, 32],
+                rep_factors=[1, 1, 1, 1],
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+            )
+            self.in_proj_ba = MergedColumnParallelLinear(
+                hidden_size=16, output_sizes=[8, 8], tp_rank=tp_rank, tp_size=tp_size
+            )
+            self.out_proj = TpuRowParallelLinear(
+                input_size=32, output_size=16, tp_rank=tp_rank, tp_size=tp_size
+            )
+            # Mock linears above already default to flipped=True (K, N) layout.
+            # TP-sharded 1D parameters with custom param.weight_loader (like A_log / dt_bias)
+            self.A_log = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+            self.dt_bias = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+
+            def sharded_weight_loader(param, loaded_weight):
+                sz = param.shape[0]
+                param.data.copy_(loaded_weight.narrow(0, tp_rank * sz, sz))
+
+            self.A_log.weight_loader = sharded_weight_loader
+            self.dt_bias.weight_loader = sharded_weight_loader
+
+    class _Qwen35Wrap(nn.Module):
+        packed_modules_mapping = {
+            "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
+            "in_proj_ba": ["in_proj_b", "in_proj_a"],
+        }
+
+        class _Mapper:
+            def apply_list(self, names):
+                out = []
+                for n in names:
+                    if n.startswith("model.language_model."):
+                        out.append("language_model.model." + n[len("model.language_model.") :])
+                    else:
+                        out.append(n)
+                return out
+
+        hf_to_vllm_mapper = _Mapper()
+
+        def __init__(self, tp_rank, tp_size):
+            super().__init__()
+            self.language_model = nn.Module()
+            self.language_model.model = nn.Module()
+            self.language_model.model.layers = nn.ModuleList([nn.Module()])
+            self.language_model.model.layers[0].linear_attn = _Qwen35GdnAttn(tp_rank, tp_size)
+
+    model = _Qwen35Wrap(tp_rank=1, tp_size=2)
+    la = model.language_model.model.layers[0].linear_attn
+    assert _linear_kind(la.in_proj_qkvz) == "gdn_col"
+    assert _linear_kind(la.out_proj) == "row"
+    plan = ModelReloadPlan(model)
+    assert "language_model.model.layers.0.linear_attn.in_proj_qkvz" in plan.linear_targets
+    assert "language_model.model.layers.0.linear_attn.out_proj" in plan.linear_targets
+    # A_log & dt_bias have custom sharded_weight_loader so MUST NOT enter direct_targets!
+    assert "language_model.model.layers.0.linear_attn.A_log" not in plan.direct_targets
+    assert "language_model.model.layers.0.linear_attn.dt_bias" not in plan.direct_targets
+
+    gen = torch.Generator().manual_seed(91)
+    qkv_w = torch.randn(64, 16, generator=gen, dtype=torch.bfloat16)
+    z_w = torch.randn(32, 16, generator=gen, dtype=torch.bfloat16)
+    b_w = torch.randn(8, 16, generator=gen, dtype=torch.bfloat16)
+    a_w = torch.randn(8, 16, generator=gen, dtype=torch.bfloat16)
+    out_w = torch.randn(16, 32, generator=gen, dtype=torch.bfloat16)
+    a_log_w = torch.randn(8, generator=gen, dtype=torch.float32)
+    dt_bias_w = torch.randn(8, generator=gen, dtype=torch.bfloat16)
+
+    pfx = "model.language_model.layers.0.linear_attn"
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    _write_safetensors(
+        full_dir / "full.safetensors",
+        {
+            f"{pfx}.in_proj_qkv.weight": qkv_w,
+            f"{pfx}.in_proj_z.weight": z_w,
+            f"{pfx}.in_proj_b.weight": b_w,
+            f"{pfx}.in_proj_a.weight": a_w,
+            f"{pfx}.out_proj.weight": out_w,
+            f"{pfx}.A_log": a_log_w,
+            f"{pfx}.dt_bias": dt_bias_w,
+        },
+    )
+
+    fb_seen = []
+
+    def _fake_fb(vllm_config, m, weights_iter, *args, **kwargs):
+        for name, t in weights_iter:
+            fb_seen.append(name)
+            if name.endswith(".A_log"):
+                la.A_log.weight_loader(la.A_log, t)
+            elif name.endswith(".dt_bias"):
+                la.dt_bias.weight_loader(la.dt_bias, t)
+
+    with (
+        _stub_inplace_reload(_fake_fb),
+        patch(
+            "vllm_torchtpu.model_loader_patches.flush_and_reset_expert_stager",
+            return_value=0,
+        ),
+    ):
+        st_full = reload_weights_tpu(None, model, weights_path=str(full_dir))
+    assert st_full.n_fallback_tensors == 2
+    assert set(fb_seen) == {f"{pfx}.A_log", f"{pfx}.dt_bias"}
+    # Rank 1 expected slices: Q[8:16], K[8:16] (16+8:16+16), V[16:32] (32+16:32+32), Z[16:32]
+    exp_qkvz = torch.cat(
+        [qkv_w[8:16], qkv_w[24:32], qkv_w[48:64], z_w[16:32]], dim=0
+    ).T.contiguous()
+    assert torch.equal(la.in_proj_qkvz.weight, exp_qkvz)
+    assert torch.equal(la.out_proj.weight, out_w[:, 16:32].T.contiguous())
+    assert torch.equal(la.A_log, a_log_w[4:8])
+    assert torch.equal(la.dt_bias, dt_bias_w[4:8])
+    assert getattr(la.in_proj_qkvz, WEIGHT_FLIPPED_ATTR, False)
+
+    # Partial in_proj_qkv-only reload (Socrates Q1!): updates Q/K/V columns in-place,
+    # leaves Z columns bit-exact and _tpu_weight_flipped intact!
+    qkv_w2 = torch.randn(64, 16, generator=gen, dtype=torch.bfloat16)
+    part_dir = tmp_path / "part_qkv"
+    part_dir.mkdir()
+    _write_safetensors(
+        part_dir / "delta.safetensors", {f"{pfx}.in_proj_qkv.weight": qkv_w2}
+    )
+    st_part = reload_weights_tpu(None, model, weights_path=str(part_dir))
+    assert st_part.n_fallback_tensors == 0
+    assert getattr(la.in_proj_qkvz, WEIGHT_FLIPPED_ATTR, False)
+    exp_qkvz2 = torch.cat(
+        [qkv_w2[8:16], qkv_w2[24:32], qkv_w2[48:64], z_w[16:32]], dim=0
+    ).T.contiguous()
+    assert torch.equal(la.in_proj_qkvz.weight, exp_qkvz2)
+
+
+def test_multimodal_fallback_touched_prefixes_clears_mapped_flipped_and_refreshes_conv1d(
+    tmp_path,
+):
+    """Fallback touched_prefixes must use mapped norm + packed names and refresh GDN conv1d."""
+    class CustomFallbackLinear(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(8, 16, dtype=torch.bfloat16))
+            setattr(self, WEIGHT_FLIPPED_ATTR, True)
+
+        def weight_loader(self, param, loaded):
+            param.data.copy_(loaded)
+
+    class VllmGatedDeltaNetAttention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.in_proj_qkvz = CustomFallbackLinear()
+            self.conv1d = nn.Conv1d(4, 4, kernel_size=2, bias=False)
+            self.untouched = ReplicatedLinear(16, 16)
+            self.untouched.weight.data = self.untouched.weight.data.T.contiguous()
+            setattr(self.untouched, WEIGHT_FLIPPED_ATTR, True)
+
+    class _MMModel(nn.Module):
+        packed_modules_mapping = {"in_proj_qkvz": ["in_proj_qkv", "in_proj_z"]}
+
+        class _Mapper:
+            def apply_list(self, names):
+                return [
+                    "language_model.model." + n[len("model.language_model.") :]
+                    if n.startswith("model.language_model.")
+                    else n
+                    for n in names
+                ]
+
+        hf_to_vllm_mapper = _Mapper()
+
+        def __init__(self):
+            super().__init__()
+            self.language_model = nn.Module()
+            self.language_model.model = nn.Module()
+            self.language_model.model.layers = nn.ModuleList([nn.Module()])
+            self.language_model.model.layers[0].linear_attn = (
+                VllmGatedDeltaNetAttention()
+            )
+
+    model = _MMModel()
+    la = model.language_model.model.layers[0].linear_attn
+    seen_flipped_state = {}
+    fresh_calls = []
+
+    def _fake_fb(vllm_config, m, weights_iter, *args, **kwargs):
+        seen_flipped_state["in_proj_qkvz"] = getattr(
+            la.in_proj_qkvz, WEIGHT_FLIPPED_ATTR, False
+        )
+        seen_flipped_state["untouched"] = getattr(
+            la.untouched, WEIGHT_FLIPPED_ATTR, False
+        )
+        list(weights_iter)
+        setattr(la.in_proj_qkvz, WEIGHT_FLIPPED_ATTR, True)
+
+    _write_safetensors(
+        tmp_path / "fb.safetensors",
+        {
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.ones(
+                16, 8, dtype=torch.bfloat16
+            ),
+            "model.language_model.layers.0.linear_attn.conv1d.weight": torch.ones(
+                4, 4, 2, dtype=torch.bfloat16
+            ),
+        },
+    )
+    import sys, types
+
+    fake_utils = types.ModuleType("vllm_torchtpu.utils")
+    fake_utils.fresh_buffer = lambda w: (fresh_calls.append(tuple(w.shape)) or w.clone())
+    with (
+        _stub_inplace_reload(_fake_fb),
+        patch.dict(sys.modules, {"vllm_torchtpu.utils": fake_utils}),
+        patch(
+            "vllm_torchtpu.model_loader_patches.flush_and_reset_expert_stager",
+            return_value=0,
+        ),
+    ):
+        st = reload_weights_tpu(None, model, weights_path=str(tmp_path))
+    assert st.n_fallback_tensors == 2
+    # Touched packed fallback module MUST have flip cleared; untouched fast module MUST stay flipped!
+    assert seen_flipped_state == {"in_proj_qkvz": False, "untouched": True}
+    # GDN conv1d MUST have fresh_buffer called using mapped norm prefix!
+    assert fresh_calls == [(4, 4, 2)]
+
+
+def test_ep_multichunk_tpu_kernel_v1_zero_copy_and_slot_union(tmp_path):
+    """Multi-chunk .c0/.c1 tpu_kernel_v1 under EP skips non-local chunks and uses zero-copy exact path."""
+    # EP=2, global=8, local=4 (rank 1 owns experts [4, 5, 6, 7]), pad_size=0!
+    model = _TinyMoEModel(
+        tp_rank=0, tp_size=1, use_ep=True, ep_rank=1, ep_size=2, intermediate_size=128
+    )
+    ckpt = _make_hf_checkpoint(seed=95, intermediate_size=128)
+    w13_full = torch.stack(
+        [
+            torch.cat(
+                [
+                    ckpt[f"model.layers.0.mlp.experts.{e}.gate_proj.weight"],
+                    ckpt[f"model.layers.0.mlp.experts.{e}.up_proj.weight"],
+                ],
+                dim=0,
+            ).T.contiguous()
+            for e in range(8)
+        ],
+        dim=0,
+    )
+    w2_full = torch.stack(
+        [
+            ckpt[f"model.layers.0.mlp.experts.{e}.down_proj.weight"].T.contiguous()
+            for e in range(8)
+        ],
+        dim=0,
+    )
+    # Emit 2 chunks (.c0 = experts 0..3, .c1 = experts 4..7) in separate files!
+    for c, (lo, hi) in enumerate([(0, 4), (4, 8)]):
+        _write_safetensors(
+            tmp_path / f"layer0-c{c}.safetensors",
+            {
+                f"model.layers.0.mlp.experts.expert_ids.c{c}": torch.arange(
+                    lo, hi, dtype=torch.int32
+                ),
+                f"model.layers.0.mlp.experts.w13_tpu_kn.c{c}": w13_full[lo:hi].contiguous(),
+                f"model.layers.0.mlp.experts.w2_tpu_kn.c{c}": w2_full[lo:hi].contiguous(),
+            },
+            metadata={"vllm_torchtpu_format": "tpu_kernel_v1"},
+        )
+    st = reload_weights_tpu(None, model, weights_path=str(tmp_path))
+    # Chunk c0 (w13 + w2 = 2 tensors) skipped as non-local; c1 updates all 4 local experts!
+    assert st.n_skipped_nonlocal == 2
+    assert st.n_moe_layers_updated == 1
+    assert st.n_moe_experts_updated == 4
+    assert torch.equal(model.model.layers[0].mlp.experts.w13_weight, w13_full[4:8])
+    assert torch.equal(model.model.layers[0].mlp.experts.w2_weight, w2_full[4:8])
+
+
+def _encode_sparse_xor_z(
+    old_t: torch.Tensor, new_t: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode BF16 XOR diff between old_t and new_t as zlib-compressed uint8 tensors."""
+    import zlib
+
+    old_i16 = old_t.detach().cpu().contiguous().view(torch.int16).reshape(-1)
+    new_i16 = new_t.detach().cpu().contiguous().view(torch.int16).reshape(-1)
+    xor_i16 = torch.bitwise_xor(old_i16, new_i16)
+    nz = torch.nonzero(xor_i16, as_tuple=False).reshape(-1)
+    if nz.numel() == 0:
+        return torch.empty(0, dtype=torch.uint8), torch.empty(0, dtype=torch.uint8)
+    idx_bytes = nz.to(torch.int32).numpy().tobytes()
+    val_bytes = xor_i16[nz].to(torch.int16).numpy().tobytes()
+    idx_z = torch.frombuffer(bytearray(zlib.compress(idx_bytes, 1)), dtype=torch.uint8)
+    val_z = torch.frombuffer(bytearray(zlib.compress(val_bytes, 1)), dtype=torch.uint8)
+    return idx_z, val_z
+
+
+def test_sparse_xor_v1_ep_moe_and_vocab_with_dense_overflow(tmp_path):
+    """sparse_xor_v1 updates EP MoE + Vocab bit-exact, skips non-local chunks, and mixes with dense overflow."""
+    from vllm_torchtpu.weight_reload import (
+        BASE_STEP_ID_META_KEY,
+        SPARSE_XOR_FORMAT_V1,
+        STEP_ID_META_KEY,
+    )
+
+    # EP=2 (rank 1 owns experts [4..7]), vocab TP=2 (rank 1 owns rows [128..255]).
+    model = _TinyMoEModel(
+        tp_rank=1, tp_size=2, use_ep=True, ep_rank=1, ep_size=2, intermediate_size=256
+    )
+    moe = model.model.layers[0].mlp.experts
+    emb = model.model.embed_tokens
+    plan = get_or_build_reload_plan(model)
+    assert plan.moe_targets["model.layers.0.mlp.experts"].pad_size == 0
+    assert plan.vocab_targets["model.embed_tokens"].tp_rank == 1
+
+    # Keyframe step_0: establish baseline weights via tpu_kernel_v1 + full vocab!
+    gen = torch.Generator().manual_seed(101)
+    w13_s0 = torch.randn(moe.w13_weight.shape, generator=gen, dtype=torch.bfloat16)
+    w2_s0 = torch.randn(moe.w2_weight.shape, generator=gen, dtype=torch.bfloat16)
+    emb_full_s0 = torch.randn(
+        emb.org_vocab_size, emb.weight.shape[1], generator=gen, dtype=torch.bfloat16
+    )
+    step0_dir = tmp_path / "step0"
+    step0_dir.mkdir()
+    _write_safetensors(
+        step0_dir / "kf.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c1": torch.arange(4, 8, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_tpu_kn.c1": w13_s0,
+            "model.layers.0.mlp.experts.w2_tpu_kn.c1": w2_s0,
+            "model.embed_tokens.weight": emb_full_s0,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: TPU_KERNEL_FORMAT_V1,
+            STEP_ID_META_KEY: "step_0",
+        },
+    )
+    reload_weights_tpu(None, model, weights_path=str(step0_dir))
+    assert plan.last_step_id == "step_0"
+    assert torch.equal(moe.w13_weight, w13_s0)
+    si = emb.shard_indices
+    assert torch.equal(
+        emb.weight[: si.num_org_elements],
+        emb_full_s0[si.org_vocab_start_index : si.org_vocab_end_index],
+    )
+    emb_s0_loc = emb.weight.detach().clone()
+
+    # Step 1: perturb ~10% of w13 & embed_tokens (sparse_xor_v1), and overflow w2 to dense!
+    w13_s1 = w13_s0.clone()
+    mask_w13 = torch.rand(w13_s1.shape, generator=gen) < 0.10
+    w13_s1[mask_w13] = torch.randn(int(mask_w13.sum()), generator=gen, dtype=torch.bfloat16)
+    w2_s1 = torch.randn(moe.w2_weight.shape, generator=gen, dtype=torch.bfloat16)
+    emb_loc_s1 = emb_s0_loc.clone()
+    mask_emb = torch.rand(emb_loc_s1.shape, generator=gen) < 0.08
+    emb_loc_s1[mask_emb] = torch.randn(int(mask_emb.sum()), generator=gen, dtype=torch.bfloat16)
+
+    w13_idx_z, w13_val_z = _encode_sparse_xor_z(w13_s0, w13_s1)
+    emb_idx_z, emb_val_z = _encode_sparse_xor_z(emb_s0_loc, emb_loc_s1)
+
+    step1_dir = tmp_path / "step1"
+    step1_dir.mkdir()
+    _write_safetensors(
+        step1_dir / "delta.safetensors",
+        {
+            # Non-local chunk c0 (experts 0..3) + non-local vocab r0: MUST skip in O(1)!
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c0": torch.tensor([1, 2, 3], dtype=torch.uint8),
+            "model.layers.0.mlp.experts.w13_xor_val_z.c0": torch.tensor([1, 2, 3], dtype=torch.uint8),
+            "model.embed_tokens.xor_idx_z.r0": torch.tensor([9, 9], dtype=torch.uint8),
+            "model.embed_tokens.xor_val_z.r0": torch.tensor([9, 9], dtype=torch.uint8),
+            # Local chunk c1: w13 is sparse_xor_v1, w2 overflows to dense tpu_kernel_v1!
+            "model.layers.0.mlp.experts.expert_ids.c1": torch.arange(4, 8, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c1": w13_idx_z,
+            "model.layers.0.mlp.experts.w13_xor_val_z.c1": w13_val_z,
+            "model.layers.0.mlp.experts.w2_tpu_kn.c1": w2_s1,
+            # Local vocab r1: sparse_xor_v1!
+            "model.embed_tokens.xor_idx_z.r1": emb_idx_z,
+            "model.embed_tokens.xor_val_z.r1": emb_val_z,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "step_0",
+            STEP_ID_META_KEY: "step_1",
+        },
+    )
+    st1 = reload_weights_tpu(None, model, weights_path=str(step1_dir))
+    # Skipped c0 (2) + r0 (2) = 4 non-local tensors (invalid zlib bytes untouched!).
+    assert st1.n_skipped_nonlocal == 4
+    assert st1.n_moe_layers_updated == 1
+    assert st1.n_moe_experts_updated == 4
+    assert plan.last_step_id == "step_1"
+    assert torch.equal(moe.w13_weight, w13_s1)
+    assert torch.equal(moe.w2_weight, w2_s1)
+    assert torch.equal(emb.weight, emb_loc_s1)
+
+
+def test_sparse_xor_v1_base_step_id_mismatch_is_atomic(tmp_path):
+    """Mismatched base_step_id or untracked reload must reject delta with zero parameter mutation."""
+    from vllm_torchtpu.weight_reload import (
+        BASE_STEP_ID_META_KEY,
+        SPARSE_XOR_FORMAT_V1,
+        STEP_ID_META_KEY,
+    )
+
+    model = _TinyMoEModel(
+        tp_rank=0, tp_size=1, use_ep=True, ep_rank=0, ep_size=2, intermediate_size=128
+    )
+    moe = model.model.layers[0].mlp.experts
+    norm = model.model.layers[0].input_layernorm
+
+    w13_0 = torch.randn(moe.w13_weight.shape, dtype=torch.bfloat16)
+    norm_0 = torch.ones_like(norm.weight)
+    kf_dir = tmp_path / "kf"
+    kf_dir.mkdir()
+    _write_safetensors(
+        kf_dir / "kf.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_tpu_kn.c0": w13_0,
+            "model.layers.0.input_layernorm.weight": norm_0,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: TPU_KERNEL_FORMAT_V1,
+            STEP_ID_META_KEY: "step_5",
+        },
+    )
+    reload_weights_tpu(None, model, weights_path=str(kf_dir))
+    assert get_or_build_reload_plan(model).last_step_id == "step_5"
+
+    # Attempt delta expecting step_4 alongside a dense norm update -> MUST fail atomically!
+    w13_bad = w13_0 + 1.0
+    idx_z, val_z = _encode_sparse_xor_z(w13_0, w13_bad)
+    bad_dir = tmp_path / "bad_delta"
+    bad_dir.mkdir()
+    _write_safetensors(
+        bad_dir / "delta.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c0": idx_z,
+            "model.layers.0.mlp.experts.w13_xor_val_z.c0": val_z,
+            "model.layers.0.input_layernorm.weight": torch.full_like(norm_0, 9.0),
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "step_4",
+            STEP_ID_META_KEY: "step_5",
+        },
+    )
+    with pytest.raises(ValueError, match="base_step_id mismatch"):
+        reload_weights_tpu(None, model, weights_path=str(bad_dir))
+    assert torch.equal(moe.w13_weight, w13_0)
+    assert torch.equal(norm.weight, norm_0)
+    assert get_or_build_reload_plan(model).last_step_id == "step_5"
+
+    # An untracked reload (no step_id metadata) must clear last_step_id so a
+    # subsequent delta expecting step_5 cannot silently corrupt weights!
+    untracked_dir = tmp_path / "untracked"
+    untracked_dir.mkdir()
+    _write_safetensors(
+        untracked_dir / "norm.safetensors",
+        {"model.layers.0.input_layernorm.weight": torch.full_like(norm_0, 2.0)},
+    )
+    reload_weights_tpu(None, model, weights_path=str(untracked_dir))
+    assert get_or_build_reload_plan(model).last_step_id is None
+
+    stale_dir = tmp_path / "stale_delta"
+    stale_dir.mkdir()
+    _write_safetensors(
+        stale_dir / "delta.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c0": idx_z,
+            "model.layers.0.mlp.experts.w13_xor_val_z.c0": val_z,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "step_5",
+            STEP_ID_META_KEY: "step_6",
+        },
+    )
+    with pytest.raises(ValueError, match="base_step_id mismatch"):
+        reload_weights_tpu(None, model, weights_path=str(stale_dir))
+
+
+def test_sparse_xor_v1_empty_and_uncompressed_delta(tmp_path):
+    """Empty (0-nnz) compressed deltas and uncompressed sparse_xor_v1 tensors both apply cleanly."""
+    from vllm_torchtpu.weight_reload import (
+        BASE_STEP_ID_META_KEY,
+        SPARSE_XOR_FORMAT_V1,
+        STEP_ID_META_KEY,
+    )
+
+    model = _TinyMoEModel(
+        tp_rank=0, tp_size=1, use_ep=True, ep_rank=0, ep_size=2, intermediate_size=128
+    )
+    moe = model.model.layers[0].mlp.experts
+    w13_0 = torch.randn(moe.w13_weight.shape, dtype=torch.bfloat16)
+    kf_dir = tmp_path / "kf"
+    kf_dir.mkdir()
+    _write_safetensors(
+        kf_dir / "kf.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_tpu_kn.c0": w13_0,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: TPU_KERNEL_FORMAT_V1,
+            STEP_ID_META_KEY: "s0",
+        },
+    )
+    reload_weights_tpu(None, model, weights_path=str(kf_dir))
+
+    # Empty compressed delta (0 changed elements): weights unchanged, step advances s0 -> s1!
+    e_idx, e_val = _encode_sparse_xor_z(w13_0, w13_0)
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    _write_safetensors(
+        empty_dir / "delta.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c0": e_idx,
+            "model.layers.0.mlp.experts.w13_xor_val_z.c0": e_val,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "s0",
+            STEP_ID_META_KEY: "s1",
+        },
+    )
+    reload_weights_tpu(None, model, weights_path=str(empty_dir))
+    assert torch.equal(moe.w13_weight, w13_0)
+    assert get_or_build_reload_plan(model).last_step_id == "s1"
+
+    # Uncompressed int32/int16 delta: s1 -> s2 bit-exact!
+    w13_2 = w13_0.clone()
+    flat = w13_2.reshape(-1)
+    flat[[0, 7, 123, flat.numel() - 1]] = torch.tensor(
+        [1.25, -2.5, 0.0, 42.0], dtype=torch.bfloat16
+    )
+    old_i16 = w13_0.view(torch.int16).reshape(-1)
+    new_i16 = w13_2.view(torch.int16).reshape(-1)
+    xor_i16 = torch.bitwise_xor(old_i16, new_i16)
+    nz = torch.nonzero(xor_i16, as_tuple=False).reshape(-1)
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    _write_safetensors(
+        raw_dir / "delta.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c0": torch.arange(0, 4, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx.c0": nz.to(torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_val.c0": xor_i16[nz].to(torch.int16),
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "s1",
+            STEP_ID_META_KEY: "s2",
+        },
+    )
+    reload_weights_tpu(None, model, weights_path=str(raw_dir))
+    assert torch.equal(moe.w13_weight, w13_2)
+    assert get_or_build_reload_plan(model).last_step_id == "s2"
+
+
 
 
 
