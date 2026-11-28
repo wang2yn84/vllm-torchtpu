@@ -38,6 +38,12 @@ exact bf16 integers. One step of one layer is:
   3. seal: pages whose slot 127 was written in this step are sliced from their
      bf16 tiles and overwritten (Pallas, in place, ordered after step 2).
 
+`open_page_mode="p29_trainer"` (W8-Oz modes with the pre-sliced cache) instead
+follows the P29/P61 Zero-TIM trainer attention (`p7_causal_attn_var_tpu`): the
+query's own page uses an exact FP32 per-token P x V tree (no Ozaki), pages
+before it use the sealed Ozaki slices, and keys are merged per 512-token
+segment (online softmax restarts every 4 pages; segments are merged at the end).
+
 Slicing is exact (amax, power-of-two scale, trunc), so stored slices equal the
 P63 in-kernel slices bit for bit, and bf16 x bf16 -> f32 MXU dots of |q| <= 127
 over K = 128 (summed over <= 3 slice pairs) stay exact integers < 2^24, equal to
@@ -274,6 +280,19 @@ def _tree_sum_128_lanes(x: jax.Array) -> jax.Array:
     return jnp.broadcast_to(x[..., 0:1], x.shape)
 
 
+SEG_PAGES = 4  # P29/P61 trainer K_SEG = 512 tokens
+
+
+def _tree_sum_128_rows(x: jax.Array) -> jax.Array:
+    """P29 `_tree_sum_128_axis0` over axis -2 (128 rows) -> [..., 1, N] (same pairs and order)."""
+    for half in (64, 32, 16, 8):
+        x = x[..., :half, :] + x[..., half:, :]
+    ax = x.ndim - 2
+    for k in (4, 6, 7):  # rows i + 4, i + 2, i + 1 within the last 8-row tile
+        x = x + pltpu.roll(x, k, ax)
+    return x[..., 0:1, :]
+
+
 # In a (16, 128) bf16 VMEM tile, rows 2i and 2i + 1 share uint32 sublane row i;
 # the even row is the low half.
 _EVEN_ROW_LOW = True
@@ -466,6 +485,10 @@ def pallas_ozaki_rpa_presliced(
 
     is_decode_bucket = t_pad <= 64
     bq_tok = 1 if is_decode_bucket else 16
+    # "p29_trainer": the P29/P61 Zero-TIM trainer attention (W8-Oz modes): the
+    # query's own page uses an exact FP32 per-token P x V tree (no Ozaki) in
+    # decode and prefill, and keys are merged per 512-token segment.
+    trainer = open_page_mode == "p29_trainer"
     is_open_p7 = open_page_mode == "p7_per_token" and bq_tok > 1
 
     gqa_pad = ((gqa + 7) // 8) * 8
@@ -494,6 +517,11 @@ def pallas_ozaki_rpa_presliced(
         m_ref,
         l_ref,
         acc_ref,
+        mg_ref,  # trainer: merged stats of finished 512-token segments
+        lg_ref,
+        accg_ref,
+        p_scr,  # trainer: P staging for the per-row FP32 P x V tree
+        pvo_scr,
         kv_sems,
         q_sems,
         o_sems,
@@ -576,6 +604,7 @@ def pallas_ozaki_rpa_presliced(
             col_iota = lax.broadcasted_iota(jnp.int32, (bm, PAGE), 1)
             row3 = lax.broadcasted_iota(jnp.int32, (1, bm, PAGE), 1)
             tok_row3 = lax.broadcasted_iota(jnp.int32, (1, PAGE, PAGE), 1)
+            key_col3 = lax.broadcasted_iota(jnp.int32, (1, PAGE, 1), 1)
 
             def _pre(kb):
                 return _pre_r(req_idx, kb)
@@ -593,6 +622,10 @@ def pallas_ozaki_rpa_presliced(
                 m_ref[...] = jnp.full((h_kv, bm, PAGE), jnp.float32(-1.0e30))
                 l_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
                 acc_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
+                if trainer:
+                    mg_ref[...] = jnp.full((h_kv, bm, PAGE), jnp.float32(-1.0e30))
+                    lg_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
+                    accg_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
                 _q_copy(req_idx, qb, qslot).wait()  # started by the previous work item
 
                 # All heads are processed as one batch ([H, rows, 128] arrays and
@@ -642,6 +675,45 @@ def pallas_ozaki_rpa_presliced(
                                 g[i, j] = lax.dot_general(p_bf[i], v4[:, j], _BNN, preferred_element_type=jnp.float32)
                     return _combine_pairs(g, sp, nv_sl, mo_pv, pep, pev)
 
+                def _merge_segment():
+                    """P29 cross-segment merge of the current segment into the global stats."""
+                    m_c, l_c, a_c = m_ref[...], l_ref[...], acc_ref[...]
+                    m_g, l_g, a_g = mg_ref[...], lg_ref[...], accg_ref[...]
+                    has = l_c > jnp.float32(0.0)
+                    mn = jnp.where(has, jnp.maximum(m_g, m_c), m_g)
+                    a0 = PO._mosaic_sw_exp(m_g - mn)
+                    a1 = PO._mosaic_sw_exp(m_c - mn)
+                    lg_ref[...] = jnp.where(has, (l_g * a0) + (l_c * a1), l_g)
+                    accg_ref[...] = jnp.where(has, (a_g * a0) + (a_c * a1), a_g)
+                    mg_ref[...] = mn
+
+                def _trainer_open_pv(kb, p, vbf, v_full):
+                    """P29 open page: exact FP32 sum_k (P[r, k] * V[k, :]) with the canonical
+                    128-key pairwise tree, per query row; rows whose own page is later
+                    (a q block straddling a page boundary) take the full-page Ozaki V."""
+                    p_scr[...] = p
+                    pvo_scr[...] = jnp.zeros((h_kv, bm, d), jnp.float32)
+
+                    def _tok(ti, _):
+                        t_pos = pos0 + q_off + ti
+                        kvalid = (kb * PAGE + key_col3) <= t_pos  # [1, keys, 1]
+                        for g in range(gqa):
+                            row = ti * gqa_pad + g
+                            p_col = jnp.swapaxes(p_scr[:, pl.ds(row, 1), :], 1, 2)  # [H, keys, 1]
+                            prod = jnp.where(kvalid, p_col * vbf, jnp.float32(0.0))  # [H, keys, d]
+                            pvo_scr[:, pl.ds(row, 1), :] = _tree_sum_128_rows(prod)
+                        return None
+
+                    lax.fori_loop(0, q_tok_cnt, _tok, None)
+                    pv_open = pvo_scr[...]
+                    last_pg = (pos0 + q_off + q_tok_cnt - 1) // PAGE
+                    tok_pg = (pos0 + q_off + row3 // gqa_pad) // PAGE  # [1, bm, 1-bcast]
+                    return lax.cond(
+                        kb < last_pg,
+                        lambda: jnp.where(tok_pg > kb, v_full(), pv_open),
+                        lambda: pv_open,
+                    )
+
                 def _kv_blk_body(kb, _):
                     cur = (pctr0 + kb) % 2
 
@@ -661,6 +733,15 @@ def pallas_ozaki_rpa_presliced(
 
                     _kv_wait(req_idx, kb, cur)
                     valid_qk = ((kb * PAGE + col_iota) <= q_pos_2d)[None]  # [1, bm, tok]
+
+                    if trainer:
+
+                        @pl.when((kb > 0) & (kb % SEG_PAGES == 0))
+                        def _next_segment():
+                            _merge_segment()
+                            m_ref[...] = jnp.full((h_kv, bm, PAGE), jnp.float32(-1.0e30))
+                            l_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
+                            acc_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
 
                     def _softmax(s):
                         s = jnp.where(valid_qk, s, jnp.float32(-1.0e30))
@@ -702,7 +783,13 @@ def pallas_ozaki_rpa_presliced(
                             v_tiles = jnp.stack([x.astype(jnp.bfloat16) for x in v_sl_f], axis=1)
                             return _pv(p, v_tiles.reshape(h_kv * sv, PAGE, d), sv, _pe_from_e(v_e))
 
-                        if not is_open_p7:
+                        if trainer:
+                            pv = lax.cond(
+                                kb < min_q_blk,
+                                _v_full,
+                                lambda vbf=vbf, p=p: _trainer_open_pv(kb, p, vbf, _v_full),
+                            )
+                        elif not is_open_p7:
                             pv = _v_full()
                         else:
                             # Full pages before the query block: [A23] full-page V
@@ -747,7 +834,11 @@ def pallas_ozaki_rpa_presliced(
                 # Output slot qslot was last used two q blocks ago: drain it first.
                 for sl_ in range(2):
                     pl.when(qslot == sl_)(lambda sl_=sl_: _o_drain(sl_))
-                o_vmem_ref[qslot] = (acc_ref[...] * PO._mosaic_sw_recip(l_ref[...])).astype(jnp.bfloat16)
+                if trainer:
+                    _merge_segment()
+                    o_vmem_ref[qslot] = (accg_ref[...] * PO._mosaic_sw_recip(lg_ref[...])).astype(jnp.bfloat16)
+                else:
+                    o_vmem_ref[qslot] = (acc_ref[...] * PO._mosaic_sw_recip(l_ref[...])).astype(jnp.bfloat16)
                 write_rows = q_tok_cnt * gqa_pad  # multiple of 8, never clobbers the next request
                 _o_copy(qslot, q_row_start, write_rows).start()
                 ctr_ref[2 + qslot] = write_rows
@@ -778,6 +869,11 @@ def pallas_ozaki_rpa_presliced(
                 pltpu.VMEM((2, h_kv, bm, d), jnp.bfloat16),
                 pltpu.VMEM((2, h_kv, bm, d), jnp.bfloat16),
                 pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
+                pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
+                pltpu.VMEM((h_kv, bm, d), jnp.float32),
+                pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
+                pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
+                pltpu.VMEM((h_kv, bm, d), jnp.float32),
                 pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
                 pltpu.VMEM((h_kv, bm, d), jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),

@@ -737,3 +737,30 @@ def ozaki_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Ar
     gs = tree8_sum(s8_rescaled)
     log_gs = sw_log(gs)
     return gm[0, :, None], log_gs[:, None]
+
+
+def p29_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Canonical (gm [M, 1], log_gs [M, 1]) of the P29/P61 Zero-TIM trainer.
+
+    Matches P29 `canon_logsm_stats_tpu` / B200 `k_canon_logsm_stats` (W8-Oz
+    trainer lineage): one global max, sw_exp, zero-pad to 262,144 columns,
+    fold [16, 16, 1024] by pairwise halves, then sw_log. Differs from the [A23]
+    8-block form (`ozaki_vocab_log_normalizer`) in the last bits.
+    """
+    m, v_real = logits_f32.shape
+    assert v_real <= 262144, f"V_real={v_real} exceeds the 262144 fold width"
+    lg = logits_f32.astype(jnp.float32)
+    gm = jnp.max(lg, axis=-1, keepdims=True)
+    e = sw_exp(lg - gm)
+    if v_real < 262144:
+        e = jnp.concatenate([e, jnp.zeros((m, 262144 - v_real), jnp.float32)], axis=-1)
+    x = e.reshape(m, 16, 16, 1024)
+    for h in (8, 4, 2, 1):
+        x = x[:, :h] + x[:, h:]
+    x = x[:, 0]
+    for h in (8, 4, 2, 1):
+        x = x[:, :h] + x[:, h:]
+    x = x[:, 0]
+    for h in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+        x = x[:, :h] + x[:, h:]
+    return gm, sw_log(x[:, 0])[:, None]

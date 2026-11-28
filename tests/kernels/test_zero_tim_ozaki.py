@@ -378,3 +378,23 @@ def test_presliced_kv_cache_shape_env_gated(monkeypatch):
         PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16")
     monkeypatch.setenv("TPU_ZERO_TIM_MODE", "off")
     assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == base
+
+
+def test_p29_trainer_canon_dispatch_and_logsm():
+    """W8-Oz modes take the P29/P61 trainer forms only with the pre-sliced KV cache."""
+    for name in ("w8_oz2", "w8_oz2_all"):
+        spec = mode_spec.get_zero_tim_spec(name)
+        assert spec.attention_open_page_mode(presliced_kv=True) == "p29_trainer"
+        assert spec.attention_open_page_mode(presliced_kv=False) == "p7_per_token"
+        assert spec.uses_p29_logsm(True) and not spec.uses_p29_logsm(False)
+    d3 = mode_spec.get_zero_tim_spec("d3x2t")
+    assert d3.attention_open_page_mode(presliced_kv=True) == "a23_block"
+    assert not d3.uses_p29_logsm(True)
+
+    rng = np.random.default_rng(29)
+    lg = jnp.asarray(rng.standard_normal((4, 151936)) * 4.0, jnp.float32)
+    gm, lgs = ozaki_ops.p29_vocab_log_normalizer(lg)
+    x = np.asarray(lg, np.float64)
+    np.testing.assert_array_equal(np.asarray(gm[:, 0]), np.asarray(lg).max(axis=1))
+    want = np.log(np.exp(x - x.max(axis=1, keepdims=True)).sum(axis=1))
+    np.testing.assert_allclose(np.asarray(lgs[:, 0], np.float64), want, rtol=0, atol=3e-6)

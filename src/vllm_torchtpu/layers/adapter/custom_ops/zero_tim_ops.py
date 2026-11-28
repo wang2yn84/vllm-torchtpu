@@ -361,8 +361,10 @@ def prebuild_zero_tim_ops(eps_values: tuple[float, ...] = (1e-6, 1e-5)) -> None:
         _ops["rope_neox"] = op_rope
 
     if "vocab_log_norm" not in _ops:
+        p29_logsm = _active_spec().uses_p29_logsm(bool(envs.TPU_ZERO_TIM_PRESLICED_KV))
         op_vln = pallas.jax_op(
-            "pallas::ozaki_vocab_log_norm", OZ.ozaki_vocab_log_normalizer
+            "pallas::ozaki_vocab_log_norm" + ("_p29" if p29_logsm else ""),
+            OZ.p29_vocab_log_normalizer if p29_logsm else OZ.ozaki_vocab_log_normalizer,
         )
         op_vln.register_fake(
             lambda logits: (
@@ -448,7 +450,7 @@ def build_ozaki_rpa_op(sm_scale: float) -> Any:
                 sm_scale=float(sm_scale),
                 qk_cfg=spec.qk_cfg,
                 pv_cfg=spec.pv_cfg,
-                open_page_mode=spec.open_page_mode,
+                open_page_mode=spec.attention_open_page_mode(presliced_kv=True),
             )
         if spec.use_pallas:
             return PO.pallas_ozaki_rpa_5d(

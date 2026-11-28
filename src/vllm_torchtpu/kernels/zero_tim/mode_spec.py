@@ -35,6 +35,18 @@ class ZeroTimModeSpec:
     open_page_mode: str
     # Whether to use fused Mosaic Pallas kernels (True) or pure-JAX reference (False)
     use_pallas: bool = True
+    # P29/P61 Zero-TIM trainer canonical forms (W8-Oz lineage), applied with the
+    # pre-sliced KV cache: own-page exact FP32 P x V tree + 512-token segment
+    # merge in attention, and the global-max 262,144-fold log-softmax. Without
+    # it (and for the bf16-KV P63 kernels) the mode keeps P63's P7 Ozaki open
+    # page and the [A23] 8-block log-softmax.
+    p29_trainer: bool = False
+
+    def attention_open_page_mode(self, presliced_kv: bool) -> str:
+        return "p29_trainer" if (presliced_kv and self.p29_trainer) else self.open_page_mode
+
+    def uses_p29_logsm(self, presliced_kv: bool) -> bool:
+        return presliced_kv and self.p29_trainer
 
     @property
     def lin_n_terms(self) -> int:
@@ -79,6 +91,7 @@ ZERO_TIM_MODE_SPECS: dict[str, ZeroTimModeSpec] = {
         pv_cfg=(3, 2, 2),
         open_page_mode="p7_per_token",
         use_pallas=True,
+        p29_trainer=True,
     ),
     # P61 W8-Oz2_All (lin=(2,1,1), lm=(2,1,1), qk=(2,2,2), pv=(3,2,2), P7)
     "w8_oz2_all": ZeroTimModeSpec(
@@ -89,6 +102,7 @@ ZERO_TIM_MODE_SPECS: dict[str, ZeroTimModeSpec] = {
         pv_cfg=(3, 2, 2),
         open_page_mode="p7_per_token",
         use_pallas=True,
+        p29_trainer=True,
     ),
     # Pure-JAX XLA reference fallback (P62 baseline for ablation / debugging)
     "d3x2t_xla": ZeroTimModeSpec(
