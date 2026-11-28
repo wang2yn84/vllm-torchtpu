@@ -23,13 +23,19 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.zero_tim import mode_spec, ozaki_ops, pallas_ozaki, pallas_ozaki_kv
+from vllm_torchtpu.kernels.zero_tim import (
+    mode_spec,
+    ozaki_ops,
+    pallas_ozaki,
+    pallas_ozaki_kv,
+    pallas_ozaki_moe,
+)
 
 
 def test_ozaki_ops_is_pure_jax_leaf():
-    """kernels/zero_tim/{ozaki_ops,pallas_ozaki,mode_spec}.py must have zero vllm/torch_tpu imports."""
+    """kernels/zero_tim/{ozaki_ops,pallas_ozaki,pallas_ozaki_kv,pallas_ozaki_moe,mode_spec}.py must have zero vllm/torch_tpu imports."""
     forbidden = ("vllm", "torch", "torch_tpu")
-    for mod in (ozaki_ops, pallas_ozaki, pallas_ozaki_kv, mode_spec):
+    for mod in (ozaki_ops, pallas_ozaki, pallas_ozaki_kv, pallas_ozaki_moe, mode_spec):
         src_path = Path(mod.__file__)
         tree = ast.parse(src_path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -530,3 +536,156 @@ def test_vocab_log_normalizers_handle_neginf_masked_logits():
     assert not np.any(np.isnan(gathered))
     assert np.isneginf(gathered[3, 0])
     np.testing.assert_array_equal(gathered.view(np.int32), expected.view(np.int32))
+
+
+def test_moe_modes_and_spec_overrides(monkeypatch):
+    """P68 MoE modes (moe_d3x2t, l2x2f) parse cleanly and expose down/gate cfgs."""
+    from vllm_torchtpu import envs
+
+    for name in ("moe_d3x2t", "l2x2f"):
+        monkeypatch.setenv("TPU_ZERO_TIM_MODE", name)
+        assert envs.TPU_ZERO_TIM_MODE == name
+        spec = mode_spec.get_zero_tim_spec(name)
+        assert spec.p29_trainer is True
+        assert spec.use_pallas is True
+
+    m_spec = mode_spec.get_zero_tim_spec("moe_d3x2t")
+    assert m_spec.lin_cfg == (2, 2, 2)
+    assert m_spec.effective_down_cfg == (3, 2, 2)
+    assert m_spec.effective_gate_cfg == (3, 2, 2)
+    assert m_spec.qk_cfg == (2, 2, 2)
+    assert m_spec.pv_cfg == (3, 2, 2)
+
+
+def test_moe_bitkey_router_tiebreak_and_renorm():
+    """Bit-key router deterministically picks lowest expert ID on ties and renormalizes."""
+    # All-equal logits -> must pick experts [0, 1, 2, 3, 4, 5, 6, 7]
+    lg_tie = jnp.zeros((2, 64), dtype=jnp.float32)
+    topw, topi = pallas_ozaki_moe.ozaki_bitkey_router_topk_jax(
+        lg_tie, topk=8, renormalize=False
+    )
+    np.testing.assert_array_equal(
+        np.asarray(topi), np.broadcast_to(np.arange(8, dtype=np.int32), (2, 8))
+    )
+    np.testing.assert_allclose(np.asarray(topw), 1.0 / 64.0, rtol=0, atol=1e-6)
+
+    # Renormalize=True (Qwen3-MoE): weights must sum to 1.0
+    rng = np.random.default_rng(68)
+    lg = jnp.asarray(rng.standard_normal((4, 128)), jnp.float32)
+    topw_r, topi_r = pallas_ozaki_moe.ozaki_bitkey_router_topk_jax(
+        lg, topk=8, renormalize=True
+    )
+    assert topi_r.shape == (4, 8)
+    np.testing.assert_allclose(np.asarray(topw_r).sum(axis=-1), 1.0, rtol=0, atol=1e-6)
+
+
+def test_moe_tp1_tp2_ep2_bitwise_parity_cpu():
+    """CPU reference check: TP=1 == TP=2 (int32 AR) == EP=2 (disjoint int32 AR) at 0 ULP."""
+    rng = np.random.default_rng(6868)
+    E, K_top, H, I_full, M = 8, 4, 32, 32, 6
+    x = jnp.asarray(rng.standard_normal((M, H)), jnp.bfloat16) * 0.5
+    r_lg = jnp.asarray(rng.standard_normal((M, E)), jnp.float32)
+    w13 = jnp.asarray(rng.standard_normal((E, H, 2 * I_full)), jnp.bfloat16) * 0.2
+    w2 = jnp.asarray(rng.standard_normal((E, I_full, H)), jnp.bfloat16) * 0.2
+    topw, topi = pallas_ozaki_moe.ozaki_bitkey_router_topk_jax(r_lg, K_top)
+
+    for lin_cfg, down_cfg in (((2, 2, 2), (3, 2, 2)), ((2, 1, 1), (2, 1, 1))):
+        s13, p13 = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w13, lin_cfg[1])
+        s2, p2 = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w2, down_cfg[1])
+        y_tp1 = pallas_ozaki_moe.ozaki_moe_forward_tp1(
+            x, topw, topi, s13, p13, s2, p2,
+            lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+        )
+
+        # TP=2
+        half = I_full // 2
+        w13_r0 = jnp.concatenate([w13[:, :, :half], w13[:, :, I_full : I_full + half]], axis=-1)
+        w13_r1 = jnp.concatenate([w13[:, :, half:I_full], w13[:, :, I_full + half :]], axis=-1)
+        w2_r0, w2_r1 = w2[:, :half, :], w2[:, half:, :]
+        mx_w2 = jnp.maximum(
+            jnp.max(jnp.abs(ozaki_ops.ftz_bf16(w2_r0).astype(jnp.float32)), axis=1),
+            jnp.max(jnp.abs(ozaki_ops.ftz_bf16(w2_r1).astype(jnp.float32)), axis=1),
+        )
+        s13_0, p13_0 = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w13_r0, lin_cfg[1])
+        s13_1, p13_1 = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w13_r1, lin_cfg[1])
+        s2_0, p2_0 = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w2_r0, down_cfg[1], mx_global=mx_w2)
+        s2_1, _ = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w2_r1, down_cfg[1], mx_global=mx_w2)
+
+        act0, mx0, ord0, se0, gs0 = pallas_ozaki_moe.ozaki_moe_w13_act_tp(
+            x, topi, s13_0, p13_0, lin_cfg=lin_cfg, use_pallas=False
+        )
+        act1, mx1, _, _, _ = pallas_ozaki_moe.ozaki_moe_w13_act_tp(
+            x, topi, s13_1, p13_1, lin_cfg=lin_cfg, use_pallas=False
+        )
+        mx_g = jnp.maximum(mx0, mx1)
+        g0, eh0 = pallas_ozaki_moe.ozaki_moe_w2_raw_tp(
+            act0, mx_g, s2_0, gs0, down_cfg=down_cfg, use_pallas=False
+        )
+        g1, _ = pallas_ozaki_moe.ozaki_moe_w2_raw_tp(
+            act1, mx_g, s2_1, gs0, down_cfg=down_cfg, use_pallas=False
+        )
+        y_tp2 = pallas_ozaki_moe.ozaki_moe_epilogue_combine_tp(
+            g0 + g1, eh0, p2_0, se0, ord0, topw
+        )
+
+        # EP=2
+        e_half = E // 2
+        ye0 = pallas_ozaki_moe.ozaki_moe_forward_ep_local(
+            x, topi, jnp.int32(0),
+            tuple(s[:e_half] for s in s13), p13[:e_half],
+            tuple(s[:e_half] for s in s2), p2[:e_half],
+            lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+        )
+        ye1 = pallas_ozaki_moe.ozaki_moe_forward_ep_local(
+            x, topi, jnp.int32(e_half),
+            tuple(s[e_half:] for s in s13), p13[e_half:],
+            tuple(s[e_half:] for s in s2), p2[e_half:],
+            lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+        )
+        y_ep2 = pallas_ozaki_moe.ozaki_moe_ep_combine_f32(ye0 + ye1, topw)
+
+        a1 = np.asarray(y_tp1, np.float32).view(np.int32)
+        np.testing.assert_array_equal(a1, np.asarray(y_tp2, np.float32).view(np.int32))
+        np.testing.assert_array_equal(a1, np.asarray(y_ep2, np.float32).view(np.int32))
+
+
+def test_add_rms_norm_sw_accepts_fp32_moe_output():
+    """add_rms_norm_sw sums FP32 MoE output with BF16 residual before single BF16 cast."""
+    rng = np.random.default_rng(687)
+    x_f32 = jnp.asarray(rng.standard_normal((4, 64)) * 0.3, jnp.float32)
+    res_bf = jnp.asarray(rng.standard_normal((4, 64)) * 0.5, jnp.bfloat16)
+    w_bf = jnp.asarray(np.ones((64,)), jnp.bfloat16)
+    y, new_res = ozaki_ops.add_rms_norm_sw(x_f32, res_bf, w_bf, eps=1e-5)
+    assert y.dtype == jnp.bfloat16 and new_res.dtype == jnp.bfloat16
+    want_res = ozaki_ops.ftz_bf16(
+        (ozaki_ops.ftz_f32(x_f32) + ozaki_ops.ftz_bf16(res_bf).astype(jnp.float32)).astype(
+            jnp.bfloat16
+        )
+    )
+    np.testing.assert_array_equal(
+        np.asarray(new_res).view(np.uint16), np.asarray(want_res).view(np.uint16)
+    )
+
+
+def test_p29_logsm_matches_olmoe_50304_tree():
+    """p29_vocab_log_normalizer (262,144-fold) is bitwise equal to P19 65,536-fold at V=50304."""
+    rng = np.random.default_rng(50304)
+    lg = jnp.asarray(rng.standard_normal((4, 50304)) * 3.0, jnp.float32)
+    gm1, lgs1 = ozaki_ops.p29_vocab_log_normalizer(lg)
+
+    # P19 canon_logsm_50304_stats_tpu formula
+    m = jnp.max(lg, axis=-1, keepdims=True)
+    e = ozaki_ops.sw_exp(lg - m)
+    n_hi = 50304 - 32768
+    e32 = jnp.concatenate([e[:, :n_hi] + e[:, 32768:50304], e[:, n_hi:32768]], axis=1)
+    x = e32.reshape(4, 32, 1024)
+    for h in (16, 8, 4, 2, 1):
+        x = x[:, :h, :] + x[:, h:, :]
+    x = x.reshape(4, 8, 128)
+    for h in (4, 2, 1):
+        x = x[:, :h, :] + x[:, h:, :]
+    lgs2 = ozaki_ops.sw_log(ozaki_ops.tree_sum_pow2(x[:, 0, :], 7))
+    np.testing.assert_array_equal(
+        np.asarray(lgs1[:, 0], np.float32).view(np.int32),
+        np.asarray(lgs2[:, 0], np.float32).view(np.int32),
+    )

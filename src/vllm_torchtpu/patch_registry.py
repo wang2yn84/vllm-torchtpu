@@ -145,6 +145,7 @@ PATCHES = (
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
     Patch("vllm_torchtpu.layers.adapter.activation", _ACTIVE),
+    Patch("vllm_torchtpu.layers.adapter.gate_linear", _ACTIVE),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE

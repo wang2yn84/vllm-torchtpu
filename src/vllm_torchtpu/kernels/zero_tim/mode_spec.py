@@ -41,12 +41,32 @@ class ZeroTimModeSpec:
     # it (and for the bf16-KV P63 kernels) the mode keeps P63's P7 Ozaki open
     # page and the [A23] 8-block log-softmax.
     p29_trainer: bool = False
+    # Optional (sa, sw, mo) overrides for MoE down-projection (w2) and router gate.
+    # Defaults to lin_cfg when None (P19/P61 moe_d3x2t uses (3, 2, 2)).
+    down_cfg: tuple[int, int, int] | None = None
+    gate_cfg: tuple[int, int, int] | None = None
 
     def attention_open_page_mode(self, presliced_kv: bool) -> str:
         return "p29_trainer" if (presliced_kv and self.p29_trainer) else self.open_page_mode
 
     def uses_p29_logsm(self, presliced_kv: bool) -> bool:
         return presliced_kv and self.p29_trainer
+
+    @property
+    def effective_down_cfg(self) -> tuple[int, int, int]:
+        return self.down_cfg if self.down_cfg is not None else self.lin_cfg
+
+    @property
+    def effective_gate_cfg(self) -> tuple[int, int, int]:
+        return self.gate_cfg if self.gate_cfg is not None else self.lin_cfg
+
+    @property
+    def down_sw(self) -> int:
+        return self.effective_down_cfg[1]
+
+    @property
+    def gate_sw(self) -> int:
+        return self.effective_gate_cfg[1]
 
     @property
     def lin_n_terms(self) -> int:
@@ -98,6 +118,30 @@ ZERO_TIM_MODE_SPECS: dict[str, ZeroTimModeSpec] = {
         name="w8_oz2_all",
         lin_cfg=(2, 1, 1),
         lm_cfg=(2, 1, 1),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+        p29_trainer=True,
+    ),
+    # P19/P61 MoE trainer-exact D3x2t (sw=2 everywhere, down/gate=(3,2,2), P7+512-seg)
+    "moe_d3x2t": ZeroTimModeSpec(
+        name="moe_d3x2t",
+        lin_cfg=(2, 2, 2),
+        lm_cfg=(2, 2, 2),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+        p29_trainer=True,
+        down_cfg=(3, 2, 2),
+        gate_cfg=(3, 2, 2),
+    ),
+    # P19/P61 MoE trainer-exact L2x2f (lin/down/gate/lm/qk=(2,2,2), pv=(3,2,2))
+    "l2x2f": ZeroTimModeSpec(
+        name="l2x2f",
+        lin_cfg=(2, 2, 2),
+        lm_cfg=(2, 2, 2),
         qk_cfg=(2, 2, 2),
         pv_cfg=(3, 2, 2),
         open_page_mode="p7_per_token",

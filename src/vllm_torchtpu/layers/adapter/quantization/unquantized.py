@@ -116,6 +116,9 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
                 return
             from torch.distributed import _functional_collectives as funcol
             from vllm.distributed import get_tp_group
+            from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+                GateLinear,
+            )
             from vllm.model_executor.layers.linear import RowParallelLinear
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 ozaki_row_amax_ftz,
@@ -142,7 +145,10 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
                     torch.distributed.all_reduce(
                         mx, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().cpu_group
                     )
-            bufs = preslice_weight_kn(layer, w_nk, mx, is_lm_head=False)
+            is_gate = isinstance(layer, GateLinear)
+            bufs = preslice_weight_kn(
+                layer, w_nk, mx, is_lm_head=False, is_gate=is_gate
+            )
             if w_nk.device.type == "tpu":
                 synchronize_tensors(bufs)
             return
@@ -417,6 +423,59 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+
+        from vllm_torchtpu import envs
+
+        if envs.TPU_ZERO_TIM_MODE != "off":
+            if self.moe.has_bias:
+                raise NotImplementedError(
+                    "TPU_ZERO_TIM_MODE does not yet support biased MoE experts."
+                )
+            if activation_str != "silu":
+                raise NotImplementedError(
+                    f"TPU_ZERO_TIM_MODE MoE requires silu activation, got {activation_str!r}."
+                )
+            use_ep = layer.moe_config.moe_parallel_config.use_ep
+            moe_tp_size = int(layer.moe_config.tp_size)
+            if use_ep and moe_tp_size > 1:
+                raise NotImplementedError(
+                    "TPU_ZERO_TIM_MODE MoE does not yet support hybrid TP+EP "
+                    f"(use_ep=True, tp_size={moe_tp_size})."
+                )
+            from torch.distributed import _functional_collectives as funcol
+            from vllm.distributed import get_tp_group
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_moe_w2_amax_ftz,
+                prebuild_zero_tim_moe_ops,
+                preslice_moe_weights,
+            )
+
+            prebuild_zero_tim_moe_ops(
+                topk=layer.moe_config.experts_per_token,
+                renormalize=bool(layer.renormalize),
+                scoring_func=str(layer.scoring_func),
+            )
+            mx_w2 = ozaki_moe_w2_amax_ftz(layer.w2_weight.data)
+            if not use_ep and moe_tp_size > 1:
+                if layer.w2_weight.device.type == "tpu":
+                    mx_w2 = funcol.all_reduce(
+                        mx_w2, "max", get_tp_group().device_group
+                    )
+                    if isinstance(mx_w2, funcol.AsyncCollectiveTensor):
+                        mx_w2 = funcol.wait_tensor(mx_w2)
+                else:
+                    torch.distributed.all_reduce(
+                        mx_w2,
+                        op=torch.distributed.ReduceOp.MAX,
+                        group=get_tp_group().cpu_group,
+                    )
+            bufs = preslice_moe_weights(
+                layer, layer.w13_weight.data, layer.w2_weight.data, mx_w2
+            )
+            if layer.w13_weight.device.type == "tpu":
+                synchronize_tensors(bufs)
+            return
+
         prebuild_fused_moe_kernel(
             topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
@@ -436,6 +495,71 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     ) -> torch.Tensor:
         """Forward pass using TPU-native GMM kernel."""
         layer = cast("TpuRoutedExperts", layer)
+        from vllm_torchtpu import envs
+
+        if (
+            envs.TPU_ZERO_TIM_MODE != "off"
+            and x.device.type == "tpu"
+            and hasattr(layer, "_ozaki_w13_sl")
+        ):
+            from torch.distributed import _functional_collectives as funcol
+            from vllm.distributed import get_ep_group, get_tp_group
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_bitkey_router_topk,
+                ozaki_moe_ep_combine,
+                ozaki_moe_epilogue_combine_tp,
+                ozaki_moe_forward_ep_local,
+                ozaki_moe_forward_tp1,
+                ozaki_moe_w13_act_tp,
+                ozaki_moe_w2_raw_tp,
+            )
+
+            topk_weights, topk_ids = ozaki_bitkey_router_topk(
+                router_logits,
+                topk=layer.moe_config.experts_per_token,
+                renormalize=bool(layer.renormalize),
+                scoring_func=str(layer.scoring_func),
+            )
+            if layer.capture_fn is not None:
+                layer.capture_fn(topk_ids)
+
+            use_ep = layer.moe_config.moe_parallel_config.use_ep
+            moe_tp_size = int(layer.moe_config.tp_size)
+            ep_size = int(layer.moe_config.ep_size)
+
+            if use_ep and ep_size > 1:
+                assert layer._experts_start is not None
+                ye_i32 = ozaki_moe_forward_ep_local(
+                    x, topk_ids, layer._experts_start, layer
+                )
+                ep_dev_group = get_ep_group().device_group
+                ye_i32 = funcol.all_reduce(ye_i32, "sum", ep_dev_group)
+                if isinstance(ye_i32, funcol.AsyncCollectiveTensor):
+                    ye_i32 = funcol.wait_tensor(ye_i32)
+                return ozaki_moe_ep_combine(ye_i32, topk_weights)
+
+            if not use_ep and moe_tp_size > 1:
+                act_loc, mx_loc, order, sorted_e, group_sizes = (
+                    ozaki_moe_w13_act_tp(x, topk_ids, layer)
+                )
+                tp_dev_group = get_tp_group().device_group
+                mx_global = funcol.all_reduce(mx_loc, "max", tp_dev_group)
+                if isinstance(mx_global, funcol.AsyncCollectiveTensor):
+                    mx_global = funcol.wait_tensor(mx_global)
+
+                g_cat_loc, eh_dn = ozaki_moe_w2_raw_tp(
+                    act_loc, mx_global, group_sizes, layer
+                )
+                g_cat_global = funcol.all_reduce(g_cat_loc, "sum", tp_dev_group)
+                if isinstance(g_cat_global, funcol.AsyncCollectiveTensor):
+                    g_cat_global = funcol.wait_tensor(g_cat_global)
+
+                return ozaki_moe_epilogue_combine_tp(
+                    g_cat_global, eh_dn, sorted_e, order, topk_weights, layer
+                )
+
+            return ozaki_moe_forward_tp1(x, topk_weights, topk_ids, layer)
+
         activation_str = self._tpu_activation_str
         assert activation_str is not None, (
             "[moe] process_weights_after_loading did not run for this layer"

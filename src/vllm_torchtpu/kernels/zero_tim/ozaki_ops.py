@@ -77,6 +77,17 @@ def ftz_bf16(x: jax.Array) -> jax.Array:
     return jnp.where(is_sub, jnp.zeros_like(x), x)
 
 
+def ftz_f32(x: jax.Array) -> jax.Array:
+    """Flush float32 subnormals and -0.0 to +0.0 (aligns B200 with TPU FTZ)."""
+    bits = lax.bitcast_convert_type(x, jnp.int32)
+    return jnp.where(
+        jnp.bitwise_and(jnp.right_shift(bits, jnp.int32(23)), jnp.int32(0xFF))
+        == jnp.int32(0),
+        jnp.float32(0.0),
+        x,
+    )
+
+
 def pow2_f32(n: jax.Array) -> jax.Array:
     """Exact 2^n in float32 via exponent bitcast."""
     return lax.bitcast_convert_type(
@@ -419,10 +430,18 @@ def rms_norm_sw(
 def add_rms_norm_sw(
     x: jax.Array, residual: jax.Array, w: jax.Array, eps: float = 1e-6
 ) -> tuple[jax.Array, jax.Array]:
-    """Canonical FP32 residual add -> bf16 cast, then canonical RMSNorm."""
-    new_res = (
-        ftz_bf16(x).astype(jnp.float32) + ftz_bf16(residual).astype(jnp.float32)
-    ).astype(jnp.bfloat16)
+    """Canonical FP32 residual add -> bf16 cast, then canonical RMSNorm.
+
+    When ``x`` is already float32 (e.g. Zero-TIM MoE combine output), sums in
+    FP32 directly without premature BF16 truncation (matching P19/P61 0-ULP).
+    """
+    xf = ftz_f32(x) if x.dtype == jnp.float32 else ftz_bf16(x).astype(jnp.float32)
+    rf = (
+        ftz_f32(residual)
+        if residual.dtype == jnp.float32
+        else ftz_bf16(residual).astype(jnp.float32)
+    )
+    new_res = ftz_bf16((xf + rf).astype(jnp.bfloat16))
     return rms_norm_sw(new_res, w, eps=eps), new_res
 
 

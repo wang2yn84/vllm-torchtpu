@@ -137,6 +137,17 @@ class VllmMoERunner(MoERunner):
             self.moe_config, "skip_final_all_reduce", False
         ):
             return True
+        # Zero-TIM unquantized MoE owns its exact AllReduce(MAX) + int32
+        # AllReduce(SUM) inside VllmUnquantizedFusedMoEMethod.
+        if envs.TPU_ZERO_TIM_MODE != "off" and not getattr(
+            self.moe_config, "skip_final_all_reduce", False
+        ):
+            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+                VllmUnquantizedFusedMoEMethod,
+            )
+
+            if isinstance(self._quant_method, VllmUnquantizedFusedMoEMethod):
+                return True
         if not envs.USE_MOE_FUSED_EP_KERNEL or getattr(
             self.moe_config, "skip_final_all_reduce", False
         ):
