@@ -661,8 +661,14 @@ class PallasAttentionBackend(AttentionBackend):
                     "TPU_ZERO_TIM_PRESLICED_KV requires head_size=128 and "
                     f"block_size=128 (got {head_size=}, {block_size=})."
                 )
+            vllm_config = get_current_vllm_config_or_none()
             n_slots = presliced_kv_n_slots(
-                num_kv_heads, spec.qk_cfg[1], spec.pv_cfg[1]
+                num_kv_heads,
+                spec.qk_cfg[1],
+                spec.pv_cfg[1],
+                # A rejected draft can un-fill a page its write sealed.
+                keep_open_view=vllm_config is not None
+                and vllm_config.speculative_config is not None,
             )
             return (num_blocks, n_slots, 1, block_size, padded_head_size)
         # vLLM's OffloadingConnectorWorker.register_kv_caches probes this
@@ -1713,6 +1719,28 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     f"seq_along_lane={self._pool_is_seq_along_lane}, "
                     f"block_major={self._bm_kernel}, dcp={self.dcp_world_size})."
                 )
+            if (
+                envs.TPU_ZERO_TIM_PRESLICED_KV
+                and vllm_config is not None
+                and vllm_config.speculative_config is not None
+            ):
+                from vllm_torchtpu.kernels.zero_tim.mode_spec import (
+                    get_zero_tim_spec,
+                    presliced_kv_n_slots,
+                )
+
+                zt = get_zero_tim_spec(envs.TPU_ZERO_TIM_MODE)
+                want = presliced_kv_n_slots(
+                    self.num_kv_heads, zt.qk_cfg[1], zt.pv_cfg[1], keep_open_view=True
+                )
+                if kv_cache.shape[1] != want:
+                    # Sealing over the open view would corrupt pages that a
+                    # rejected draft un-fills.
+                    raise ValueError(
+                        "TPU_ZERO_TIM_PRESLICED_KV with speculative decoding needs "
+                        f"the keep-open-view page ({want} slots), got "
+                        f"{kv_cache.shape[1]}."
+                    )
             if (
                 envs.TPU_ZERO_TIM_PRESLICED_KV
                 and self.kv_sharing_target_layer_name is not None

@@ -86,14 +86,32 @@ class PreslicedKVLayout:
     h_kv: int
     sk: int
     sv: int
+    # Keep the bf16 open view when sealing: the slices go after it instead of
+    # over it. Required by speculative decoding, where a draft may write slot
+    # 127 (sealing the page) and then be rejected: the page is open again and
+    # must still hold its bf16 K/V (see `mode_spec.presliced_kv_n_slots`).
+    keep_open: bool = False
+
+    @classmethod
+    def for_n_slots(cls, h_kv: int, sk: int, sv: int, n_slots: int) -> "PreslicedKVLayout":
+        """The layout whose page has `n_slots` slots (raises if neither fits)."""
+        for keep_open in (False, True):
+            if presliced_kv_n_slots(h_kv, sk, sv, keep_open_view=keep_open) == n_slots:
+                return cls(h_kv, sk, sv, keep_open)
+        raise ValueError(f"no pre-sliced KV layout with {n_slots} slots ({h_kv=}, {sk=}, {sv=})")
 
     @property
     def rows_tok(self) -> int:
         return open_rows_per_token(self.h_kv)
 
     @property
+    def slices0(self) -> int:
+        """First slot of the sealed slices (K^T slices, exponent, V slices)."""
+        return self.rows_tok if self.keep_open else 0
+
+    @property
     def slot_e(self) -> int:
-        return self.h_kv * self.sk
+        return self.slices0 + self.h_kv * self.sk
 
     @property
     def vs0(self) -> int:
@@ -101,12 +119,15 @@ class PreslicedKVLayout:
 
     @property
     def n_slots(self) -> int:
-        n = max(self.vs0 + self.h_kv * self.sv, self.rows_tok)
-        assert n == presliced_kv_n_slots(self.h_kv, self.sk, self.sv)
+        end = self.vs0 + self.h_kv * self.sv
+        n = end if self.keep_open else max(end, self.rows_tok)
+        assert n == presliced_kv_n_slots(
+            self.h_kv, self.sk, self.sv, keep_open_view=self.keep_open
+        )
         return n
 
     def kt(self, h: int, j: int) -> int:
-        return h * self.sk + j
+        return self.slices0 + h * self.sk + j
 
     def vs(self, h: int, j: int) -> int:
         return self.vs0 + h * self.sv + j
@@ -215,11 +236,12 @@ def seal_pages_xla(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout) -> jax
     e = e.at[:, 0:h, :].set(ek[..., 0].astype(jnp.float32))
     e = e.at[:, h : 2 * h, :].set(ev[:, :, 0, :].astype(jnp.float32))
     page = jnp.concatenate([kt, e[:, None], vs], axis=1)
-    if page.shape[1] < lay.n_slots:
-        page = jnp.pad(page, ((0, 0), (0, lay.n_slots - page.shape[1]), (0, 0), (0, 0)))
-    page = page.astype(kv.dtype)  # [S, n_slots, 128, 128]
+    n_out = lay.n_slots - lay.slices0
+    if page.shape[1] < n_out:
+        page = jnp.pad(page, ((0, 0), (0, n_out - page.shape[1]), (0, 0), (0, 0)))
+    page = page.astype(kv.dtype)  # [S, n_slots - slices0, 128, 128]
     blk_d = jnp.where(blk >= 0, blk, num_blocks)
-    return kv.at[blk_d, :, 0].set(page, mode="drop")
+    return kv.at[blk_d, lay.slices0 :, 0].set(page, mode="drop")
 
 
 def presliced_from_bf16_cache(kv5d: jax.Array, sealed: jax.Array, lay: PreslicedKVLayout) -> jax.Array:
@@ -402,7 +424,12 @@ def seal_pages_pallas(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout, aft
                         out_buf[lay.vs(hh, j), 0] = vsl[j].astype(jnp.bfloat16)
                     e_buf[pl.ds(h + hh, 1), :] = ev.astype(jnp.float32)
                 out_buf[lay.slot_e, 0] = e_buf[...].astype(jnp.bfloat16)
-                cp_out = pltpu.make_async_copy(out_buf, kv_out_ref.at[b], sem.at[1])
+                n_out = n_slots - lay.slices0
+                cp_out = pltpu.make_async_copy(
+                    out_buf.at[pl.ds(lay.slices0, n_out)],
+                    kv_out_ref.at[b, pl.ds(lay.slices0, n_out)],
+                    sem.at[1],
+                )
                 cp_out.start()
                 cp_out.wait()
 
@@ -467,8 +494,7 @@ def pallas_ozaki_rpa_presliced(
     gqa = h_q // h_kv
     sq, sk, mo_qk = qk_cfg
     sp, sv, mo_pv = pv_cfg
-    lay = PreslicedKVLayout(h_kv, sk, sv)
-    assert lay.n_slots == n_slots, (lay.n_slots, n_slots)
+    lay = PreslicedKVLayout.for_n_slots(h_kv, sk, sv, n_slots)
     sc = float(np.float32(sm_scale))
 
     max_num_seqs = seq_lens.shape[0]
@@ -761,7 +787,7 @@ def pallas_ozaki_rpa_presliced(
                         pev = _pe_from_e(
                             jnp.stack([e_f[h_kv + h : h_kv + h + 1, :] for h in range(h_kv)], axis=0)
                         )
-                        kt = kv_buf_ref[cur, pl.ds(0, h_kv * sk), 0]  # [H*sk, d, tok]
+                        kt = kv_buf_ref[cur, pl.ds(lay.slices0, h_kv * sk), 0]  # [H*sk, d, tok]
                         s = _qk(kt, sk, pek, nt=False) * jnp.float32(sc)
                         p, alpha = _softmax(s)
                         vs = kv_buf_ref[cur, pl.ds(lay.vs0, h_kv * sv), 0]  # [H*sv, tok, d]

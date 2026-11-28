@@ -295,6 +295,61 @@ def test_presliced_slot_count_is_single_owner(h_kv, sk, sv, want):
     assert lay.vs0 + h_kv * sv <= want and lay.rows_tok <= want
 
 
+@pytest.mark.parametrize(
+    ("h_kv", "sk", "sv", "want"),
+    [(8, 3, 3, 65), (8, 2, 2, 49), (4, 2, 2, 33), (2, 2, 2, 25)],
+)
+def test_presliced_keep_open_slot_count(h_kv, sk, sv, want):
+    """Speculative decoding layout: slices follow the open view, never overlap it."""
+    assert mode_spec.presliced_kv_n_slots(h_kv, sk, sv, keep_open_view=True) == want
+    lay = pallas_ozaki_kv.PreslicedKVLayout.for_n_slots(h_kv, sk, sv, want)
+    assert lay.keep_open and lay.n_slots == want
+    assert lay.kt(0, 0) == lay.slices0 == lay.rows_tok
+    assert lay.vs(h_kv - 1, sv - 1) == want - 1
+    plain = pallas_ozaki_kv.PreslicedKVLayout.for_n_slots(
+        h_kv, sk, sv, mode_spec.presliced_kv_n_slots(h_kv, sk, sv)
+    )
+    assert not plain.keep_open and plain.slices0 == 0
+    with pytest.raises(ValueError, match="no pre-sliced KV layout"):
+        pallas_ozaki_kv.PreslicedKVLayout.for_n_slots(h_kv, sk, sv, want + 1)
+
+
+@pytest.mark.parametrize("keep_open", [False, True])
+def test_presliced_seal_keeps_open_view_only_with_keep_open(keep_open):
+    """A sealed page is still readable as bf16 iff the keep-open layout is used.
+
+    Under speculative decoding a draft that writes slot 127 seals the page; if
+    the draft is rejected the page is open again and attention reads its bf16
+    view, which the default layout has overwritten with slices.
+    """
+    h_kv = 8
+    lay = pallas_ozaki_kv.PreslicedKVLayout(h_kv, 2, 2, keep_open)
+    nb = 8 * 4 + 1
+    kv = jnp.full((nb, lay.n_slots, 1, 128, 128), 7.0, jnp.bfloat16)
+    sl, bt, qs, nr = _ragged_meta([128], [0])
+    t_pad = 128
+    rng = np.random.default_rng(69)
+    k = ozaki_ops.ftz_bf16(jnp.asarray(rng.standard_normal((t_pad, h_kv, 128)), jnp.bfloat16))
+    v = ozaki_ops.ftz_bf16(jnp.asarray(rng.standard_normal((t_pad, h_kv, 128)), jnp.bfloat16))
+    valid, blk, poff = pallas_ozaki_kv.token_positions(sl, bt, qs, nr, t_pad)
+    kv = pallas_ozaki_kv.write_tokens(kv, k, v, valid, blk, poff, lay)
+    seal = pallas_ozaki_kv.seal_list(valid, blk, poff, t_pad, 8, nb)
+    sealed = pallas_ozaki_kv.seal_pages_xla(kv, seal, lay)
+    kk, vv = pallas_ozaki_kv.open_view_xla(sealed, lay)
+    same = bool(
+        np.array_equal(np.asarray(kk[0, :, :]), np.asarray(jnp.swapaxes(k, 0, 1)))
+        and np.array_equal(np.asarray(vv[0, :, :]), np.asarray(jnp.swapaxes(v, 0, 1)))
+    )
+    assert same == keep_open
+    kf = k.astype(jnp.float32)
+    for h in range(h_kv):
+        _, k1, _, ek = ozaki_ops.oz3_slice_2d(kf[:, h])
+        np.testing.assert_array_equal(np.asarray(sealed[0, lay.slot_e, 0, h], np.int32), np.asarray(ek))
+        np.testing.assert_array_equal(
+            np.asarray(sealed[0, lay.kt(h, 1), 0], np.float32).T, np.asarray(k1, np.float32)
+        )
+
+
 def test_slice_along_matches_oz3_rows_and_columns():
     """XLA seal-time slicing == canonical oz3_slice_2d per row (K) and per column (V)."""
     rng = np.random.default_rng(67)
@@ -373,6 +428,19 @@ def test_presliced_kv_cache_shape_env_gated(monkeypatch):
     assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == (10, 49, 1, 128, 128)
     monkeypatch.setenv("TPU_ZERO_TIM_MODE", "w8_oz2")
     assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == (10, 33, 1, 128, 128)
+    import types
+
+    from vllm_torchtpu.layers.adapter import attention as attn_mod
+
+    # Speculative decoding: the slices must not overwrite the open view.
+    monkeypatch.setattr(
+        attn_mod,
+        "get_current_vllm_config_or_none",
+        lambda: types.SimpleNamespace(speculative_config=object()),
+    )
+    assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == (
+        10, 49, 1, 128, 128)
+    monkeypatch.setattr(attn_mod, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setenv("TPU_ZERO_TIM_MODE", "d3x2t_xla")
     with pytest.raises(ValueError, match="Pallas"):
         PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16")

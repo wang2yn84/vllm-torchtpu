@@ -117,12 +117,15 @@ ZERO_TIM_MODE_SPECS: dict[str, ZeroTimModeSpec] = {
 }
 
 
-def presliced_kv_n_slots(h_kv: int, sk: int, sv: int) -> int:
+def presliced_kv_n_slots(h_kv: int, sk: int, sv: int, keep_open_view: bool = False) -> int:
     """Slots (128x128 bf16 tiles) per pre-sliced KV page.
 
     A sealed page holds sk K^T + sv V slices per head + 1 exponent slot; an open
     page holds its bf16 K/V token-major in the first 16 * ceil(2 * h_kv / 16)
     slots, which sealing overwrites (see kernels/zero_tim/pallas_ozaki_kv.py).
+    With `keep_open_view` (speculative decoding) the slices follow the open
+    view instead: a rejected draft can un-fill a page that its write sealed,
+    and the page must then still be readable as bf16.
 
     Single owner of the layout size used by both the KV allocator
     (`PallasAttentionBackend.get_kv_cache_shape`) and the kernels
@@ -132,7 +135,9 @@ def presliced_kv_n_slots(h_kv: int, sk: int, sv: int) -> int:
         raise ValueError(f"pre-sliced KV exponent slot holds 1..64 KV heads, got {h_kv}")
     if sk + sv < 2:
         raise ValueError(f"pre-sliced KV needs sk + sv >= 2, got {sk=} {sv=}")
-    return max(h_kv * (sk + sv) + 1, -(-2 * h_kv // 16) * 16)
+    sealed = h_kv * (sk + sv) + 1
+    open_rows = -(-2 * h_kv // 16) * 16
+    return open_rows + sealed if keep_open_view else max(sealed, open_rows)
 
 
 def get_zero_tim_spec(mode: str) -> ZeroTimModeSpec:
