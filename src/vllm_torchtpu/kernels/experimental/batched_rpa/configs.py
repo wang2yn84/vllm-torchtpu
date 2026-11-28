@@ -174,6 +174,7 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    fp32_softmax: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -198,6 +199,10 @@ class ServingConfigs:
     @property
     def page_size_mask(self) -> int:
         return self.page_size - 1
+
+    @property
+    def dtype_acc(self) -> jnp.dtype:
+        return jnp.float32 if self.fp32_softmax else self.dtype_out
 
     @property
     def packing_q(self) -> int:

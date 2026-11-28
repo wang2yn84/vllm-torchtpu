@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
+    VLLM_RPA_FP32_SOFTMAX: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
@@ -1093,6 +1094,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
+    # Keep batched_rpa online-softmax state (qk, m, l, acc, pv) in FP32 to eliminate
+    # long-context BF16 drift under RL sampling; registered here so
+    # compute_tpu_compilation_hash separates BF16 vs FP32 compile-cache entries.
+    "VLLM_RPA_FP32_SOFTMAX": env_bool("VLLM_RPA_FP32_SOFTMAX"),
     # Evict host page cache for checkpoint weight files via posix_fadvise
     # after loading into TPU HBM.
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(

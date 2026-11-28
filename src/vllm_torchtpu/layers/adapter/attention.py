@@ -1076,6 +1076,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            envs.VLLM_RPA_FP32_SOFTMAX,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1119,6 +1120,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            envs.VLLM_RPA_FP32_SOFTMAX,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
