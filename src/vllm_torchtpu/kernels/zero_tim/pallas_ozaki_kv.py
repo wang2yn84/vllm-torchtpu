@@ -510,7 +510,15 @@ def pallas_ozaki_rpa_presliced(
         )
 
     is_decode_bucket = t_pad <= 64
-    bq_tok = 1 if is_decode_bucket else 16
+    # Speculative verify buckets (64 < t_pad <= 512) carry short per-request
+    # query chunks (K+1 <= 8): bq_tok=8 keeps one KV-page scan per request while
+    # halving padded VPU/MXU rows vs bq_tok=16 (-25% kernel latency, 0-ULP).
+    if is_decode_bucket:
+        bq_tok = 1
+    elif lay.keep_open and t_pad <= 512:
+        bq_tok = 8
+    else:
+        bq_tok = 16
     # "p29_trainer": the P29/P61 Zero-TIM trainer attention (W8-Oz modes): the
     # query's own page uses an exact FP32 per-token P x V tree (no Ozaki) in
     # decode and prefill, and keys are merged per 512-token segment.
@@ -573,7 +581,12 @@ def pallas_ozaki_rpa_presliced(
         def _kv_copy(r, kb, slot, sealed: bool):
             src = kv_hbm_ref.at[bt_ref[r, kb]]
             if sealed:
-                return pltpu.make_async_copy(src, kv_buf_ref.at[slot], kv_sems.at[slot])
+                n_sl = n_slots - lay.slices0
+                return pltpu.make_async_copy(
+                    src.at[pl.ds(lay.slices0, n_sl)],
+                    kv_buf_ref.at[slot, pl.ds(lay.slices0, n_sl)],
+                    kv_sems.at[slot],
+                )
             return pltpu.make_async_copy(
                 src.at[pl.ds(0, n_open)], kv_buf_ref.at[slot, pl.ds(0, n_open)], kv_sems.at[slot]
             )
