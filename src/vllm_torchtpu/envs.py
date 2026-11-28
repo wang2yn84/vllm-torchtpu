@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
+    VLLM_TPU_FAST_RELOAD: bool = True
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -1323,6 +1324,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Enable TPU-native batched async in-place HBM weight reload & partial/delta sync.
+    "VLLM_TPU_FAST_RELOAD": env_bool("VLLM_TPU_FAST_RELOAD", default=True),
 }
 
 
