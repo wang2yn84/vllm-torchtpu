@@ -267,6 +267,75 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     assert [op for gm in graphs + token_graphs for op in _ops_outside_aten(gm)] == []
 
 
+@pytest.mark.parametrize("is_async_drafter", [True, False])
+def test_processed_logprobs_sweep_holds_no_collective(monkeypatch, is_async_drafter):
+    """Processed-logprobs sweep warms FP32 return_processed_logits graphs for both
+    async drafters and ngram with zero collectives and zero custom ops."""
+    graphs: list[torch.fx.GraphModule] = []
+    sampler_graphs: dict[str, list[torch.fx.GraphModule]] = {}
+    for name in (
+        "_greedy_rejection_sample_with_segment",
+        "_random_rejection_sample_with_segment",
+        "_random_rejection_sample_with_processed_logits",
+        "_gather_spec_sampling_params_compiled",
+    ):
+        sampler_graphs[name] = []
+        monkeypatch.setattr(
+            rs, name, _recording(getattr(rs, name), graphs, sampler_graphs[name])
+        )
+    monkeypatch.setattr(
+        tpu_runner,
+        "gather_spec_sampling_params",
+        lambda t, k, p, s: rs._gather_spec_sampling_params_compiled(t, k, p, s),
+    )
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+
+    runner = SimpleNamespace(
+        _is_async_drafter=is_async_drafter,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        model_config=SimpleNamespace(logprobs_mode="processed_logprobs"),
+        rejection_sampler=rs.RejectionSampler(None, torch.device("cpu")),
+        num_tokens_paddings=[8, 16],
+        num_reqs_paddings=[2, 4],
+        max_num_reqs=4,
+        vocab_size=16,
+        _greedy_head_owner=None,
+        _hidden_states_dtype=torch.bfloat16,
+        device="cpu",
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _topk_candidate_blocks=lambda: 0,
+    )
+    runner.spec_bonus_and_target_logits = functools.partial(
+        _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
+    )
+    runner.spec_gather_bonus_and_target_logits = functools.partial(
+        _recording(TPUModelRunner.spec_gather_bonus_and_target_logits, graphs), None
+    )
+    runner._spec_verify_bucket_reachable = functools.partial(
+        TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(
+            cache_size_limit=1024, accumulated_recompile_limit=1024
+        ):
+            TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    finally:
+        torch._dynamo.reset()
+
+    shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
+    assert shapes > 0
+    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * 2
+    assert (
+        len(sampler_graphs["_random_rejection_sample_with_processed_logits"])
+        == shapes * 2
+    )
+    assert len(sampler_graphs["_gather_spec_sampling_params_compiled"]) == shapes
+    assert [op for gm in graphs for op in _ops_outside_aten(gm)] == []
+
+
 @torch.library.custom_op("rotation_sweep_test::exchange", mutates_args=())
 def _exchange(x: torch.Tensor) -> torch.Tensor:
     return x.clone()

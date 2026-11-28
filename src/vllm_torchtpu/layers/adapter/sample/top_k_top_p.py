@@ -377,8 +377,10 @@ def gumbel_noise_from_uniform(u: torch.Tensor) -> torch.Tensor:
 def apply_temperature_fp32(
     logits: torch.Tensor, temperatures: torch.Tensor
 ) -> torch.Tensor:
-    """Scale logits by temperatures in float32, leaving greedy rows (T=0) at scale 1."""
-    safe = torch.where(temperatures == 0.0, 1.0, temperatures).to(torch.float32)
+    """Scale logits by temperatures in float32, leaving greedy rows at scale 1."""
+    safe = torch.where(
+        temperatures <= SAMPLING_EPS, 1.0, temperatures.to(torch.float32)
+    )
     return logits.to(torch.float32) / safe
 
 
@@ -409,12 +411,20 @@ def reconstruct_processed_logits(
     scaled_logits: torch.Tensor,
     masked_logits: torch.Tensor,
     apply_topk_topp: bool,
+    temperatures: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Replace MASKED_LOGIT_VALUE sentinels with -inf for processed_* logprobs."""
+    """Replace MASKED_LOGIT_VALUE sentinels with -inf for processed_* logprobs.
+
+    When `temperatures` is given, greedy rows (`temperatures <= SAMPLING_EPS`)
+    keep unmasked float32 `scaled_logits` even if `top_k` or `top_p` is set.
+    """
     if not apply_topk_topp:
         return scaled_logits
-    return torch.where(
+    processed = torch.where(
         masked_logits > MASKED_LOGIT_VALUE,
         masked_logits,
         torch.full_like(masked_logits, float("-inf")),
     )
+    if temperatures is not None:
+        processed = torch.where(temperatures <= SAMPLING_EPS, scaled_logits, processed)
+    return processed

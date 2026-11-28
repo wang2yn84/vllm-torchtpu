@@ -24,13 +24,23 @@ from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
+    gather_spec_sampling_params,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
+    SAMPLING_EPS,
     apply_top_k_top_p,
 )
-from vllm_torchtpu.runner import min_tokens, repetition_penalty, tpu_runner
+from vllm_torchtpu.runner import min_tokens, repetition_penalty, spec_logprobs, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import (
+    INVALID_TOKEN_ID,
+    LogprobsChunk,
+    logprobs_lists,
+)
 
 VOCAB = 2 * CANDIDATE_BLOCK
 PADDED_ROWS = 16
@@ -782,3 +792,561 @@ def test_raw_logprobs_keeps_logits_dtype_temperature_staging() -> None:
     proc_runner = _tpu_runner(reqs, "processed_logprobs", VOCAB)
     proc_temps, _, _ = proc_runner._build_padded_sampling_params(0, 4, logits)
     assert proc_temps.dtype == torch.float32
+
+
+def _build_spec_verify_metadata(
+    draft_lengths: list[int],
+    draft_tokens: list[int],
+    padded_num_reqs: int,
+    padded_num_tokens: int,
+) -> SimpleNamespace:
+    """Build SpecDecodeMetadata matching SpeculativeDecodingManager padding."""
+    dl = np.asarray(draft_lengths, dtype=np.int32)
+    num_sampled = dl + 1
+    cu_sampled = np.cumsum(num_sampled)
+    bonus_idx = cu_sampled - 1
+    target_idx = (
+        np.repeat(cu_sampled - num_sampled, dl)
+        + np.concatenate([np.arange(n, dtype=np.int32) for n in dl])
+        if dl.any()
+        else np.array([], dtype=np.int32)
+    )
+    seg = np.repeat(np.arange(len(dl), dtype=np.int64), dl)
+    grp = (
+        np.concatenate([np.arange(n, dtype=np.int32) for n in dl])
+        if dl.any()
+        else np.array([], dtype=np.int32)
+    )
+
+    p_bonus = np.zeros(padded_num_reqs, dtype=np.int32)
+    p_bonus[: len(bonus_idx)] = bonus_idx
+    p_dl = np.zeros(padded_num_reqs, dtype=np.int32)
+    p_dl[: len(dl)] = dl
+    p_draft = np.zeros(padded_num_tokens, dtype=np.int32)
+    p_draft[: len(draft_tokens)] = draft_tokens
+    p_target = np.zeros(padded_num_tokens, dtype=np.int32)
+    p_target[: len(target_idx)] = target_idx
+    p_seg = np.full(padded_num_tokens, len(dl), dtype=np.int64)
+    p_seg[: len(seg)] = seg
+    p_grp = np.zeros(padded_num_tokens, dtype=np.int32)
+    p_grp[: len(grp)] = grp
+
+    return SimpleNamespace(
+        draft_token_ids=torch.from_numpy(p_draft),
+        draft_lengths=torch.from_numpy(p_dl),
+        draft_lengths_cpu=dl,
+        target_logits_indices=torch.from_numpy(p_target),
+        bonus_logits_indices=torch.from_numpy(p_bonus),
+        final_logits_indices=torch.arange(padded_num_tokens, dtype=torch.int32),
+        segment_ids=torch.from_numpy(p_seg),
+        group_indices=torch.from_numpy(p_grp),
+    )
+
+
+def _spec_verify_runner(
+    reqs: SimpleNamespace,
+    mode: str,
+    vocab: int,
+    max_draft_tokens: int,
+    *,
+    max_logprobs: int = 4,
+    stop_token: int | None = None,
+    blocked_token: int | None = None,
+    structured: bool = False,
+) -> tuple[SimpleNamespace, dict]:
+    """Minimal runner capable of exercising `_sample_spec_verify_chunk`."""
+    runner = _tpu_runner(reqs, mode, vocab)
+    runner.device = torch.device("cpu")
+    runner.model_config.max_logprobs = max_logprobs
+    runner.speculative_config = SimpleNamespace(
+        method="ngram",
+        num_speculative_tokens=max_draft_tokens,
+        rejection_sample_method="standard",
+        synthetic_acceptance_rates=None,
+    )
+    runner.rejection_sampler = RejectionSampler(
+        runner.speculative_config, torch.device("cpu")
+    )
+    runner._topk_candidate_blocks = lambda: 0
+    runner._greedy_sample = lambda x: torch.argmax(x, dim=-1, keepdim=True)
+    runner._stage_timing = MagicMock()
+    runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
+
+    def _mask_spec_logits(
+        target_logits,
+        bonus_logits,
+        _grammar_output,
+        _sched_spec,
+        _draft_lens_cpu,
+        _start,
+        _end,
+    ):
+        if blocked_token is not None:
+            if target_logits is not None:
+                target_logits = target_logits.clone()
+                target_logits[:, blocked_token] = float("-inf")
+            if bonus_logits is not None:
+                bonus_logits = bonus_logits.clone()
+                bonus_logits[:, blocked_token] = float("-inf")
+        return target_logits, bonus_logits
+
+    def _mask_invalid_drafts(draft_token_ids, *_args, **_kwargs):
+        if blocked_token is None:
+            return draft_token_ids
+        return torch.where(
+            draft_token_ids == blocked_token,
+            torch.full_like(draft_token_ids, INVALID_TOKEN_ID),
+            draft_token_ids,
+        )
+
+    runner.structured_decoding_manager = SimpleNamespace(
+        mask_spec_logits=_mask_spec_logits,
+        mask_invalid_draft_tokens=_mask_invalid_drafts,
+    )
+    for name in (
+        "_sampling_temp_dtype",
+        "_sampler_topk_candidates",
+        "_sample_chunk_logits",
+        "_sample_plain_chunk",
+        "_sample_spec_verify_chunk",
+        "_mask_min_tokens",
+        "sample_with_processed_logits",
+        "spec_bonus_and_target_logits",
+        "spec_gather_bonus_and_target_logits",
+        "spec_logprob_row_tokens",
+        "gather_logprobs",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+
+    min_state = (
+        {0: (max_draft_tokens + 2, 0, (stop_token,), structured)}
+        if stop_token is not None
+        else {}
+    )
+    return runner, min_state
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "mixed_temp_topkp",
+        "all_greedy_min_tokens",
+        "all_greedy_grammar_min_tokens",
+        "non_greedy_grammar_min_tokens_proc",
+        "full_bucket_no_oob",
+    ],
+)
+def test_spec_verify_chunk_logprobs_match_vllm(mode: str, preset: str) -> None:
+    """Spec-verify logprobs match vLLM Sampler across modes, masks, and full buckets."""
+    vocab = 32
+    max_k = 3
+    gen = torch.Generator().manual_seed(17)
+    stop_token = None
+    blocked_token = None
+    proc_boost_token = None
+    grammar_output = None
+
+    if preset == "mixed_temp_topkp":
+        params = [
+            {"temperature": 0.7},
+            {"temperature": 0.6, "top_k": 5},
+            {"temperature": 0.8, "top_p": 0.85},
+            {"temperature": 0.0},
+        ]
+        draft_lengths = [3, 2, 1, 0]
+        padded_reqs, padded_tokens = 8, 16
+    elif preset == "all_greedy_min_tokens":
+        params = [{"temperature": 0.0}, {"temperature": 0.0}]
+        draft_lengths = [2, 1]
+        padded_reqs, padded_tokens = 4, 8
+        stop_token = 30
+    elif preset == "all_greedy_grammar_min_tokens":
+        params = [{"temperature": 0.0}, {"temperature": 0.0}]
+        draft_lengths = [2, 1]
+        padded_reqs, padded_tokens = 4, 8
+        stop_token = 30
+        blocked_token = 31
+        grammar_output = object()
+    elif preset == "non_greedy_grammar_min_tokens_proc":
+        params = [{"temperature": 0.7, "top_k": 6}, {"temperature": 0.6}]
+        draft_lengths = [2, 1]
+        padded_reqs, padded_tokens = 4, 8
+        stop_token = 30
+        blocked_token = 31
+        proc_boost_token = 12
+        grammar_output = object()
+    else:
+        # Socrates Q3 regression: num_reqs == padded_num_reqs == 8, so padded
+        # segment_ids hold sentinel 8 == params.temperatures.shape[0].
+        params = [
+            {"temperature": 0.7, "top_k": 6} if i % 2 == 0 else {"temperature": 0.6}
+            for i in range(8)
+        ]
+        draft_lengths = [3, 2, 3, 1, 2, 0, 3, 2]
+        padded_reqs, padded_tokens = 8, 32
+
+    total_verify_rows = sum(d + 1 for d in draft_lengths)
+    raw_logits = torch.randn(total_verify_rows, vocab, generator=gen, dtype=torch.float32)
+    if blocked_token is not None:
+        raw_logits[:, blocked_token] = 12.0
+    if stop_token is not None:
+        raw_logits[:, stop_token] = 10.0
+
+    # Pick realistic drafts (some matching argmax so both accept & recover occur).
+    draft_tokens: list[int] = []
+    cursor = 0
+    for r, dl in enumerate(draft_lengths):
+        for g in range(dl):
+            row = raw_logits[cursor + g]
+            tok = int(torch.argmax(row).item()) if g % 2 == 0 else (g + r + 3) % 20
+            draft_tokens.append(tok)
+        cursor += dl + 1
+
+    reqs = _requests(params, vocab)
+    runner, min_state = _spec_verify_runner(
+        reqs,
+        mode,
+        vocab,
+        max_k,
+        max_logprobs=4,
+        stop_token=stop_token,
+        blocked_token=blocked_token,
+        structured=grammar_output is not None,
+    )
+    md = _build_spec_verify_metadata(
+        draft_lengths, draft_tokens, padded_reqs, padded_tokens
+    )
+    padded_logits = torch.zeros(padded_tokens, vocab, dtype=torch.float32)
+    padded_logits[:total_verify_rows] = raw_logits
+
+    class _BoostProc:
+        def prepare_logits(
+            self, target_l, bonus_l, draft_ids, _seg, _grp, _max_k
+        ):
+            target_l = target_l.clone()
+            bonus_l = bonus_l.clone()
+            target_l[:, proc_boost_token] += 1.5
+            bonus_l[:, proc_boost_token] += 1.5
+            return target_l, bonus_l, draft_ids
+
+        def finish(self, _next_tokens):
+            pass
+
+    processors = (_BoostProc(),) if proc_boost_token is not None else ()
+    need_processed = mode in MODES
+    lp_out: list[spec_logprobs.SpecVerifyLogprobs] = []
+
+    with torch.compiler.set_stance("force_eager"):
+        next_tokens = runner._sample_spec_verify_chunk(
+            padded_logits,
+            md,
+            grammar_output,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            len(params),
+            bool(reqs.greedy.all()),
+            torch.Generator().manual_seed(23),
+            False,
+            min_state,
+            processors,
+            processed_out=lp_out if need_processed else None,
+        )
+        if need_processed:
+            lp_tensors = spec_logprobs.gather_spec_processed_logprobs(
+                runner.gather_logprobs,
+                runner.spec_logprob_row_tokens,
+                next_tokens,
+                md,
+                lp_out[0],
+            )
+        else:
+            row_tokens = runner.spec_logprob_row_tokens(
+                next_tokens,
+                md.bonus_logits_indices,
+                md.draft_lengths,
+                md.final_logits_indices,
+            )
+            lp_tensors = runner.gather_logprobs(padded_logits, row_tokens)
+
+    emitted_per_req = [
+        [int(t) for t in next_tokens[r].tolist() if t != INVALID_TOKEN_ID]
+        for r in range(len(params))
+    ]
+    gen_lens = [len(toks) for toks in emitted_per_req]
+    row_starts = np.concatenate(([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1]))
+    collected = logprobs_lists([LogprobsChunk(lp_tensors, row_starts)], gen_lens)
+
+    # Compare every emitted token across every request against vLLM Sampler.
+    row_offset = 0
+    for r, (param, dl, emitted) in enumerate(zip(params, draft_lengths, emitted_per_req)):
+        req_lp = collected.slice_request(r, len(emitted))
+        single_req = _requests([param], vocab)
+        for slot_idx, tok in enumerate(emitted):
+            row_logits = raw_logits[row_offset + slot_idx : row_offset + slot_idx + 1].clone()
+            if need_processed:
+                if blocked_token is not None:
+                    row_logits[:, blocked_token] = float("-inf")
+                if stop_token is not None and r == 0:
+                    row_logits[:, stop_token] = float("-inf")
+                if proc_boost_token is not None:
+                    row_logits[:, proc_boost_token] += 1.5
+            vllm_meta = _vllm_sampling_metadata(single_req, vocab, max_num_logprobs=4)
+            vllm_out = Sampler(logprobs_mode=mode).forward(row_logits.clone(), vllm_meta)
+            assert vllm_out.logprobs_tensors is not None
+            vllm_full_meta = _vllm_sampling_metadata(
+                single_req, vocab, max_num_logprobs=-1
+            )
+            vllm_full = Sampler(logprobs_mode=mode).forward(
+                row_logits.clone(), vllm_full_meta
+            )
+            assert vllm_full.logprobs_tensors is not None
+
+            assert int(req_lp.logprob_token_ids[slot_idx, 0]) == tok
+            torch.testing.assert_close(
+                torch.tensor(req_lp.logprobs[slot_idx, 0], dtype=torch.float32),
+                vllm_full.logprobs_tensors.logprobs[0, tok],
+                rtol=1e-6,
+                atol=1e-5,
+            )
+            torch.testing.assert_close(
+                torch.tensor(req_lp.logprobs[slot_idx, 1:], dtype=torch.float32),
+                vllm_out.logprobs_tensors.logprobs[0, 1:],
+                rtol=1e-6,
+                atol=1e-5,
+            )
+            if not torch.isinf(vllm_out.logprobs_tensors.logprobs[0, 1:]).any():
+                assert (
+                    req_lp.logprob_token_ids[slot_idx, 1:].tolist()
+                    == vllm_out.logprobs_tensors.logprob_token_ids[0, 1:].tolist()
+                )
+        row_offset += dl + 1
+
+
+def test_spec_step_plain_chunk_uses_processed_logprobs() -> None:
+    """Draft-less chunk in a spec step passes need_processed_logits."""
+    vocab = 32
+    raw = torch.linspace(-1.0, 4.0, vocab, dtype=torch.float32).unsqueeze(0)
+    reqs = _requests([{"temperature": 0.6, "top_k": 4}], vocab)
+    runner, _ = _spec_verify_runner(reqs, "processed_logprobs", vocab, max_draft_tokens=2)
+    runner._repetition_penalty = SimpleNamespace(begin_step=lambda _b: False)
+    padded = torch.zeros(4, vocab, dtype=torch.float32)
+    padded[0] = raw[0]
+
+    with torch.compiler.set_stance("force_eager"):
+        selected, lp_logits = runner._sample_plain_chunk(
+            padded,
+            cur_start_idx=0,
+            cur_end_idx=1,
+            top_tokens=False,
+            all_greedy=False,
+            sampling_generator=torch.Generator().manual_seed(0),
+            grammar_output=None,
+            scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+            is_spec_step=True,
+            min_toks={},
+            rep_pen=False,
+            need_processed_logits=True,
+        )
+        tpu_lp = runner.gather_logprobs(lp_logits[:1], selected[:1])
+
+    vllm_meta = _vllm_sampling_metadata(reqs, vocab, max_num_logprobs=4)
+    vllm_out = Sampler(logprobs_mode="processed_logprobs").forward(raw.clone(), vllm_meta)
+    assert vllm_out.logprobs_tensors is not None
+    torch.testing.assert_close(
+        tpu_lp.logprobs[0, 1:], vllm_out.logprobs_tensors.logprobs[0, 1:], rtol=1e-6, atol=1e-5
+    )
+    assert torch.isinf(lp_logits[0]).sum().item() == vocab - 4
+
+
+def test_spec_merge_pad0_never_clobbers_row0() -> None:
+    """Padded target/bonus rows carrying index 0 route to the sink, not row 0."""
+    from vllm.v1.outputs import LogprobsTensors
+
+    num_tokens, num_reqs, width = 8, 4, 3
+    target_lp = LogprobsTensors(
+        logprob_token_ids=torch.full((num_tokens, width), 999, dtype=torch.int32),
+        logprobs=torch.full((num_tokens, width), -99.0, dtype=torch.float32),
+        selected_token_ranks=torch.full((num_tokens,), 99, dtype=torch.int32),
+    )
+    target_lp.logprob_token_ids[0] = torch.tensor([11, 12, 13], dtype=torch.int32)
+    target_lp.logprobs[0] = torch.tensor([-0.1, -0.2, -0.3], dtype=torch.float32)
+    target_lp.selected_token_ranks[0] = 1
+    target_lp.logprob_token_ids[1] = torch.tensor([21, 22, 23], dtype=torch.int32)
+    target_lp.logprobs[1] = torch.tensor([-0.4, -0.5, -0.6], dtype=torch.float32)
+    target_lp.selected_token_ranks[1] = 2
+
+    bonus_lp = LogprobsTensors(
+        logprob_token_ids=torch.full((num_reqs, width), 777, dtype=torch.int32),
+        logprobs=torch.full((num_reqs, width), -77.0, dtype=torch.float32),
+        selected_token_ranks=torch.full((num_reqs,), 77, dtype=torch.int32),
+    )
+    bonus_lp.logprob_token_ids[0] = torch.tensor([31, 32, 33], dtype=torch.int32)
+    bonus_lp.logprobs[0] = torch.tensor([-0.7, -0.8, -0.9], dtype=torch.float32)
+    bonus_lp.selected_token_ranks[0] = 3
+
+    # 1 real request with 2 drafts -> rows 0, 1 (target), row 2 (bonus);
+    # padded target rows [2..7] and padded bonus rows [1..3] all carry index 0.
+    md = _build_spec_verify_metadata([2], [11, 21], num_reqs, num_tokens)
+    merged = spec_logprobs.merge_spec_logprobs(
+        target_lp,
+        bonus_lp,
+        md.target_logits_indices,
+        md.bonus_logits_indices,
+        md.segment_ids,
+        md.group_indices,
+        md.draft_lengths,
+    )
+    assert merged.logprob_token_ids[0].tolist() == [11, 12, 13]
+    assert merged.logprob_token_ids[1].tolist() == [21, 22, 23]
+    assert merged.logprob_token_ids[2].tolist() == [31, 32, 33]
+    assert merged.selected_token_ranks[:3].tolist() == [1, 2, 3]
+
+
+def test_rejection_sampler_bf16_draft_probs_and_eps_greedy_guard() -> None:
+    """BF16 draft_probs upcasts to FP32 and T<=SAMPLING_EPS keeps unmasked FP32 logits."""
+    sampler = RejectionSampler()
+    vocab = 32
+    logits_bf16 = (25.0 + 3.0 * torch.randn(2, vocab)).to(torch.bfloat16)
+    draft_probs_bf16 = torch.softmax(torch.randn(2, vocab), dim=-1).to(torch.bfloat16)
+    temps = torch.tensor([[SAMPLING_EPS * 0.5], [0.7]], dtype=torch.float32)
+    top_k = torch.tensor([[4], [4]], dtype=torch.int32)
+    top_p = torch.tensor([[0.5], [1.0]], dtype=torch.float32)
+
+    with torch.compiler.set_stance("force_eager"):
+        tokens, proc = sampler(
+            draft_token_ids=torch.tensor([0, 1], dtype=torch.int32),
+            num_draft_tokens=torch.tensor([1, 1], dtype=torch.int32),
+            target_logits=logits_bf16,
+            bonus_token_ids=torch.tensor([2, 3], dtype=torch.int32),
+            segment_ids=torch.tensor([0, 1], dtype=torch.int64),
+            group_indices=torch.tensor([0, 0], dtype=torch.int32),
+            max_draft_tokens=1,
+            temperatures=temps,
+            top_k=top_k,
+            top_p=top_p,
+            accept_u=torch.tensor([0.5, 0.5], dtype=torch.float32),
+            recover_u=torch.full((2, vocab), 0.5, dtype=torch.float32),
+            do_sampling=True,
+            draft_probs=draft_probs_bf16,
+            return_processed_logits=True,
+        )
+    assert tokens.shape == (2, 2)
+    assert proc.dtype == torch.float32
+    # Row 0 (T <= SAMPLING_EPS) must stay unmasked FP32 despite top_k=4, top_p=0.5.
+    torch.testing.assert_close(proc[0], logits_bf16[0].float(), rtol=0.0, atol=0.0)
+    # Row 1 (T = 0.7, top_k = 4) must scale in exact FP32 and mask vocab - 4 entries.
+    assert torch.isinf(proc[1]).sum().item() == vocab - 4
+    finite = torch.isfinite(proc[1])
+    torch.testing.assert_close(
+        proc[1][finite], logits_bf16[1].float()[finite] / 0.7, rtol=1e-6, atol=1e-5
+    )
+
+
+def test_precompile_warms_fp32_temps_and_ngram_spec_logprobs(monkeypatch) -> None:
+    """Precompile aligns temperature dtype and covers ngram + processed spec logprobs."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _x: None)
+    seen_sample_temp_dtypes: list[torch.dtype] = []
+    seen_gather_dtypes: list[tuple[int, torch.dtype]] = []
+    seen_rej_calls: list[tuple[torch.dtype, bool]] = []
+
+    for mode, expected_dtype in (
+        ("raw_logprobs", torch.bfloat16),
+        ("processed_logprobs", torch.float32),
+    ):
+        seen_sample_temp_dtypes.clear()
+        seen_gather_dtypes.clear()
+        seen_rej_calls.clear()
+
+        class _RecSampler:
+            synthetic_mode = False
+
+            def __call__(self, **kwargs):
+                if kwargs.get("do_sampling"):
+                    seen_rej_calls.append(
+                        (
+                            kwargs["temperatures"].dtype,
+                            bool(kwargs.get("return_processed_logits", False)),
+                        )
+                    )
+                return kwargs["draft_token_ids"]
+
+        runner = SimpleNamespace(
+            _is_async_drafter=False,
+            speculative_config=SimpleNamespace(
+                method="ngram", num_speculative_tokens=2
+            ),
+            model_config=SimpleNamespace(logprobs_mode=mode, max_logprobs=4),
+            rejection_sampler=_RecSampler(),
+            num_tokens_paddings=[8],
+            num_reqs_paddings=[2],
+            max_num_reqs=2,
+            vocab_size=16,
+            _hidden_states_dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+            _greedy_head_owner=None,
+            _topk_candidate_blocks=lambda: 0,
+            _precompile_timed=lambda _name: patch.dict("os.environ", {}),
+            _dummy_logits=lambda n: torch.zeros(n, 16, dtype=torch.bfloat16),
+            spec_bonus_and_target_logits=lambda x, b, _t: (b, x),
+            spec_gather_bonus_and_target_logits=lambda x, b, _t: (x[: b.shape[0]], x),
+            spec_logprob_row_tokens=lambda nt, b, d, f: torch.zeros(
+                (f.shape[0], 1), dtype=torch.int64
+            ),
+            sample_from_logits_func=lambda _l, t, *_a, **_kw: seen_sample_temp_dtypes.append(
+                t.dtype
+            ),
+            gather_logprobs=lambda x, tok: (
+                seen_gather_dtypes.append((x.shape[0], x.dtype))
+                or SimpleNamespace(logprobs=torch.zeros(x.shape[0], 5))
+            ),
+        )
+        runner._spec_verify_bucket_reachable = (
+            TPUModelRunner._spec_verify_bucket_reachable.__get__(runner)
+        )
+        TPUModelRunner._precompile_sample_from_logits(runner)  # type: ignore[arg-type]
+        TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+        TPUModelRunner._precompile_spec_logprobs(runner)  # type: ignore[arg-type]
+
+        assert seen_sample_temp_dtypes and all(
+            dt == expected_dtype for dt in seen_sample_temp_dtypes
+        )
+        assert seen_rej_calls and all(dt == expected_dtype for dt, _ in seen_rej_calls)
+        has_ret_proc = any(rp for _, rp in seen_rej_calls)
+        assert has_ret_proc == (mode == "processed_logprobs")
+        assert (8, torch.bfloat16) in seen_gather_dtypes
+        assert ((8, torch.float32) in seen_gather_dtypes) == (
+            mode == "processed_logprobs"
+        )
+
+
+def test_top_tokens_with_processed_out_raises() -> None:
+    """Requesting processed logits on the top_tokens path fails loudly."""
+    reqs = _requests([{"temperature": 0.0}], 16)
+    runner, _ = _spec_verify_runner(reqs, "processed_logprobs", 16, max_draft_tokens=1)
+    md = _build_spec_verify_metadata([1], [0], 2, 4)
+    with pytest.raises(ValueError, match="top_tokens"):
+        runner._sample_spec_verify_chunk(
+            torch.zeros(4, 1, dtype=torch.int64),
+            md,
+            None,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            1,
+            True,
+            None,
+            top_tokens=True,
+            processed_out=[],
+        )
+
+
+def test_gather_spec_sampling_params_clamps_full_bucket() -> None:
+    """gather_spec_sampling_params handles segment_ids == num_reqs neutrally."""
+    temps = torch.tensor([[0.6], [0.7]], dtype=torch.float32)
+    top_k = torch.tensor([[4], [8]], dtype=torch.int32)
+    top_p = torch.tensor([[0.8], [0.9]], dtype=torch.float32)
+    segment_ids = torch.tensor([0, 1, 2, 2], dtype=torch.int64)
+    t_out, k_out, p_out = gather_spec_sampling_params(temps, top_k, top_p, segment_ids)
+    assert t_out.flatten().tolist() == pytest.approx([0.6, 0.7, 1.0, 1.0])
+    assert k_out.flatten().tolist() == [4, 8, 0, 0]
+    assert p_out.flatten().tolist() == pytest.approx([0.8, 0.9, 1.0, 1.0])

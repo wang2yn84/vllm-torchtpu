@@ -25,11 +25,14 @@ import torch._dynamo
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
     RejectionSampler,
+    gather_spec_sampling_params,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
+    SAMPLING_EPS,
     apply_top_k_top_p,
 )
+from vllm_torchtpu.runner import spec_logprobs
 
 pytestmark = pytest.mark.tpu_test
 
@@ -1211,3 +1214,168 @@ def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
     assert torch.equal(output, expected)
     log.warning_once.assert_called_once()
     assert "ignored" in log.warning_once.call_args.args[0]
+
+
+@pytest.mark.parametrize("apply_topk_topp", [False, True])
+def test_rejection_sampler_processed_logits_fp32_parity(device, apply_topk_topp):
+    """return_processed_logits returns exact FP32 target logits and identical tokens."""
+    sampler = RejectionSampler()
+    vocab = 128
+    gen = torch.Generator().manual_seed(7)
+    target_logits = (25.0 + 3.0 * torch.randn(4, vocab, generator=gen)).to(
+        dtype=torch.bfloat16, device=device
+    )
+    temperatures = torch.tensor(
+        [[0.0], [0.6], [0.7], [SAMPLING_EPS * 0.5]], dtype=torch.float32, device=device
+    )
+    top_k = (
+        torch.tensor([[4], [8], [0], [4]], dtype=torch.int32, device=device)
+        if apply_topk_topp
+        else torch.zeros((4, 1), dtype=torch.int32, device=device)
+    )
+    top_p = (
+        torch.tensor([[0.5], [1.0], [0.9], [0.5]], dtype=torch.float32, device=device)
+        if apply_topk_topp
+        else torch.ones((4, 1), dtype=torch.float32, device=device)
+    )
+    kwargs = dict(
+        draft_token_ids=torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([5, 6], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0, 1, 1], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device),
+        max_draft_tokens=2,
+        temperatures=temperatures,
+        top_k=top_k,
+        top_p=top_p,
+        accept_u=torch.tensor([0.3, 0.4, 0.5, 0.6], dtype=torch.float32, device=device),
+        recover_u=torch.rand((4, vocab), generator=gen, dtype=torch.float32).to(device),
+        do_sampling=True,
+        apply_topk_topp=apply_topk_topp,
+    )
+    ref_tokens = sampler(**kwargs)
+    tokens, processed = sampler(**kwargs, return_processed_logits=True)
+
+    assert torch.equal(tokens, ref_tokens)
+    assert processed.dtype == torch.float32
+    assert processed.shape == target_logits.shape
+    # Greedy rows (0 and 3) remain exact unscaled, unmasked FP32 logits.
+    torch.testing.assert_close(processed[0], target_logits[0].float(), rtol=0, atol=0)
+    torch.testing.assert_close(processed[3], target_logits[3].float(), rtol=0, atol=0)
+    if apply_topk_topp:
+        # Row 1 has top_k=8 -> exactly vocab - 8 entries masked to -inf.
+        assert torch.isinf(processed[1]).sum().item() == vocab - 8
+        finite1 = torch.isfinite(processed[1])
+        torch.testing.assert_close(
+            processed[1][finite1],
+            target_logits[1].float()[finite1] / 0.6,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+    else:
+        torch.testing.assert_close(
+            processed[1], target_logits[1].float() / 0.6, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            processed[2], target_logits[2].float() / 0.7, rtol=1e-5, atol=1e-5
+        )
+
+
+def test_rejection_sampler_processed_logits_bf16_draft_probs_tpu(device):
+    """BF16 draft_probs upcasts cleanly to FP32 on TPU and preserves target probs."""
+    sampler = RejectionSampler()
+    vocab = 32
+    target_logits = (25.0 + 3.0 * torch.randn(4, vocab)).to(
+        dtype=torch.bfloat16, device=device
+    )
+    draft_probs = torch.softmax(torch.randn(4, vocab), dim=-1).to(
+        dtype=torch.bfloat16, device=device
+    )
+    tokens, processed = sampler(
+        draft_token_ids=torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([4, 5], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0, 1, 1], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device),
+        max_draft_tokens=2,
+        temperatures=torch.full((4, 1), 0.7, dtype=torch.float32, device=device),
+        top_k=torch.zeros((4, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((4, 1), dtype=torch.float32, device=device),
+        accept_u=torch.full((4,), 0.5, dtype=torch.float32, device=device),
+        recover_u=torch.full((4, vocab), 0.5, dtype=torch.float32, device=device),
+        do_sampling=True,
+        apply_topk_topp=False,
+        draft_probs=draft_probs,
+        return_processed_logits=True,
+    )
+    assert tokens.shape == (2, 3)
+    assert processed.dtype == torch.float32
+    torch.testing.assert_close(
+        torch.log_softmax(processed, dim=-1),
+        torch.log_softmax(target_logits.float() / 0.7, dim=-1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_gather_spec_sampling_params_and_merge_logprobs_tpu(device):
+    """Compiled TPU sampling-param gather and spec logprobs merge handle full buckets."""
+    from vllm.v1.outputs import LogprobsTensors
+
+    temps = torch.tensor([[0.6], [0.7]], dtype=torch.float32, device=device)
+    top_k = torch.tensor([[4], [0]], dtype=torch.int32, device=device)
+    top_p = torch.tensor([[0.9], [1.0]], dtype=torch.float32, device=device)
+    segment_ids = torch.tensor([0, 0, 1, 2, 2, 2], dtype=torch.int64, device=device)
+    t_out, k_out, p_out = gather_spec_sampling_params(temps, top_k, top_p, segment_ids)
+    assert t_out.cpu().flatten().tolist() == pytest.approx([0.6, 0.6, 0.7, 1.0, 1.0, 1.0])
+    assert k_out.cpu().flatten().tolist() == [4, 4, 0, 0, 0, 0]
+    assert p_out.cpu().flatten().tolist() == pytest.approx([0.9, 0.9, 1.0, 1.0, 1.0, 1.0])
+
+    next_tokens = torch.tensor([[10, 11, 12], [20, 21, -1]], dtype=torch.int32, device=device)
+    group_indices = torch.tensor([0, 1, 0, 0, 0, 0], dtype=torch.int32, device=device)
+    draft_lengths = torch.tensor([2, 1], dtype=torch.int32, device=device)
+    bonus_indices = torch.tensor([2, 4], dtype=torch.int32, device=device)
+    target_indices = torch.tensor([0, 1, 3, 0, 0, 0], dtype=torch.int32, device=device)
+
+    row_toks = spec_logprobs.spec_target_row_tokens(
+        next_tokens, segment_ids, group_indices, draft_lengths, bonus_indices
+    )
+    assert row_toks.cpu().flatten().tolist() == [10, 11, 20, 0, 0, 0]
+
+    target_lp = LogprobsTensors(
+        logprob_token_ids=torch.tensor(
+            [[10, 1], [11, 2], [20, 3], [99, 99], [99, 99], [99, 99]],
+            dtype=torch.int32,
+            device=device,
+        ),
+        logprobs=torch.tensor(
+            [[-0.1, -1.0], [-0.2, -2.0], [-0.3, -3.0], [-9.0, -9.0], [-9.0, -9.0], [-9.0, -9.0]],
+            dtype=torch.float32,
+            device=device,
+        ),
+        selected_token_ranks=torch.tensor([1, 2, 3, 9, 9, 9], dtype=torch.int32, device=device),
+    )
+    bonus_lp = LogprobsTensors(
+        logprob_token_ids=torch.tensor([[12, 4], [21, 5]], dtype=torch.int32, device=device),
+        logprobs=torch.tensor([[-0.4, -4.0], [-0.5, -5.0]], dtype=torch.float32, device=device),
+        selected_token_ranks=torch.tensor([4, 5], dtype=torch.int32, device=device),
+    )
+    merged = spec_logprobs.merge_spec_logprobs(
+        target_lp,
+        bonus_lp,
+        target_indices,
+        bonus_indices,
+        segment_ids,
+        group_indices,
+        draft_lengths,
+    )
+    assert merged.logprob_token_ids.cpu()[:5].tolist() == [
+        [10, 1],
+        [11, 2],
+        [12, 4],
+        [20, 3],
+        [21, 5],
+    ]
+    assert merged.selected_token_ranks.cpu()[:5].tolist() == [1, 2, 4, 3, 5]
