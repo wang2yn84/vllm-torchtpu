@@ -2286,6 +2286,9 @@ def _reload_from_mapped_reader(
                 kernel_eids[resolved.target.prefix] = [
                     int(x) for x in reader.view(ref).reshape(-1).tolist()
                 ]
+        # Poison last_step_id before the first live parameter mutation so a
+        # mid-apply failure cannot leave a stale step_id accepting delta retries.
+        plan.last_step_id = None
         for ref in reader.entries:
             norm = plan.normalize_name(
                 ref.name, drop_vision_weights=drop_vision_weights
@@ -2571,6 +2574,12 @@ def _reload_from_mapped_reader(
         stats.t_sync_s += time.perf_counter() - t_s0
         hold_cpu_refs.clear()
         held_bytes = 0
+
+    # All pre-mutation validations (base_step_id, sparse_xor_v1 layout/pairs)
+    # have passed. Poison last_step_id BEFORE the first live parameter mutation
+    # so any mid-apply error (e.g. corrupt zlib payload after partial XOR apply)
+    # forces callers onto a full keyframe instead of retrying non-idempotent XOR.
+    plan.last_step_id = None
 
     # 1. Pipelined MoE per-expert gather (CPU thread pool) + async TPU upload/transform!
     dirty_moe_prefixes = sorted(

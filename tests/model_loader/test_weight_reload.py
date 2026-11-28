@@ -2075,6 +2075,109 @@ def test_sparse_xor_v1_empty_and_uncompressed_delta(tmp_path):
     assert get_or_build_reload_plan(model).last_step_id == "s2"
 
 
+def test_sparse_xor_v1_mid_apply_failure_poisons_step_id_against_retry(tmp_path):
+    """Mid-apply decode failure after MoE XOR must poison last_step_id so retry cannot revert XOR."""
+    import zlib
+
+    from vllm_torchtpu.weight_reload import (
+        BASE_STEP_ID_META_KEY,
+        SPARSE_XOR_FORMAT_V1,
+        STEP_ID_META_KEY,
+    )
+
+    model = _TinyMoEModel(
+        tp_rank=1, tp_size=2, use_ep=True, ep_rank=1, ep_size=2, intermediate_size=256
+    )
+    moe = model.model.layers[0].mlp.experts
+    emb = model.model.embed_tokens
+    plan = get_or_build_reload_plan(model)
+
+    gen = torch.Generator().manual_seed(303)
+    w13_s0 = torch.randn(moe.w13_weight.shape, generator=gen, dtype=torch.bfloat16)
+    emb_full_s0 = torch.randn(
+        emb.org_vocab_size, emb.weight.shape[1], generator=gen, dtype=torch.bfloat16
+    )
+    kf_dir = tmp_path / "kf_s0"
+    kf_dir.mkdir()
+    _write_safetensors(
+        kf_dir / "kf.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c1": torch.arange(4, 8, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_tpu_kn.c1": w13_s0,
+            "model.embed_tokens.weight": emb_full_s0,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: TPU_KERNEL_FORMAT_V1,
+            STEP_ID_META_KEY: "step_0",
+        },
+    )
+    reload_weights_tpu(None, model, weights_path=str(kf_dir))
+    assert plan.last_step_id == "step_0"
+    emb_s0_loc = emb.weight.detach().clone()
+
+    # Construct a valid step_0 -> step_1 delta for both MoE w13 and vocab.
+    w13_s1 = w13_s0.clone()
+    w13_s1[0, 0, :16] = w13_s1[0, 0, :16] + 1.0
+    emb_s1_loc = emb_s0_loc.clone()
+    emb_s1_loc[0, :16] = emb_s1_loc[0, :16] - 0.5
+    w13_idx_z, w13_val_z = _encode_sparse_xor_z(w13_s0, w13_s1)
+    emb_idx_z, emb_val_z = _encode_sparse_xor_z(emb_s0_loc, emb_s1_loc)
+
+    # Corrupt vocab xor_val_z so section 2b mutates MoE w13 BEFORE section 4b raises!
+    delta_dir = tmp_path / "delta_s1"
+    delta_dir.mkdir()
+    _write_safetensors(
+        delta_dir / "delta.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c1": torch.arange(4, 8, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c1": w13_idx_z,
+            "model.layers.0.mlp.experts.w13_xor_val_z.c1": w13_val_z,
+            "model.embed_tokens.xor_idx_z.r1": emb_idx_z,
+            "model.embed_tokens.xor_val_z.r1": torch.tensor([0xFF, 0x00, 0xAB], dtype=torch.uint8),
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "step_0",
+            STEP_ID_META_KEY: "step_1",
+        },
+    )
+    with pytest.raises(zlib.error):
+        reload_weights_tpu(None, model, weights_path=str(delta_dir))
+
+    # MoE w13 was already mutated before vocab decode raised; last_step_id MUST be
+    # poisoned (None) so retrying the restored delta cannot re-XOR and corrupt w13!
+    assert torch.equal(moe.w13_weight, w13_s1)
+    assert plan.last_step_id is None
+
+    # Restore valid payload and retry: MUST reject with base_step_id mismatch!
+    _write_safetensors(
+        delta_dir / "delta.safetensors",
+        {
+            "model.layers.0.mlp.experts.expert_ids.c1": torch.arange(4, 8, dtype=torch.int32),
+            "model.layers.0.mlp.experts.w13_xor_idx_z.c1": w13_idx_z,
+            "model.layers.0.mlp.experts.w13_xor_val_z.c1": w13_val_z,
+            "model.embed_tokens.xor_idx_z.r1": emb_idx_z,
+            "model.embed_tokens.xor_val_z.r1": emb_val_z,
+        },
+        metadata={
+            TPU_KERNEL_FORMAT_KEY: SPARSE_XOR_FORMAT_V1,
+            BASE_STEP_ID_META_KEY: "step_0",
+            STEP_ID_META_KEY: "step_1",
+        },
+    )
+    with pytest.raises(ValueError, match="base_step_id mismatch"):
+        reload_weights_tpu(None, model, weights_path=str(delta_dir))
+    # Retrying must not have reverted w13_weight back to w13_s0!
+    assert torch.equal(moe.w13_weight, w13_s1)
+    assert plan.last_step_id is None
+
+    # A full keyframe cleanly recovers the chain and re-establishes last_step_id.
+    reload_weights_tpu(None, model, weights_path=str(kf_dir))
+    assert plan.last_step_id == "step_0"
+    assert torch.equal(moe.w13_weight, w13_s0)
+
+
+
 
 
 
