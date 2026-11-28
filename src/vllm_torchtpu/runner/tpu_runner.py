@@ -10051,15 +10051,23 @@ class TPUModelRunner(GPUModelRunner):
         token_ids = sampled_tokens.to(torch.int64)
         token_logits = logits.gather(-1, token_ids)
         token_ranks = (logits >= token_logits).sum(dim=-1, dtype=torch.int32)
-        # Normalize in FP32: a BF16 logsumexp/subtraction can round the selected
-        # token's logprob to 0.0 and make the top-k probabilities sum to > 1.
-        # Only the [N, 1] normalizer is materialized in FP32; the upcast feeds
-        # straight into the reduction and the FP32 subtraction is done on the
-        # gathered [N, k] values rather than on a full-vocab log_softmax.
-        log_normalizers = torch.logsumexp(
-            logits.to(torch.float32), dim=-1, keepdim=True
+        # Barron exclude-target formulation in FP32:
+        #   logp = -softplus(lse_{j != t}(z_j) - z_t)
+        # Prevents high-margin (m >= 16.64) FP32 logsumexp subtraction from
+        # underflowing selected token logprobs to exact 0.0, while keeping
+        # top-k normalization consistent via lse_all = logaddexp(z_t, lse_other).
+        logits_f32 = logits.to(torch.float32)
+        col_idx = torch.arange(
+            logits.shape[-1], device=logits.device, dtype=token_ids.dtype
+        ).unsqueeze(0)
+        lse_other = torch.logsumexp(
+            torch.where(col_idx == token_ids, float("-inf"), logits_f32),
+            dim=-1,
+            keepdim=True,
         )
-        token_logprobs = token_logits.to(torch.float32) - log_normalizers
+        z_t = token_logits.to(torch.float32)
+        token_logprobs = -torch.nn.functional.softplus(lse_other - z_t)
+        log_normalizers = torch.logaddexp(z_t, lse_other)
 
         max_logprobs = self.model_config.max_logprobs
         if max_logprobs > 0:
