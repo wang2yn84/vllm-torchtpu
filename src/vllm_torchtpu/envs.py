@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     REQUANTIZE_BLOCK_SIZE: int | None = None
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
+    TPU_FP32_TP_ALL_REDUCE: bool = False
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -597,6 +598,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP8_LINEAR_W8A16_MAX_ROWS": env_nonnegative_int(
         "TPU_FP8_LINEAR_W8A16_MAX_ROWS", 0
     ),
+    # Preserve float32 partial sums across tensor-parallel RowParallelLinear
+    # and MoE combine all-reduces, casting once to the activation dtype after
+    # the TP reduction instead of rounding each rank's partial output first.
+    "TPU_FP32_TP_ALL_REDUCE": env_bool("TPU_FP32_TP_ALL_REDUCE", default=False),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"

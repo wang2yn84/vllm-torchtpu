@@ -310,6 +310,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
+            output_float32=self._should_output_float32(layer),
         )
 
     rhs_quant_dtype: Any = None
@@ -357,6 +358,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             "topk": layer.moe_config.experts_per_token,
             "activation": activation_str,
             "rhs_quant_dtype": self.rhs_quant_dtype,
+            "output_float32": self._should_output_float32(layer),
         }
         if enable_pipelined_collective_and_compute():
             return pipelined_fused_moe_gmm(**kwargs)
@@ -700,6 +702,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
             rhs_quant_dtype=jnp.float4_e2m1fn,
+            output_float32=self._should_output_float32(layer),
         )
 
         setattr(self, FUSED_MOE_EP_OP_ATTR, op)

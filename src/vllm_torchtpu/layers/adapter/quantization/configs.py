@@ -28,6 +28,8 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsScheme,
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
         _tpu_fused_w13_scale: torch.Tensor
         _tpu_fused_w2_scale: torch.Tensor
         _rhs_quant_dtype: Any
+        _tpu_fp32_combine_pred: Callable[[], bool] | None
 
     class TpuLinear(LinearBase):
         """Typing-only view of a LinearBase layer with the parameters and

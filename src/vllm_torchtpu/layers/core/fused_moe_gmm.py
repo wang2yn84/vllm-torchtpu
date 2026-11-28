@@ -520,6 +520,7 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    output_float32: bool = False,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -559,12 +560,14 @@ def moe_gmm(
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+    out_dtype = jnp.float32 if output_float32 else x.dtype
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
         # Local SparseCore path; route-pair metadata needs at least two routes.
         use_sparse_core
         and not use_ep
+        and not output_float32
         and topk >= 2
         # TensorCore combine handles top-8 batches.
         and topk != 8
@@ -602,7 +605,7 @@ def moe_gmm(
                     topk_weights_flat,
                     valid_mask_flat,
                     reduce_group_size=topk,
-                ).astype(x.dtype)
+                ).astype(out_dtype)
     if use_ep and use_sparse_core:
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
@@ -638,7 +641,7 @@ def moe_gmm(
                     topk_weights_sorted,
                     valid_count,
                     num_tokens=num_tokens,
-                ).astype(x.dtype)
+                ).astype(out_dtype)
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
             # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
@@ -653,21 +656,21 @@ def moe_gmm(
             combine = (onehot * topk_weights[..., None] * valid_mask[..., None]).sum(
                 axis=1
             )
-            return (combine @ gmm2_res).astype(x.dtype)
+            return (combine @ gmm2_res).astype(out_dtype)
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,
             topk_weights_flat,
             valid_mask_flat,
             reduce_group_size=topk,
-        ).astype(x.dtype)
+        ).astype(out_dtype)
 
     token_hidden = gmm2_res[argsort_revert_indices]
     token_topk_hidden = token_hidden.reshape((num_tokens, topk, gmm2_res.shape[-1]))
     token_topk_hidden = token_topk_hidden * jnp.expand_dims(topk_weights, axis=-1)
     token_topk_hidden = jnp.where(valid_mask[:, :, None], token_topk_hidden, 0)
-    # FP32 top-k weights can promote BF16 outputs; keep the custom-op dtype.
-    return token_topk_hidden.sum(axis=1).astype(x.dtype)
+    # FP32 top-k weights can promote BF16 outputs; keep the requested output dtype.
+    return token_topk_hidden.sum(axis=1).astype(out_dtype)
 
 
 def moe_gmm_rows(
@@ -738,6 +741,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "output_float32",
     ),
 )
 def fused_moe_func(
@@ -761,6 +765,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    output_float32: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -805,11 +810,15 @@ def fused_moe_func(
     assert topk_weights.shape == (num_tokens, topk)
     assert topk_ids.shape == (num_tokens, topk)
 
+    out_dtype = (hidden_states.dtype, jnp.float32)[output_float32]
+
     # Pin topk_weights to hidden_states.dtype (or float32 under
-    # additional_config["tpu_moe_topk_weights_float32"]) so the EP mask, GMM
-    # reduce, and `where` propagate appropriately.
+    # additional_config["tpu_moe_topk_weights_float32"] or output_float32) so
+    # the EP mask, GMM reduce, and `where` propagate appropriately.
     topk_weights = topk_weights.astype(
-        jnp.float32 if topk_weights_float32 else hidden_states.dtype
+        jnp.float32
+        if (topk_weights_float32 or output_float32)
+        else hidden_states.dtype
     )
 
     if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
@@ -852,7 +861,7 @@ def fused_moe_func(
         logger.info_once("Selected experimental dense-expert decode MoE")
         return dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
-        )
+        ).astype(out_dtype)
 
     (
         x,
@@ -912,5 +921,6 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        output_float32=output_float32,
     )
     return x[:num_tokens, :hidden_size]

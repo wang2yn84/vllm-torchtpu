@@ -192,6 +192,7 @@ def pipelined_fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    output_float32: bool = False,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP collectives and compute.
 
@@ -296,6 +297,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            output_float32=output_float32,
         )
 
         if parallel_size > 1:
@@ -384,6 +386,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            output_float32=output_float32,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

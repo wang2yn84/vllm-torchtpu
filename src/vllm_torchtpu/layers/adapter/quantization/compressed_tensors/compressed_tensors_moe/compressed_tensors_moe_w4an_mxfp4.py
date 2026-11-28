@@ -271,6 +271,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             activation=activation_str,
             use_ep=use_ep,
             skip_padded_tokens=True,
+            output_float32=self._should_output_float32(layer),
         )
 
     def apply_monolithic(
@@ -343,6 +344,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             "activation": activation_str,
             "rhs_quant_dtype": None,
             "skip_padded_tokens": True,
+            "output_float32": self._should_output_float32(layer),
         }
         if pipelined:
             return pipelined_fused_moe_gmm(**kwargs)

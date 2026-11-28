@@ -150,6 +150,19 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         x_2d = x.reshape(-1, x.shape[-1])
         return torch.addmm(bias, x_2d, weight).reshape(orig_out_shape)
 
+    def apply_fp32(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Contract in float32 without pre-rounding the partial sum to x.dtype."""
+        layer = cast("TpuLinear", layer)
+        x_f32 = x.to(torch.float32)
+        weight_f32 = layer.weight.to(torch.float32)
+        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+            return torch.nn.functional.linear(x_f32, weight_f32)
+        return torch.matmul(x_f32, weight_f32)
+
 
 @register_quantization_config(get_tpu_quant_method(UNQUANTIZED))
 class VllmUnquantizedConfig(QuantizationConfig, VllmQuantConfig):
@@ -369,6 +382,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             skip_padded_tokens=self._skip_padded_tokens,
             # Skipping filters by the valid-row count, passed as row_info.
             has_row_info=self._skip_padded_tokens,
+            output_float32=self._should_output_float32(layer),
         )
 
     def _forward_monolithic_tpu(
@@ -417,6 +431,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             "activation": activation_str,
             "skip_padded_tokens": self._skip_padded_tokens,
             "row_info": row_info,
+            "output_float32": self._should_output_float32(layer),
         }
         if enable_pipelined_collective_and_compute():
             return pipelined_fused_moe_gmm(**kwargs)

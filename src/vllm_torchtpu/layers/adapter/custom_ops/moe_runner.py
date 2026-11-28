@@ -29,6 +29,9 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
+    enable_pipelined_collective_and_compute,
+)
 
 # Taken once at import, outside any trace: the MoE forward is traced by
 # torch.compile, and reading the upstream property from inside the trace does
@@ -61,7 +64,38 @@ class VllmMoERunner(MoERunner):
         # Before the weights load, and whatever the quant method and kernel:
         # a placed layer loads its experts in slot order.
         expert_placement.apply(self)
+        self._wire_fp32_tp_all_reduce()
         self.capture_fn = None
+
+    def _wire_fp32_tp_all_reduce(self) -> None:
+        routed_experts = getattr(self, "routed_experts", None)
+        if routed_experts is not None:
+            routed_experts._tpu_fp32_combine_pred = self._fp32_tp_all_reduce_enabled
+        shared = getattr(self, "_shared_experts", None)
+        mlp = getattr(shared, "_layer", shared)
+        down_proj = getattr(mlp, "down_proj", None)
+        if down_proj is not None and not getattr(down_proj, "reduce_results", True):
+            down_proj._tpu_fp32_unreduced_pred = self._fp32_tp_all_reduce_enabled
+
+    def _fp32_tp_all_reduce_enabled(self) -> bool:
+        if not envs.TPU_FP32_TP_ALL_REDUCE:
+            return False
+        cfg = getattr(self, "moe_config", None)
+        if cfg is None:
+            return False
+        if getattr(cfg, "is_sequence_parallel", False) or getattr(
+            cfg, "skip_final_all_reduce", False
+        ):
+            return False
+        if getattr(cfg, "dp_size", 1) > 1 or getattr(cfg, "pcp_size", 1) > 1:
+            return False
+        if getattr(cfg, "tp_size", 1) <= 1 and getattr(cfg, "ep_size", 1) <= 1:
+            return False
+        if getattr(self, "routed_output_transform", None) is not None:
+            return False
+        if enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER:
+            return False
+        return not self._fused_output_is_reduced
 
     @property
     def capture_fn(self) -> Callable[[torch.Tensor], None] | None:
@@ -192,3 +226,37 @@ class VllmMoERunner(MoERunner):
                 return shared_output, hidden_states
             return hidden_states
         return super()._maybe_combine(shared_output, hidden_states)
+
+    def _maybe_reduce_final_output(
+        self,
+        states: torch.Tensor,
+        trunc_size: int | None,
+        output_is_reduced: bool | None = None,
+    ) -> torch.Tensor:
+        if not self._fp32_tp_all_reduce_enabled():
+            return super()._maybe_reduce_final_output(
+                states, trunc_size, output_is_reduced
+            )
+        reduced = super()._maybe_reduce_final_output(
+            states.to(torch.float32), trunc_size, output_is_reduced
+        )
+        in_dtype = getattr(self.moe_config, "in_dtype", None)
+        return reduced.to(in_dtype) if in_dtype is not None else reduced
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        orig_dtype = hidden_states.dtype
+        out = super().forward(
+            hidden_states,
+            router_logits,
+            input_ids=input_ids,
+            shared_experts_input=shared_experts_input,
+        )
+        if self._fp32_tp_all_reduce_enabled() and out.dtype != orig_dtype:
+            return out.to(orig_dtype)
+        return out
