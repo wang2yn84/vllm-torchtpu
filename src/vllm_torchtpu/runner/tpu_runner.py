@@ -143,7 +143,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
+    gather_spec_sampling_params,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     SAMPLING_EPS,
@@ -186,6 +189,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
+    spec_logprobs,
     thinking_budget_tracker,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
@@ -5674,12 +5678,16 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
+        *,
+        processed_out: list[spec_logprobs.SpecVerifyLogprobs] | None = None,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
-        selected tokens for the chunk. With ``top_tokens``, ``logits`` holds
-        each row's greedy token instead (no request is below min_tokens then).
+        selected tokens for the chunk. When ``processed_out`` is provided,
+        appends the post-processing logits state for ``processed_*`` logprobs.
+        With ``top_tokens``, ``logits`` holds each row's greedy token instead
+        (no request is below min_tokens or requesting logprobs then).
         ``processors`` prepare the target and bonus rows and the drafts before
         the rejection sampler runs, then ``finish`` on its output
         (``chunk_processors.SpecChunkProcessor``).
@@ -5687,11 +5695,19 @@ class TPUModelRunner(GPUModelRunner):
         assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
+        need_processed_logits = processed_out is not None
+        if top_tokens and need_processed_logits:
+            raise ValueError(
+                "top_tokens cannot produce processed logits for speculative logprobs."
+            )
         max_draft_tokens = self.speculative_config.num_speculative_tokens
         draft_token_ids = md.draft_token_ids
         target_logits: torch.Tensor | None = None
         target_argmax: torch.Tensor | None = None
         params: _ChunkSamplingParams | None = None
+        bonus_token_ids_2d: torch.Tensor | None = None
+        bonus_processed_logits: torch.Tensor | None = None
+        lp_state: spec_logprobs.SpecVerifyLogprobs | None = None
         if top_tokens:
             bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
                 logits, md.bonus_logits_indices, md.target_logits_indices
@@ -5730,6 +5746,8 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
                 )
+                if need_processed_logits:
+                    lp_state = spec_logprobs.SpecVerifyLogprobs(full_logits=logits)
             else:
                 bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
@@ -5773,15 +5791,18 @@ class TPUModelRunner(GPUModelRunner):
                         md.group_indices,
                         max_draft_tokens,
                     )
-                bonus_token_ids, params, _ = self._sample_chunk_logits(
-                    bonus_logits,
-                    cur_start_idx=cur_start_idx,
-                    cur_end_idx=cur_end_idx,
-                    all_greedy=all_greedy,
-                    grammar_output=grammar_output,
-                    sampling_generator=sampling_generator,
+                bonus_token_ids_2d, params, bonus_processed_logits = (
+                    self._sample_chunk_logits(
+                        bonus_logits,
+                        cur_start_idx=cur_start_idx,
+                        cur_end_idx=cur_end_idx,
+                        all_greedy=all_greedy,
+                        grammar_output=grammar_output,
+                        sampling_generator=sampling_generator,
+                        need_processed_logits=need_processed_logits,
+                    )
                 )
-                bonus_token_ids = bonus_token_ids.view(-1)
+                bonus_token_ids = bonus_token_ids_2d.view(-1)
         # Greedy chunks (and the top-tokens path, whose steps are all greedy)
         # draw acceptance noise only for synthetic acceptance; sampled chunks
         # also draw the recovery noise and verify on their sampling params.
@@ -5799,15 +5820,15 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = True
         if do_sampling:
             assert params is not None and target_logits is not None
-            temperatures = params.temperatures[md.segment_ids]
-            top_k = params.top_k[md.segment_ids]
-            top_p = params.top_p[md.segment_ids]
+            temperatures, top_k, top_p = gather_spec_sampling_params(
+                params.temperatures, params.top_k, params.top_p, md.segment_ids
+            )
             topk_candidates = params.topk_candidates
             apply_topk_topp = self._sampler_applies_topk_topp()
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
-        next_tokens = self.rejection_sampler(
+        rej_kwargs: dict[str, Any] = dict(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=md.draft_lengths,
             target_logits=target_logits,
@@ -5825,6 +5846,23 @@ class TPUModelRunner(GPUModelRunner):
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
         )
+        if do_sampling and need_processed_logits:
+            next_tokens, target_processed_logits = self.rejection_sampler(
+                **rej_kwargs, return_processed_logits=True
+            )
+        else:
+            next_tokens = self.rejection_sampler(**rej_kwargs)
+            target_processed_logits = target_logits if need_processed_logits else None
+        if processed_out is not None:
+            processed_out.append(
+                lp_state
+                if lp_state is not None
+                else spec_logprobs.SpecVerifyLogprobs(
+                    target_logits=target_processed_logits,
+                    bonus_logits=bonus_processed_logits,
+                    bonus_tokens=bonus_token_ids_2d,
+                )
+            )
         for proc in processors:
             proc.finish(next_tokens)
         return next_tokens
@@ -5974,6 +6012,10 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
+                    lp_out: list[spec_logprobs.SpecVerifyLogprobs] = []
+                    verify_kwargs = (
+                        {"processed_out": lp_out} if need_processed_logits else {}
+                    )
                     with self._stage_timing.stage("sample"):
                         next_tokens = self._sample_spec_verify_chunk(
                             logits,
@@ -5987,6 +6029,7 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
+                            **verify_kwargs,
                         )
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
@@ -5996,17 +6039,27 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
-                        # Raw verify logits, one row per draft slot and bonus
-                        # slot; each row paired with the token its slot chose.
-                        row_tokens = self.spec_logprob_row_tokens(
-                            next_tokens,
-                            md.bonus_logits_indices,
-                            md.draft_lengths,
-                            md.final_logits_indices,
-                        )
+                        if lp_out:
+                            lp_tensors = spec_logprobs.gather_spec_processed_logprobs(
+                                self.gather_logprobs,
+                                self.spec_logprob_row_tokens,
+                                next_tokens,
+                                md,
+                                lp_out[0],
+                            )
+                        else:
+                            # Raw verify logits, one row per draft slot and bonus
+                            # slot; each row paired with the token its slot chose.
+                            row_tokens = self.spec_logprob_row_tokens(
+                                next_tokens,
+                                md.bonus_logits_indices,
+                                md.draft_lengths,
+                                md.final_logits_indices,
+                            )
+                            lp_tensors = self.gather_logprobs(logits, row_tokens)
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=self.gather_logprobs(logits, row_tokens),
+                                tensors=lp_tensors,
                                 row_starts=np.concatenate(
                                     ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
                                 ),
@@ -6033,6 +6086,7 @@ class TPUModelRunner(GPUModelRunner):
                         min_toks=min_toks,
                         rep_pen=rep_pen,
                         processors=(tb_chunk,) if tb_chunk is not None else (),
+                        need_processed_logits=need_processed_logits,
                     )
                     assert self.speculative_config is not None
                     padded = torch.full(
@@ -7704,14 +7758,17 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_rows: %d", num_rows)
 
     def _precompile_sample_from_logits(self) -> None:
+        temp_dtype = TPUModelRunner._sampling_temp_dtype(
+            self, self._hidden_states_dtype
+        )
         with self._precompile_timed("sample_from_logits"):
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "sample_from_logits"
             ):
                 dummy_logits = self._dummy_logits(num_reqs)
-                dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
-                ).to(self.device)
+                dummy_temperatures = torch.ones((num_reqs, 1), dtype=temp_dtype).to(
+                    self.device
+                )
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
@@ -7801,6 +7858,9 @@ class TPUModelRunner(GPUModelRunner):
             self.num_tokens_paddings,
             min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
         )
+        use_processed_logprobs = (
+            self.model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        )
         with self._precompile_timed("spec_logprobs"):
             for num_tokens in self.num_tokens_paddings:
                 if num_tokens > max_logits_len:
@@ -7809,9 +7869,11 @@ class TPUModelRunner(GPUModelRunner):
                     num_tokens, dtype=torch.int32, device=self.device
                 )
                 row_tokens = None
+                reachable_reqs: list[int] = []
                 for num_reqs in self.num_reqs_paddings:
                     if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
                         continue
+                    reachable_reqs.append(num_reqs)
                     row_tokens = self.spec_logprob_row_tokens(
                         torch.zeros(
                             (num_reqs, k + 1), dtype=torch.int32, device=self.device
@@ -7825,6 +7887,15 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(row_tokens)
                 out = self.gather_logprobs(self._dummy_logits(num_tokens), row_tokens)
                 synchronize_tensors(out.logprobs)
+                if use_processed_logprobs:
+                    spec_logprobs.precompile_spec_processed_logprobs(
+                        self,
+                        num_tokens,
+                        reachable_reqs,
+                        k,
+                        row_tokens,
+                        synchronize_tensors,
+                    )
 
     def _precompile_substitute_placeholder_token(self) -> None:
         if not self.scheduler_config.async_scheduling:
@@ -7893,11 +7964,18 @@ class TPUModelRunner(GPUModelRunner):
         reachable and must be pre-compiled here; the greedy + structured-output
         combination reuses graphs warmed by these two passes.
         """
-        if not (self._is_async_drafter):
+        if self.rejection_sampler is None:
             return
         assert self.speculative_config is not None
-        assert self.rejection_sampler is not None
         k = self.speculative_config.num_speculative_tokens
+        model_config = getattr(self, "model_config", None)
+        use_processed_logprobs = (
+            model_config is not None
+            and model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        )
+        temp_dtype = TPUModelRunner._sampling_temp_dtype(
+            self, self._hidden_states_dtype
+        )
         # The verify chunk samples at most num_reqs*(K+1) positions; bound the
         # padded_logits_length sweep to the bucket that covers the full batch.
         # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
@@ -7984,15 +8062,11 @@ class TPUModelRunner(GPUModelRunner):
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
-                warm_temps = torch.zeros(
-                    (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
-                    self.device
-                )
-                warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
-                    self.device
+                warm_temps, warm_top_k, warm_top_p = gather_spec_sampling_params(
+                    torch.zeros((num_reqs, 1), dtype=temp_dtype).to(self.device),
+                    torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device),
+                    torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device),
+                    segment_ids,
                 )
                 warm_recover_u = torch.zeros(
                     (num_tokens, self.vocab_size),
@@ -8003,24 +8077,26 @@ class TPUModelRunner(GPUModelRunner):
                 for topk_candidates, apply_topk_topp in random_sampler_variants(
                     self._topk_candidate_blocks()
                 ):
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                        topk_candidates=topk_candidates,
-                        apply_topk_topp=apply_topk_topp,
-                    )
-                    synchronize_tensors(out)
+                    for ret_proc in (False, True) if use_processed_logprobs else (False,):
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            topk_candidates=topk_candidates,
+                            apply_topk_topp=apply_topk_topp,
+                            return_processed_logits=ret_proc,
+                        )
+                        synchronize_tensors(out)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -8244,6 +8320,9 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
+            elif self.rejection_sampler is not None:
+                self._precompile_rejection_sampler()
+                self._precompile_spec_logprobs()
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
@@ -9752,6 +9831,15 @@ class TPUModelRunner(GPUModelRunner):
         output.kv_connector_output = kv_connector_output
         return output
 
+    def _sampling_temp_dtype(self, default_dtype: torch.dtype) -> torch.dtype:
+        model_config = getattr(self, "model_config", None)
+        if (
+            model_config is not None
+            and model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        ):
+            return torch.float32
+        return default_dtype
+
     def _build_padded_sampling_params(
         self,
         cur_start_idx: int,
@@ -9765,13 +9853,7 @@ class TPUModelRunner(GPUModelRunner):
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
         if temp_dtype is None:
-            model_config = getattr(self, "model_config", None)
-            temp_dtype = (
-                torch.float32
-                if model_config is not None
-                and model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
-                else logits.dtype
-            )
+            temp_dtype = TPUModelRunner._sampling_temp_dtype(self, logits.dtype)
         temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
@@ -10143,7 +10225,7 @@ class TPUModelRunner(GPUModelRunner):
             apply_topk_topp,
         )
         processed = reconstruct_processed_logits(
-            scaled_logits, masked_logits, apply_topk_topp
+            scaled_logits, masked_logits, apply_topk_topp, temperatures
         )
         return tokens, processed
 
