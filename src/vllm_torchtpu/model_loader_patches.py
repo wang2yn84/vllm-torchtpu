@@ -1094,6 +1094,35 @@ def patch_expert_placement_routers() -> None:
     )._tpu_renumbers_expert_routers = True
     base_loader.process_weights_after_loading = process_weights_after_loading
 
+    # Unconditionally wrap full-loader weight-write paths here (independent of
+    # TPU_EVICT_WEIGHTS_PAGE_CACHE) so reloading logical weights clears
+    # ROUTER_RENUMBERED_ATTR while keeping process_weights_after_loading idempotent.
+    def _wrap_loader_reset(loader_cls: type) -> None:
+        orig_load = getattr(loader_cls, "load_weights", None)
+        if orig_load is None or getattr(orig_load, "_tpu_resets_expert_routers", False):
+            return
+
+        @functools.wraps(orig_load)
+        def load_weights(self, model, model_config):
+            from vllm_torchtpu.layers.adapter import expert_placement
+
+            result = orig_load(self, model, model_config)
+            expert_placement.reset_router_renumbering(model)
+            return result
+
+        typing.cast(typing.Any, load_weights)._tpu_resets_expert_routers = True
+        loader_cls.load_weights = load_weights
+
+    from vllm.model_executor.model_loader import default_loader as dl
+
+    _wrap_loader_reset(dl.DefaultModelLoader)
+    try:
+        from vllm.model_executor.model_loader import runai_streamer_loader as rsl
+
+        _wrap_loader_reset(rsl.RunaiModelStreamerLoader)
+    except ImportError:
+        pass
+
 
 def patch_attn_out_relayout_tags() -> None:
     """Tag FP8 attention `o_proj` layers after every model's weights load."""

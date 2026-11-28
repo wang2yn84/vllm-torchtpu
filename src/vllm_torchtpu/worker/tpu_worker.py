@@ -990,12 +990,36 @@ class TPUWorker(WorkerBase):
         transpose_keys: dict[str, tuple[int]],
         reshard_fn=None,
     ) -> None:
-        return self.model_runner._sync_weights(
+        from vllm_torchtpu.layers.adapter import expert_placement
+
+        result = self.model_runner._sync_weights(
             updated_weights=updated_weights,
             mappings=mappings,
             transpose_keys=transpose_keys,
             reshard_fn=reshard_fn,
         )
+        # Direct online RL weight sync bypasses base_loader.process_weights_after_loading;
+        # re-permute only placed routers updated in this sync (supports [E,H] & (k,n) [H,E]).
+        model = getattr(self.model_runner, "model", None)
+        if model is not None:
+            synced_keys: set[str] | None = None
+            if isinstance(updated_weights, dict) and not any(
+                isinstance(v, dict) for v in updated_weights.values()
+            ):
+                synced_keys = set(updated_weights.keys())
+                if isinstance(mappings, dict):
+                    for src_k in updated_weights:
+                        mapped = mappings.get(src_k)
+                        if (
+                            isinstance(mapped, tuple)
+                            and mapped
+                            and isinstance(mapped[0], str)
+                        ):
+                            synced_keys.add(mapped[0])
+            expert_placement.repermute_placed_routers_after_sync(
+                model, updated_keys=synced_keys
+            )
+        return result
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
