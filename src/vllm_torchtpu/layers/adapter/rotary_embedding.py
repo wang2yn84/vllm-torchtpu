@@ -191,6 +191,42 @@ def _rotary_forward_fp32(
     kernel reads the activation-dtype cache and upcasts the loaded entries,
     so the rounded cache values are part of the reference numerics.
     """
+    from vllm_torchtpu import envs
+
+    if (
+        envs.TPU_ZERO_TIM_MODE != "off"
+        and query.device.type == "tpu"
+        and self.is_neox_style
+        and self.rotary_dim == self.head_size
+    ):
+        from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+            ozaki_rope_neox,
+            prebuild_zero_tim_ops,
+        )
+
+        if not hasattr(self, "_ozaki_cos_full"):
+            from vllm_torchtpu.kernels.zero_tim.ozaki_ops import rope_tables_sw_np
+
+            prebuild_zero_tim_ops()
+            base = float(getattr(self, "base", 1000000.0))
+            max_pos = int(self.cos_sin_cache.shape[0])
+            c_np, s_np = rope_tables_sw_np(max_pos, self.rotary_dim, base)
+            c_t = torch.from_numpy(c_np).to(dtype=torch.bfloat16, device=query.device)
+            s_t = torch.from_numpy(s_np).to(dtype=torch.bfloat16, device=query.device)
+            self.register_buffer("_ozaki_cos_full", c_t, persistent=False)
+            self.register_buffer("_ozaki_sin_full", s_t, persistent=False)
+
+        pos_flat = positions.flatten()
+        num_tokens = pos_flat.shape[0]
+        cos_full = self._ozaki_cos_full.index_select(0, pos_flat)
+        sin_full = self._ozaki_sin_full.index_select(0, pos_flat)
+        q_3d = query.view(num_tokens, -1, self.head_size)
+        query = ozaki_rope_neox(q_3d, cos_full, sin_full).reshape(query.shape)
+        if key is not None:
+            k_3d = key.view(num_tokens, -1, self.head_size)
+            key = ozaki_rope_neox(k_3d, cos_full, sin_full).reshape(key.shape)
+        return query, key
+
     cos_sin_cache = self._match_cos_sin_cache_dtype(query)
     positions = positions.flatten()
     num_tokens = positions.shape[0]
@@ -246,6 +282,12 @@ def _static_tier1_forward(
     key: torch.Tensor | None = None,
     offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from vllm_torchtpu import envs
+
+    if envs.TPU_ZERO_TIM_MODE != "off" and query.device.type == "tpu":
+        if offsets is not None:
+            positions = positions + offsets
+        return _rotary_forward_fp32(self, positions, query, key)
     if self._in_graph_spec is not None:
         return rope_in_graph.in_graph_spec_forward(
             self, positions, query, key, offsets=offsets

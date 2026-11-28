@@ -238,11 +238,40 @@ def get_logits(
 
 
 class TpuLogitsProcessor(LogitsProcessor):
-    """LogitsProcessor whose lm_head may be sharded over every DP x TP rank.
+    """LogitsProcessor whose lm_head may be sharded over every DP x TP rank,
+    or execute via canonical Zero-TIM Ozaki int8-slice GEMM.
 
     register_logits_processor makes it the class every model's LogitsProcessor
     is built as, through vLLM's out-of-tree PluggableLayer replacement.
     """
+
+    def _apply_head(
+        self,
+        lm_head: "VocabParallelEmbedding",
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if (
+            envs.TPU_ZERO_TIM_MODE != "off"
+            and hidden_states.device.type == "tpu"
+            and hasattr(lm_head, "_ozaki_lm_w0")
+        ):
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_col_mm,
+            )
+
+            logits = ozaki_col_mm(
+                hidden_states,
+                lm_head._ozaki_lm_w0,
+                lm_head._ozaki_lm_w1,
+                lm_head._ozaki_lm_w2,
+                lm_head._ozaki_lm_ew,
+                out_fp32=True,
+            )
+            if embedding_bias is not None:
+                logits = logits + embedding_bias.to(torch.float32)
+            return logits
+        return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
         self,
@@ -264,11 +293,11 @@ class TpuLogitsProcessor(LogitsProcessor):
 
 
 def register_logits_processor() -> None:
-    """Under TPU_DP_VOCAB_PARALLEL, build every LogitsProcessor as a
-    TpuLogitsProcessor."""
+    """Under TPU_DP_VOCAB_PARALLEL or TPU_ZERO_TIM_MODE, build every
+    LogitsProcessor as a TpuLogitsProcessor."""
     from vllm.model_executor import custom_op
 
-    if not envs.TPU_DP_VOCAB_PARALLEL:
+    if not envs.TPU_DP_VOCAB_PARALLEL and envs.TPU_ZERO_TIM_MODE == "off":
         return
     if custom_op.op_registry_oot.get(LogitsProcessor.__name__) is TpuLogitsProcessor:
         return

@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
+    TPU_ZERO_TIM_MODE: str = "off"
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -434,6 +435,18 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
         return value
 
     return _get_positive_int_or_none_env
+
+
+def _parse_tpu_zero_tim_mode() -> str:
+    raw = os.environ.get("TPU_ZERO_TIM_MODE", "off").strip().lower()
+    if raw in ("", "off", "0", "false"):
+        return "off"
+    if raw in ("d3x2t", "a23", "oz3_tri", "1", "true"):
+        return "d3x2t"
+    raise ValueError(
+        f"Invalid TPU_ZERO_TIM_MODE={raw!r}. "
+        "Expected one of: 'off', 'd3x2t' (aliases: 'a23', 'oz3_tri')."
+    )
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -1323,6 +1336,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Zero-TIM (Ozaki int8-slice GEMM + exact int32 AllReduce) mode.
+    # Default "off" keeps stock BF16/FP8 serving untouched.
+    # Set to "d3x2t" (aliases: "a23", "oz3_tri") for exact [A23] 0-ULP parity.
+    "TPU_ZERO_TIM_MODE": _parse_tpu_zero_tim_mode,
 }
 
 

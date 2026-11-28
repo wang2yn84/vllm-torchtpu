@@ -622,6 +622,8 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
+        "TPU_ZERO_TIM_MODE",
+        "XLA_FLAGS",
     ]
 
     @classmethod

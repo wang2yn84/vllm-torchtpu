@@ -1671,6 +1671,50 @@ class PallasAttentionBackendImpl(AttentionImpl):
         vllm_config = cast("VllmConfig | None", ctx.vllm_config)
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
 
+        if envs.TPU_ZERO_TIM_MODE != "off" and query.device.type == "tpu":
+            if (
+                self.dcp_world_size > 1
+                or self._pool_is_seq_along_lane
+                or ctx.kv_cache_bundle is not None
+                or self._bm_kernel
+                or sink is not None
+                or kv_cache.ndim != 5
+                or kv_cache.shape[1] != 128
+                or kv_cache.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "TPU_ZERO_TIM_MODE requires 5D HEAD_ALONG_SUBLANE BF16 KV cache "
+                    f"with block_size=128 (got ndim={kv_cache.ndim}, "
+                    f"shape={tuple(kv_cache.shape)}, dtype={kv_cache.dtype}, "
+                    f"seq_along_lane={self._pool_is_seq_along_lane}, "
+                    f"block_major={self._bm_kernel}, dcp={self.dcp_world_size})."
+                )
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                build_ozaki_rpa_op,
+            )
+
+            oz_rpa = build_ozaki_rpa_op(self.scale)
+            new_kv_cache, outputs = oz_rpa(
+                kv_cache,
+                query,
+                key,
+                value,
+                attn_metadata.seq_lens,
+                cast(torch.Tensor, attn_metadata.block_tables),
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+            )
+            kv_cache.copy_(new_kv_cache)
+            if outputs.shape[-1] > self.head_size:
+                outputs = outputs[..., : self.head_size]
+            if not torch.compiler.is_compiling():
+                synchronize_tensors(kv_cache, wait=False)
+            if query_dim == 2:
+                outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
+            if output is not None:
+                output.copy_(outputs)
+            return outputs
+
         if self.dcp_world_size > 1:
             if sink is not None or ctx.kv_cache_bundle is not None:
                 raise NotImplementedError(

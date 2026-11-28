@@ -1589,6 +1589,12 @@ class TPUModelRunner(GPUModelRunner):
             self._truncate_rope_caches(model)
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
             runner_utils.relayout_rope_caches(model)
+        if envs.TPU_ZERO_TIM_MODE != "off":
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                prepare_zero_tim_model,
+            )
+
+            prepare_zero_tim_model(model, self.device)
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(model)
 
@@ -6466,6 +6472,12 @@ class TPUModelRunner(GPUModelRunner):
             self._truncate_rope_caches(self.model)
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
             runner_utils.relayout_rope_caches(self.model)
+        if envs.TPU_ZERO_TIM_MODE != "off":
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                prepare_zero_tim_model,
+            )
+
+            prepare_zero_tim_model(self.model, self.device)
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(self.model)
         vp_sampling = distributed_sampling.get_vocab_parallel_sampling_config(
@@ -7403,9 +7415,14 @@ class TPUModelRunner(GPUModelRunner):
         self._update_num_xla_graphs(name)
 
     def _dummy_logits(self, num_reqs: int) -> torch.Tensor:
+        logits_dtype = (
+            torch.float32
+            if envs.TPU_ZERO_TIM_MODE != "off"
+            else self._hidden_states_dtype
+        )
         return torch.zeros(
             (num_reqs, self.vocab_size),
-            dtype=self._hidden_states_dtype,
+            dtype=logits_dtype,
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
@@ -10051,6 +10068,27 @@ class TPUModelRunner(GPUModelRunner):
         token_ids = sampled_tokens.to(torch.int64)
         token_logits = logits.gather(-1, token_ids)
         token_ranks = (logits >= token_logits).sum(dim=-1, dtype=torch.int32)
+        if envs.TPU_ZERO_TIM_MODE != "off" and logits.device.type == "tpu":
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_vocab_log_norm,
+            )
+
+            gm, log_gs = ozaki_vocab_log_norm(logits.to(torch.float32))
+            token_logprobs = (token_logits.to(torch.float32) - gm) - log_gs
+            max_logprobs = self.model_config.max_logprobs
+            if max_logprobs > 0:
+                topk_logits, topk_indices = torch.topk(logits, max_logprobs, dim=-1)
+                topk_logprobs = (topk_logits.to(torch.float32) - gm) - log_gs
+                logprob_token_ids = torch.cat((token_ids, topk_indices), dim=1)
+                logprobs = torch.cat((token_logprobs, topk_logprobs), dim=1)
+            else:
+                logprob_token_ids = token_ids
+                logprobs = token_logprobs
+            return LogprobsTensors(
+                logprob_token_ids=logprob_token_ids.to(torch.int32),
+                logprobs=logprobs,
+                selected_token_ranks=token_ranks,
+            )
         # Normalize in FP32: a BF16 logsumexp/subtraction can round the selected
         # token's logprob to 0.0 and make the top-k probabilities sum to > 1.
         # Only the [N, 1] normalizer is materialized in FP32; the upcast feeds

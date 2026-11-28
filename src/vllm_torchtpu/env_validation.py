@@ -75,6 +75,7 @@ PACKAGE_WRITTEN_ENV_VARS = frozenset(
         "VLLM_USE_BREAKABLE_CUDAGRAPH",
         "VLLM_USE_MEGA_AOT_ARTIFACT",
         "WORLD_SIZE",
+        "XLA_FLAGS",
     }
 )
 

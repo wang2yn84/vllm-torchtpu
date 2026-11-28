@@ -91,6 +91,28 @@ def _apply_raiden_premapped_buffer_default() -> None:
 _apply_raiden_premapped_buffer_default()
 
 
+def _apply_zero_tim_xla_flags() -> None:
+    """Append --xla_allow_excess_precision=false when TPU_ZERO_TIM_MODE is active.
+
+    Never uses setdefault because container images may preset XLA_FLAGS.
+    """
+    if envs.TPU_ZERO_TIM_MODE != "off":
+        cur = os.environ.get("XLA_FLAGS", "").strip()
+        if "--xla_allow_excess_precision=" not in cur:
+            os.environ["XLA_FLAGS"] = (
+                f"{cur} --xla_allow_excess_precision=false".strip()
+            )
+        assert "--xla_allow_excess_precision=false" in os.environ.get(
+            "XLA_FLAGS", ""
+        ), (
+            "TPU_ZERO_TIM_MODE requires XLA_FLAGS to contain "
+            "--xla_allow_excess_precision=false"
+        )
+
+
+_apply_zero_tim_xla_flags()
+
+
 # Per-tensor-core VMEM capacity by TPU family (used to set the SC-offload
 # threshold below). Values mirror JAX's pallas chip table at
 # jax/_src/pallas/mosaic/tpu_info.py. We resolve from the chip family string

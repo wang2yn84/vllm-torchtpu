@@ -13,12 +13,16 @@
 # limitations under the License.
 
 import torch
+from torch.distributed import _functional_collectives as funcol
 from torch.nn import Parameter
 from vllm.distributed import (
+    get_tp_group,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.linear import RowParallelLinear
+
+from vllm_torchtpu import envs
 
 
 @RowParallelLinear.register_oot
@@ -31,14 +35,65 @@ class TpuRowParallelLinear(RowParallelLinear):
     so adding it afterwards sums the same terms in a different order and keeps
     the graphs identical.
 
-    Only the deferred case is overridden; everything else delegates to
-    ``super().forward()``.
+    When ``TPU_ZERO_TIM_MODE != "off"``, executes the canonical Ozaki int8-slice
+    RowParallel contract: AllReduce(MAX) on per-row activation amax -> local
+    int8xint8->int32 [3, M, N] partials -> exact int32 AllReduce(SUM) -> FP32
+    epilogue -> BF16 cast.
     """
 
     def forward(
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if (
+            envs.TPU_ZERO_TIM_MODE != "off"
+            and input_.device.type == "tpu"
+            and hasattr(self, "_ozaki_w0")
+        ):
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_epilogue_bf16,
+                ozaki_row_amax_ftz,
+                ozaki_row_gemm_raw3,
+            )
+
+            if self.input_is_parallel:
+                input_parallel = input_
+            else:
+                split_input = split_tensor_along_last_dim(
+                    input_, num_partitions=self.tp_size
+                )
+                input_parallel = split_input[self.tp_rank].contiguous()
+
+            orig_shape = input_parallel.shape[:-1]
+            x_2d = input_parallel.reshape(-1, input_parallel.shape[-1])
+            mx = ozaki_row_amax_ftz(x_2d)
+            if self.reduce_results and self.tp_size > 1:
+                tp_dev_group = get_tp_group().device_group
+                mx = funcol.all_reduce(mx, "max", tp_dev_group)
+                if isinstance(mx, funcol.AsyncCollectiveTensor):
+                    mx = funcol.wait_tensor(mx)
+
+            g_cat, eh = ozaki_row_gemm_raw3(
+                x_2d, mx, self._ozaki_w0, self._ozaki_w1, self._ozaki_w2
+            )
+            if self.reduce_results and self.tp_size > 1:
+                tp_dev_group = get_tp_group().device_group
+                g_cat = funcol.all_reduce(g_cat, "sum", tp_dev_group)
+                if isinstance(g_cat, funcol.AsyncCollectiveTensor):
+                    g_cat = funcol.wait_tensor(g_cat)
+
+            output = ozaki_epilogue_bf16(g_cat, eh, self._ozaki_ew).reshape(
+                *orig_shape, self._ozaki_w0.shape[0]
+            )
+            output_bias = self.bias if self.skip_bias_add else None
+            if not self.skip_bias_add and self.bias is not None:
+                output = (output.to(torch.float32) + self.bias.to(torch.float32)).to(
+                    output.dtype
+                )
+            if not self.return_bias:
+                return output
+            return output, output_bias
+
         defer_bias = (
             self.reduce_results
             and self.tp_size > 1

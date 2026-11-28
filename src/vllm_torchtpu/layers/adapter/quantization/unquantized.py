@@ -107,7 +107,50 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
     """
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm_torchtpu import envs
+
         layer = cast("TpuLinear", layer)
+        if envs.TPU_ZERO_TIM_MODE != "off":
+            weight = layer.weight.data
+            if weight.dim() != 2:
+                return
+            from torch.distributed import _functional_collectives as funcol
+            from vllm.distributed import get_tp_group
+            from vllm.model_executor.layers.linear import RowParallelLinear
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_row_amax_ftz,
+                ozaki_slice_weight_with_mx,
+                prebuild_zero_tim_ops,
+            )
+
+            prebuild_zero_tim_ops()
+            w_nk = (
+                weight.transpose(0, 1).contiguous()
+                if getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+                else weight.contiguous()
+            )
+            mx = ozaki_row_amax_ftz(w_nk)
+            if (
+                isinstance(layer, RowParallelLinear)
+                and getattr(layer, "tp_size", 1) > 1
+            ):
+                if w_nk.device.type == "tpu":
+                    mx = funcol.all_reduce(mx, "max", get_tp_group().device_group)
+                    if isinstance(mx, funcol.AsyncCollectiveTensor):
+                        mx = funcol.wait_tensor(mx)
+                else:
+                    torch.distributed.all_reduce(
+                        mx, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().cpu_group
+                    )
+            w0, w1, w2, ew = ozaki_slice_weight_with_mx(w_nk, mx)
+            layer.register_buffer("_ozaki_w0", w0, persistent=False)
+            layer.register_buffer("_ozaki_w1", w1, persistent=False)
+            layer.register_buffer("_ozaki_w2", w2, persistent=False)
+            layer.register_buffer("_ozaki_ew", ew, persistent=False)
+            if w0.device.type == "tpu":
+                synchronize_tensors([w0, w1, w2, ew])
+            return
+
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
             # A consumer reads this weight raw and expects [n_out, n_in];
             # `apply` below falls back to the stock contraction.
@@ -132,7 +175,26 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        from vllm_torchtpu import envs
+
         layer = cast("TpuLinear", layer)
+        if envs.TPU_ZERO_TIM_MODE != "off" and hasattr(layer, "_ozaki_w0"):
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_col_mm,
+            )
+
+            out = ozaki_col_mm(
+                x,
+                layer._ozaki_w0,
+                layer._ozaki_w1,
+                layer._ozaki_w2,
+                layer._ozaki_ew,
+                out_fp32=False,
+            )
+            if bias is not None:
+                out = (out.to(torch.float32) + bias.to(torch.float32)).to(out.dtype)
+            return out
+
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
             # Left in vLLM's [n_out, n_in] for a consumer that reads it raw.
             return super().apply(layer, x, bias)

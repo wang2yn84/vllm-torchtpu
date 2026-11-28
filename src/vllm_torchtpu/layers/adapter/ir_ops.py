@@ -64,6 +64,17 @@ def rms_norm(
     x: Tensor, weight: Tensor | None, epsilon: float, variance_size: int | None = None
 ) -> Tensor:
     """RMSNorm with the weight multiply in FP32, matching ``rms_norm_kernel``."""
+    from vllm_torchtpu import envs
+
+    if (
+        envs.TPU_ZERO_TIM_MODE != "off"
+        and x.device.type == "tpu"
+        and weight is not None
+        and variance_size is None
+    ):
+        from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import ozaki_rmsnorm
+
+        return ozaki_rmsnorm(x, weight, epsilon)
     orig_dtype = x.dtype
     out = _normalize_fp32(x.to(torch.float32), weight, epsilon, variance_size)
     return out.to(orig_dtype)
@@ -82,6 +93,19 @@ def fused_add_rms_norm(
     Matches ``fused_add_rms_norm_kernel``: the new residual is the rounded
     sum, and that rounded sum (not the FP32 sum) is what gets normalized.
     """
+    from vllm_torchtpu import envs
+
+    if (
+        envs.TPU_ZERO_TIM_MODE != "off"
+        and x.device.type == "tpu"
+        and weight is not None
+        and variance_size is None
+    ):
+        from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+            ozaki_add_rmsnorm,
+        )
+
+        return ozaki_add_rmsnorm(x, x_residual, weight, epsilon)
     orig_dtype = x.dtype
     x_residual = (x.to(torch.float32) + x_residual.to(torch.float32)).to(orig_dtype)
     out = _normalize_fp32(x_residual.to(torch.float32), weight, epsilon, variance_size)
