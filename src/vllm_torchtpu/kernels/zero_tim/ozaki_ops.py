@@ -628,10 +628,9 @@ def ozaki_ragged_paged_attn_5d(
                 oq.reshape(h_kv, gqa, 128, d), (2, 0, 1, 3)
             ).reshape(128, h_q, d)
 
-            # Write valid rows back to obuf
-            prev_rows = obuf[q_idx]
-            merged = jnp.where(q_valid[:, None, None], oq_128, prev_rows)
-            return obuf.at[q_idx].set(merged)
+            # Write valid rows back to obuf without duplicate-index clobber at t_pad - 1
+            q_idx_scatter = jnp.where(q_valid, q_s + q_local, jnp.int32(t_pad))
+            return obuf.at[q_idx_scatter].set(oq_128, mode="drop")
 
         return lax.fori_loop(0, num_q_blks, q_blk_body, out_buf)
 

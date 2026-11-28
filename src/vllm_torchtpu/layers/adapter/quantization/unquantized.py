@@ -119,8 +119,8 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
             from vllm.model_executor.layers.linear import RowParallelLinear
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 ozaki_row_amax_ftz,
-                ozaki_slice_weight_with_mx,
                 prebuild_zero_tim_ops,
+                preslice_weight_kn,
             )
 
             prebuild_zero_tim_ops()
@@ -142,13 +142,9 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
                     torch.distributed.all_reduce(
                         mx, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().cpu_group
                     )
-            w0, w1, w2, ew = ozaki_slice_weight_with_mx(w_nk, mx)
-            layer.register_buffer("_ozaki_w0", w0, persistent=False)
-            layer.register_buffer("_ozaki_w1", w1, persistent=False)
-            layer.register_buffer("_ozaki_w2", w2, persistent=False)
-            layer.register_buffer("_ozaki_ew", ew, persistent=False)
-            if w0.device.type == "tpu":
-                synchronize_tensors([w0, w1, w2, ew])
+            bufs = preslice_weight_kn(layer, w_nk, mx, is_lm_head=False)
+            if w_nk.device.type == "tpu":
+                synchronize_tensors(bufs)
             return
 
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
@@ -185,11 +181,9 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
 
             out = ozaki_col_mm(
                 x,
-                layer._ozaki_w0,
-                layer._ozaki_w1,
-                layer._ozaki_w2,
-                layer._ozaki_ew,
+                layer,
                 out_fp32=False,
+                is_lm_head=False,
             )
             if bias is not None:
                 out = (out.to(torch.float32) + bias.to(torch.float32)).to(out.dtype)

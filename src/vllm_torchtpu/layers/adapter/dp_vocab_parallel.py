@@ -262,11 +262,9 @@ class TpuLogitsProcessor(LogitsProcessor):
 
             logits = ozaki_col_mm(
                 hidden_states,
-                lm_head._ozaki_lm_w0,
-                lm_head._ozaki_lm_w1,
-                lm_head._ozaki_lm_w2,
-                lm_head._ozaki_lm_ew,
+                lm_head,
                 out_fp32=True,
+                is_lm_head=True,
             )
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(torch.float32)

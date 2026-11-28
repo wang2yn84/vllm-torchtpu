@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TorchTPU ``pallas.jax_op`` wrappers for Zero-TIM (Ozaki int8-slice) kernels.
+"""TorchTPU ``pallas.jax_op`` wrappers and mode dispatch for Zero-TIM Ozaki kernels.
 
 All ops are built once outside ``torch.compile`` tracing (via
 ``prebuild_zero_tim_ops``) so Dynamo traces them as opaque custom ops with
@@ -27,7 +27,13 @@ import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.zero_tim import ozaki_ops as OZ
+from vllm_torchtpu.kernels.zero_tim import pallas_ozaki as PO
+from vllm_torchtpu.kernels.zero_tim.mode_spec import (
+    ZeroTimModeSpec,
+    get_zero_tim_spec,
+)
 
 _ops: dict[Any, Any] = {}
 
@@ -36,29 +42,275 @@ def _is_tpu(x: torch.Tensor) -> bool:
     return x.device.type == "tpu"
 
 
+def _active_spec() -> ZeroTimModeSpec:
+    return get_zero_tim_spec(envs.TPU_ZERO_TIM_MODE)
+
+
+def _ensure_gemm_ops(
+    sa: int, sw: int, mo: int, *, use_pallas: bool, out_fp32: bool
+) -> Any:
+    key = ("col_mm", sa, sw, mo, use_pallas, out_fp32)
+    if key in _ops:
+        return _ops[key]
+
+    tag = f"s{sa}x{sw}_m{mo}_{'pal' if use_pallas else 'xla'}_{'f32' if out_fp32 else 'bf16'}"
+    out_torch_dt = torch.float32 if out_fp32 else torch.bfloat16
+
+    if sw == 1:
+        def _fn1(x: jax.Array, w0: jax.Array, pew: jax.Array) -> jax.Array:
+            return PO.pallas_oz_gemm(
+                x, (w0,), pew, sa=sa, sw=1, mo=mo, out_bf16=not out_fp32
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_col_mm_{tag}", _fn1)
+        op.register_fake(
+            lambda x, w0, pew: torch.empty(
+                (x.shape[0], w0.shape[1]), device=x.device, dtype=out_torch_dt
+            )
+        )
+    elif sw == 2:
+        def _fn2(
+            x: jax.Array, w0: jax.Array, w1: jax.Array, pew: jax.Array
+        ) -> jax.Array:
+            return PO.pallas_oz_gemm(
+                x, (w0, w1), pew, sa=sa, sw=2, mo=mo, out_bf16=not out_fp32
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_col_mm_{tag}", _fn2)
+        op.register_fake(
+            lambda x, w0, w1, pew: torch.empty(
+                (x.shape[0], w0.shape[1]), device=x.device, dtype=out_torch_dt
+            )
+        )
+    else:
+        assert sw == 3
+        if use_pallas:
+            def _fn3(
+                x: jax.Array,
+                w0: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+                pew: jax.Array,
+            ) -> jax.Array:
+                return PO.pallas_oz_gemm(
+                    x,
+                    (w0, w1, w2),
+                    pew,
+                    sa=sa,
+                    sw=3,
+                    mo=mo,
+                    out_bf16=not out_fp32,
+                )
+        else:
+            def _fn3(
+                x: jax.Array,
+                w0: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+                pew: jax.Array,
+            ) -> jax.Array:
+                # XLA reference expects [N, K] weights and ew int32; reconstruct via [K, N].T
+                ew_i32 = (
+                    (
+                        (
+                            jax.lax.bitcast_convert_type(pew, jnp.int32)
+                            >> jnp.int32(23)
+                        )
+                        & jnp.int32(0xFF)
+                    )
+                    - jnp.int32(120)
+                )
+                fn = OZ.oz3_col_mm_fp32 if out_fp32 else OZ.oz3_col_mm_bf16
+                return fn(x, w0.T, w1.T, w2.T, ew_i32)
+
+        op = pallas.jax_op(f"pallas::ozaki_col_mm_{tag}", _fn3)
+        op.register_fake(
+            lambda x, w0, w1, w2, pew: torch.empty(
+                (x.shape[0], w0.shape[1]), device=x.device, dtype=out_torch_dt
+            )
+        )
+
+    _ops[key] = op
+    return op
+
+
+def _ensure_row_raw_op(sa: int, sw: int, mo: int, *, use_pallas: bool) -> Any:
+    key = ("row_raw", sa, sw, mo, use_pallas)
+    if key in _ops:
+        return _ops[key]
+
+    n_terms = mo + 1
+    tag = f"s{sa}x{sw}_m{mo}_{'pal' if use_pallas else 'xla'}"
+
+    if sw == 1:
+        def _r1(
+            x: jax.Array, mx: jax.Array, w0: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return PO.pallas_oz_row_raw(x, mx, (w0,), sa=sa, sw=1, mo=mo)
+
+        op = pallas.jax_op(f"pallas::ozaki_row_raw_{tag}", _r1)
+        op.register_fake(
+            lambda x, mx, w0: (
+                torch.empty(
+                    (n_terms, x.shape[0], w0.shape[1]),
+                    device=x.device,
+                    dtype=torch.int32,
+                ),
+                torch.empty((x.shape[0],), device=x.device, dtype=torch.int32),
+            )
+        )
+    elif sw == 2:
+        def _r2(
+            x: jax.Array, mx: jax.Array, w0: jax.Array, w1: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return PO.pallas_oz_row_raw(x, mx, (w0, w1), sa=sa, sw=2, mo=mo)
+
+        op = pallas.jax_op(f"pallas::ozaki_row_raw_{tag}", _r2)
+        op.register_fake(
+            lambda x, mx, w0, w1: (
+                torch.empty(
+                    (n_terms, x.shape[0], w0.shape[1]),
+                    device=x.device,
+                    dtype=torch.int32,
+                ),
+                torch.empty((x.shape[0],), device=x.device, dtype=torch.int32),
+            )
+        )
+    else:
+        assert sw == 3
+        if use_pallas:
+            def _r3(
+                x: jax.Array,
+                mx: jax.Array,
+                w0: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return PO.pallas_oz_row_raw(
+                    x, mx, (w0, w1, w2), sa=sa, sw=3, mo=mo
+                )
+        else:
+            def _r3(
+                x: jax.Array,
+                mx: jax.Array,
+                w0: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return OZ.oz3_row_gemm_raw3(x, mx, w0.T, w1.T, w2.T)
+
+        op = pallas.jax_op(f"pallas::ozaki_row_raw_{tag}", _r3)
+        op.register_fake(
+            lambda x, mx, w0, w1, w2: (
+                torch.empty(
+                    (n_terms, x.shape[0], w0.shape[1]),
+                    device=x.device,
+                    dtype=torch.int32,
+                ),
+                torch.empty((x.shape[0],), device=x.device, dtype=torch.int32),
+            )
+        )
+
+    _ops[key] = op
+    return op
+
+
+def _ensure_slice_w_op(sw: int, pad_n_align: int) -> Any:
+    key = ("slice_w_kn", sw, pad_n_align)
+    if key in _ops:
+        return _ops[key]
+
+    def _pad_n(w_kn: jax.Array, pew: jax.Array) -> tuple[jax.Array, jax.Array]:
+        n_orig = w_kn.shape[1]
+        n_pad = ((n_orig + pad_n_align - 1) // pad_n_align) * pad_n_align
+        if n_pad == n_orig:
+            return w_kn, pew
+        return (
+            jnp.pad(w_kn, ((0, 0), (0, n_pad - n_orig))),
+            jnp.pad(pew, (0, n_pad - n_orig)),
+        )
+
+    def _pad_shape(w: torch.Tensor) -> tuple[int, int]:
+        n_orig, k = w.shape
+        n_pad = ((n_orig + pad_n_align - 1) // pad_n_align) * pad_n_align
+        return (k, n_pad)
+
+    if sw == 1:
+        def _sw1(
+            w_nk: jax.Array, mx: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            (w0,), pew = PO.slice_w_oz_kn_jax(w_nk, sw=1, mx_global=mx)
+            w0, pew = _pad_n(w0, pew)
+            return w0, pew
+
+        op = pallas.jax_op(f"pallas::ozaki_slice_w1_kn_a{pad_n_align}", _sw1)
+        op.register_fake(
+            lambda w, mx: (
+                torch.empty(_pad_shape(w), device=w.device, dtype=torch.int8),
+                torch.empty(
+                    (_pad_shape(w)[1],), device=w.device, dtype=torch.float32
+                ),
+            )
+        )
+    elif sw == 2:
+        def _sw2(
+            w_nk: jax.Array, mx: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            (w0, w1), pew = PO.slice_w_oz_kn_jax(w_nk, sw=2, mx_global=mx)
+            w0, pew = _pad_n(w0, pew)
+            w1, _ = _pad_n(w1, pew[: w1.shape[1]])
+            return w0, w1, pew
+
+        op = pallas.jax_op(f"pallas::ozaki_slice_w2_kn_a{pad_n_align}", _sw2)
+        op.register_fake(
+            lambda w, mx: (
+                torch.empty(_pad_shape(w), device=w.device, dtype=torch.int8),
+                torch.empty(_pad_shape(w), device=w.device, dtype=torch.int8),
+                torch.empty(
+                    (_pad_shape(w)[1],), device=w.device, dtype=torch.float32
+                ),
+            )
+        )
+    else:
+        assert sw == 3
+
+        def _sw3(
+            w_nk: jax.Array, mx: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            (w0, w1, w2), pew = PO.slice_w_oz_kn_jax(w_nk, sw=3, mx_global=mx)
+            n_orig = w0.shape[1]
+            n_pad = ((n_orig + pad_n_align - 1) // pad_n_align) * pad_n_align
+            if n_pad != n_orig:
+                w0 = jnp.pad(w0, ((0, 0), (0, n_pad - n_orig)))
+                w1 = jnp.pad(w1, ((0, 0), (0, n_pad - n_orig)))
+                w2 = jnp.pad(w2, ((0, 0), (0, n_pad - n_orig)))
+                pew = jnp.pad(pew, (0, n_pad - n_orig))
+            return w0, w1, w2, pew
+
+        op = pallas.jax_op(f"pallas::ozaki_slice_w3_kn_a{pad_n_align}", _sw3)
+        op.register_fake(
+            lambda w, mx: (
+                torch.empty(_pad_shape(w), device=w.device, dtype=torch.int8),
+                torch.empty(_pad_shape(w), device=w.device, dtype=torch.int8),
+                torch.empty(_pad_shape(w), device=w.device, dtype=torch.int8),
+                torch.empty(
+                    (_pad_shape(w)[1],), device=w.device, dtype=torch.float32
+                ),
+            )
+        )
+
+    _ops[key] = op
+    return op
+
+
 def prebuild_zero_tim_ops(eps_values: tuple[float, ...] = (1e-6, 1e-5)) -> None:
     """Build and cache all Zero-TIM pallas.jax_op wrappers outside tracing."""
-    if "col_mm_bf16" not in _ops:
-        op_col_bf16 = pallas.jax_op(
-            "pallas::ozaki_col_mm_bf16", OZ.oz3_col_mm_bf16
-        )
-        op_col_bf16.register_fake(
-            lambda x, w0, w1, w2, ew: torch.empty(
-                (x.shape[0], w0.shape[0]), device=x.device, dtype=torch.bfloat16
-            )
-        )
-        _ops["col_mm_bf16"] = op_col_bf16
-
-    if "col_mm_fp32" not in _ops:
-        op_col_fp32 = pallas.jax_op(
-            "pallas::ozaki_col_mm_fp32", OZ.oz3_col_mm_fp32
-        )
-        op_col_fp32.register_fake(
-            lambda x, w0, w1, w2, ew: torch.empty(
-                (x.shape[0], w0.shape[0]), device=x.device, dtype=torch.float32
-            )
-        )
-        _ops["col_mm_fp32"] = op_col_fp32
+    spec = _active_spec()
+    _ensure_gemm_ops(*spec.lin_cfg, use_pallas=spec.use_pallas, out_fp32=False)
+    _ensure_gemm_ops(*spec.lm_cfg, use_pallas=spec.use_pallas, out_fp32=True)
+    _ensure_row_raw_op(*spec.lin_cfg, use_pallas=spec.use_pallas)
+    _ensure_slice_w_op(spec.lin_sw, 128)
+    _ensure_slice_w_op(spec.lm_sw, 1024)
 
     if "row_amax_ftz" not in _ops:
         def _row_amax_ftz(x: jax.Array) -> jax.Array:
@@ -67,57 +319,24 @@ def prebuild_zero_tim_ops(eps_values: tuple[float, ...] = (1e-6, 1e-5)) -> None:
 
         op_amax = pallas.jax_op("pallas::ozaki_row_amax_ftz", _row_amax_ftz)
         op_amax.register_fake(
-            lambda x: torch.empty(x.shape[:-1], device=x.device, dtype=torch.float32)
+            lambda x: torch.empty(
+                x.shape[:-1], device=x.device, dtype=torch.float32
+            )
         )
         _ops["row_amax_ftz"] = op_amax
 
-    if "row_gemm_raw3" not in _ops:
-        op_raw3 = pallas.jax_op(
-            "pallas::ozaki_row_gemm_raw3", OZ.oz3_row_gemm_raw3
-        )
-        op_raw3.register_fake(
-            lambda x, mx, w0, w1, w2: (
-                torch.empty(
-                    (3, x.shape[0], w0.shape[0]),
-                    device=x.device,
-                    dtype=torch.int32,
-                ),
-                torch.empty((x.shape[0],), device=x.device, dtype=torch.int32),
-            )
-        )
-        _ops["row_gemm_raw3"] = op_raw3
-
     if "epilogue_bf16" not in _ops:
         op_epi = pallas.jax_op(
-            "pallas::ozaki_epilogue_bf16", OZ.oz3_epilogue_bf16
+            "pallas::ozaki_epilogue_bf16_pew", PO.oz_epilogue_bf16
         )
         op_epi.register_fake(
-            lambda g_cat, eh, ew: torch.empty(
+            lambda g_cat, eh, pew: torch.empty(
                 (g_cat.shape[1], g_cat.shape[2]),
                 device=g_cat.device,
                 dtype=torch.bfloat16,
             )
         )
         _ops["epilogue_bf16"] = op_epi
-
-    if "slice_w_with_mx" not in _ops:
-        def _slice_w_with_mx(
-            w_bf16: jax.Array, mx: jax.Array
-        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-            return OZ.oz3_slice_with_mx(
-                OZ.ftz_bf16(w_bf16).astype(jnp.float32), mx
-            )
-
-        op_sw = pallas.jax_op("pallas::ozaki_slice_w_with_mx", _slice_w_with_mx)
-        op_sw.register_fake(
-            lambda w, mx: (
-                torch.empty(w.shape, device=w.device, dtype=torch.int8),
-                torch.empty(w.shape, device=w.device, dtype=torch.int8),
-                torch.empty(w.shape, device=w.device, dtype=torch.int8),
-                torch.empty((w.shape[0],), device=w.device, dtype=torch.int32),
-            )
-        )
-        _ops["slice_w_with_mx"] = op_sw
 
     if "ftz_bf16" not in _ops:
         op_ftz = pallas.jax_op("pallas::ozaki_ftz_bf16", OZ.ftz_bf16)
@@ -194,11 +413,13 @@ def _ensure_rmsnorm_ops(eps: float) -> None:
 
 def build_ozaki_rpa_op(sm_scale: float) -> Any:
     """Build and cache a donated-KV 5D Ozaki ragged paged attention op."""
-    key = ("rpa_5d", float(sm_scale))
+    spec = _active_spec()
+    key = ("rpa_5d", spec.name, float(sm_scale))
     if key in _ops:
         return _ops[key]
 
     scale_tag = f"{float(sm_scale):.8f}".replace(".", "p")
+    mode_tag = spec.name
 
     def _wrapped_rpa(
         kv_cache: jax.Array,
@@ -210,6 +431,21 @@ def build_ozaki_rpa_op(sm_scale: float) -> Any:
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
+        if spec.use_pallas:
+            return PO.pallas_ozaki_rpa_5d(
+                kv_cache=kv_cache,
+                query=query,
+                key=key_t,
+                value=value,
+                seq_lens=seq_lens,
+                block_tables=block_tables,
+                query_start_loc=query_start_loc,
+                request_distribution=request_distribution,
+                sm_scale=float(sm_scale),
+                qk_cfg=spec.qk_cfg,
+                pv_cfg=spec.pv_cfg,
+                open_page_mode=spec.open_page_mode,
+            )
         return OZ.ozaki_ragged_paged_attn_5d(
             kv_cache=kv_cache,
             query=query,
@@ -223,7 +459,7 @@ def build_ozaki_rpa_op(sm_scale: float) -> Any:
         )
 
     op = pallas.jax_op(
-        f"pallas::ozaki_rpa_5d_{scale_tag}",
+        f"pallas::ozaki_rpa_5d_{mode_tag}_{scale_tag}",
         _wrapped_rpa,
         donate_argnums=(0,),
     )
@@ -257,71 +493,107 @@ def ozaki_row_amax_ftz(x: torch.Tensor) -> torch.Tensor:
     return _ops["row_amax_ftz"](x)
 
 
-def ozaki_slice_weight_with_mx(
-    w_bf16: torch.Tensor, mx: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Slice [N, K] bf16 weight into (w0, w1, w2) int8 + ew int32 using mx [N]."""
-    if not _is_tpu(w_bf16):
-        wf = ozaki_ftz_bf16(w_bf16).float()
-        mx_s = torch.where(mx > 0.0, mx, torch.ones_like(mx))
-        ew = ((mx_s.view(torch.int32) >> 23) & 0xFF) - 126
-        sc = ((7 - ew + 127) << 23).view(torch.float32)[:, None]
-        y = wf * sc
-        q0 = torch.trunc(y)
-        y1 = (y - q0) * 128.0
-        q1 = torch.trunc(y1)
-        y2 = (y1 - q1) * 128.0
-        q2 = torch.trunc(y2)
-        return q0.to(torch.int8), q1.to(torch.int8), q2.to(torch.int8), ew
-    prebuild_zero_tim_ops()
-    return _ops["slice_w_with_mx"](w_bf16, mx)
+def preslice_weight_kn(
+    module: torch.nn.Module,
+    w_nk: torch.Tensor,
+    mx_global: torch.Tensor,
+    *,
+    is_lm_head: bool = False,
+) -> list[torch.Tensor]:
+    """Pre-slice [N, K] bf16 weight into canonical [K, N_pad] int8 buffers + pew.
+
+    Single SSOT for linear and lm_head weight preparation (Socrates Q6).
+    """
+    spec = _active_spec()
+    sw = spec.lm_sw if is_lm_head else spec.lin_sw
+    pad_n_align = 1024 if is_lm_head else 128
+    prefix = "_ozaki_lm_" if is_lm_head else "_ozaki_"
+    n_orig = int(w_nk.shape[0])
+
+    if _is_tpu(w_nk):
+        prebuild_zero_tim_ops()
+        op = _ensure_slice_w_op(sw, pad_n_align)
+        res = op(w_nk, mx_global)
+        w_slices = res[:-1]
+        pew = res[-1]
+    else:
+        w_j = jnp.asarray(w_nk.float().cpu().numpy(), dtype=jnp.bfloat16)
+        mx_j = jnp.asarray(mx_global.float().cpu().numpy(), dtype=jnp.float32)
+        sl_j, pew_j = PO.slice_w_oz_kn_jax(w_j, sw=sw, mx_global=mx_j)
+        n_pad = ((n_orig + pad_n_align - 1) // pad_n_align) * pad_n_align
+        w_slices = tuple(
+            torch.from_numpy(
+                jax.device_get(
+                    jnp.pad(s, ((0, 0), (0, n_pad - n_orig)))
+                    if n_pad != n_orig
+                    else s
+                ).copy()
+            ).to(w_nk.device)
+            for s in sl_j
+        )
+        pew = torch.from_numpy(
+            jax.device_get(
+                jnp.pad(pew_j, (0, n_pad - n_orig))
+                if n_pad != n_orig
+                else pew_j
+            ).copy()
+        ).to(w_nk.device)
+
+    bufs: list[torch.Tensor] = []
+    for idx, ws in enumerate(w_slices):
+        module.register_buffer(f"{prefix}w{idx}", ws, persistent=False)
+        bufs.append(ws)
+    module.register_buffer(f"{prefix}pew", pew, persistent=False)
+    bufs.append(pew)
+    setattr(module, f"{prefix}n_orig", n_orig)
+    setattr(module, f"{prefix}sw", sw)
+    return bufs
 
 
 def ozaki_col_mm(
     x: torch.Tensor,
-    w0: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    ew: torch.Tensor,
+    layer: torch.nn.Module,
     *,
     out_fp32: bool = False,
+    is_lm_head: bool = False,
 ) -> torch.Tensor:
+    spec = _active_spec()
+    cfg = spec.lm_cfg if is_lm_head else spec.lin_cfg
+    sa, sw, mo = cfg
+    prefix = "_ozaki_lm_" if is_lm_head else "_ozaki_"
+    w_slices = tuple(getattr(layer, f"{prefix}w{i}") for i in range(sw))
+    pew = getattr(layer, f"{prefix}pew")
+    n_orig = int(getattr(layer, f"{prefix}n_orig", w_slices[0].shape[1]))
+
     orig_shape = x.shape[:-1]
     x_2d = x.reshape(-1, x.shape[-1])
-    if not _is_tpu(x):
-        # CPU fallback via JAX for unit tests
-        w_n = w0.shape[0]
-        x_j = jnp.asarray(x_2d.float().cpu().numpy(), dtype=jnp.bfloat16)
-        out_j = OZ.oz3_col_mm_fp32(
-            x_j,
-            jnp.asarray(w0.cpu().numpy()),
-            jnp.asarray(w1.cpu().numpy()),
-            jnp.asarray(w2.cpu().numpy()),
-            jnp.asarray(ew.cpu().numpy()),
-        )
-        out = torch.from_numpy(jax.device_get(out_j).copy()).to(x.device)
-        out = out if out_fp32 else out.to(torch.bfloat16)
-        return out.reshape(*orig_shape, w_n)
-    op = _ops["col_mm_fp32"] if out_fp32 else _ops["col_mm_bf16"]
-    return op(x_2d, w0, w1, w2, ew).reshape(*orig_shape, w0.shape[0])
+    op = _ensure_gemm_ops(
+        sa, sw, mo, use_pallas=spec.use_pallas, out_fp32=out_fp32
+    )
+    out = op(x_2d, *w_slices, pew)
+    if out.shape[-1] != n_orig:
+        out = out[:, :n_orig]
+    return out.reshape(*orig_shape, n_orig)
 
 
-def ozaki_row_gemm_raw3(
+def ozaki_row_gemm_raw(
     x_loc: torch.Tensor,
     mx_global: torch.Tensor,
-    w0_loc: torch.Tensor,
-    w1_loc: torch.Tensor,
-    w2_loc: torch.Tensor,
+    layer: torch.nn.Module,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    spec = _active_spec()
+    sa, sw, mo = spec.lin_cfg
+    w_slices = tuple(getattr(layer, f"_ozaki_w{i}") for i in range(sw))
     x_2d = x_loc.reshape(-1, x_loc.shape[-1])
     mx_1d = mx_global.reshape(-1)
-    return _ops["row_gemm_raw3"](x_2d, mx_1d, w0_loc, w1_loc, w2_loc)
+    op = _ensure_row_raw_op(sa, sw, mo, use_pallas=spec.use_pallas)
+    return op(x_2d, mx_1d, *w_slices)
 
 
 def ozaki_epilogue_bf16(
-    g_cat: torch.Tensor, eh: torch.Tensor, ew: torch.Tensor
+    g_cat: torch.Tensor, eh: torch.Tensor, pew: torch.Tensor
 ) -> torch.Tensor:
-    return _ops["epilogue_bf16"](g_cat, eh, ew)
+    return _ops["epilogue_bf16"](g_cat, eh, pew)
 
 
 def ozaki_rmsnorm(
@@ -390,18 +662,14 @@ def prepare_zero_tim_model(model: torch.nn.Module, device: torch.device) -> None
         if impl is not None and hasattr(impl, "scale") and hasattr(impl, "_kernel_registry"):
             build_ozaki_rpa_op(float(impl.scale))
 
-    # Pre-slice lm_head (including tied embed_tokens) into separate buffers.
+    # Pre-slice lm_head (including tied embed_tokens) into separate [K, N_pad] buffers.
     lm_head = getattr(model, "lm_head", None)
     if isinstance(lm_head, (ParallelLMHead, VocabParallelEmbedding)):
         w_nk = lm_head.weight.data.contiguous()
         mx = ozaki_row_amax_ftz(w_nk)
-        w0, w1, w2, ew = ozaki_slice_weight_with_mx(w_nk, mx)
-        lm_head.register_buffer("_ozaki_lm_w0", w0, persistent=False)
-        lm_head.register_buffer("_ozaki_lm_w1", w1, persistent=False)
-        lm_head.register_buffer("_ozaki_lm_w2", w2, persistent=False)
-        lm_head.register_buffer("_ozaki_lm_ew", ew, persistent=False)
-        setattr(lm_head, "_ozaki_lm_ver", getattr(lm_head.weight, "_version", 0))
-        to_sync.extend([w0, w1, w2, ew])
+        to_sync.extend(
+            preslice_weight_kn(lm_head, w_nk, mx, is_lm_head=True)
+        )
 
     if to_sync and device.type == "tpu":
         synchronize_tensors(to_sync)

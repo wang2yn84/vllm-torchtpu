@@ -443,9 +443,12 @@ def _parse_tpu_zero_tim_mode() -> str:
         return "off"
     if raw in ("d3x2t", "a23", "oz3_tri", "1", "true"):
         return "d3x2t"
+    if raw in ("d3x2t_p7", "w8_oz2", "w8_oz2_all", "d3x2t_xla"):
+        return raw
     raise ValueError(
         f"Invalid TPU_ZERO_TIM_MODE={raw!r}. "
-        "Expected one of: 'off', 'd3x2t' (aliases: 'a23', 'oz3_tri')."
+        "Expected one of: 'off', 'd3x2t' (aliases: 'a23', 'oz3_tri'), "
+        "'d3x2t_p7', 'w8_oz2', 'w8_oz2_all', 'd3x2t_xla'."
     )
 
 

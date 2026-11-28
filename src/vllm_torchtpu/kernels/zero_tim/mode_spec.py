@@ -1,0 +1,114 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Zero-dependency specification of Zero-TIM Ozaki serving modes (SSOT)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ZeroTimModeSpec:
+    """Complete mathematical & kernel dispatch spec for a TPU_ZERO_TIM_MODE."""
+
+    name: str
+    # (sa, sw, mo) for dense linears (qkv, o, gate_up, down)
+    lin_cfg: tuple[int, int, int]
+    # (sa, sw, mo) for lm_head
+    lm_cfg: tuple[int, int, int]
+    # (sq, sk, mo_qk) and (sp, sv, mo_pv) for paged attention
+    qk_cfg: tuple[int, int, int]
+    pv_cfg: tuple[int, int, int]
+    # Open-page V slicing mode: "a23_block" (exact [A23] sha1=a97deace3c98660a)
+    # or "p7_per_token" (strict Prefill[t] == PagedDecode[t] on partial pages)
+    open_page_mode: str
+    # Whether to use fused Mosaic Pallas kernels (True) or pure-JAX reference (False)
+    use_pallas: bool = True
+
+    @property
+    def lin_n_terms(self) -> int:
+        return self.lin_cfg[2] + 1
+
+    @property
+    def lin_sw(self) -> int:
+        return self.lin_cfg[1]
+
+    @property
+    def lm_sw(self) -> int:
+        return self.lm_cfg[1]
+
+
+ZERO_TIM_MODE_SPECS: dict[str, ZeroTimModeSpec] = {
+    # Exact [A23] lossless 3-slice triangular Ozaki (fused Mosaic Pallas)
+    "d3x2t": ZeroTimModeSpec(
+        name="d3x2t",
+        lin_cfg=(3, 3, 2),
+        lm_cfg=(3, 3, 2),
+        qk_cfg=(3, 3, 2),
+        pv_cfg=(3, 3, 2),
+        open_page_mode="a23_block",
+        use_pallas=True,
+    ),
+    # Lossless 3-slice with P7 per-token open-page V (strict Prefill[-1]==Decode)
+    "d3x2t_p7": ZeroTimModeSpec(
+        name="d3x2t_p7",
+        lin_cfg=(3, 3, 2),
+        lm_cfg=(3, 3, 2),
+        qk_cfg=(3, 3, 2),
+        pv_cfg=(3, 3, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+    ),
+    # P61/P29 fast production W8-Oz2 (lin=(2,1,1), lm=(2,2,2), qk=(2,2,2), pv=(3,2,2), P7)
+    "w8_oz2": ZeroTimModeSpec(
+        name="w8_oz2",
+        lin_cfg=(2, 1, 1),
+        lm_cfg=(2, 2, 2),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+    ),
+    # P61 W8-Oz2_All (lin=(2,1,1), lm=(2,1,1), qk=(2,2,2), pv=(3,2,2), P7)
+    "w8_oz2_all": ZeroTimModeSpec(
+        name="w8_oz2_all",
+        lin_cfg=(2, 1, 1),
+        lm_cfg=(2, 1, 1),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+    ),
+    # Pure-JAX XLA reference fallback (P62 baseline for ablation / debugging)
+    "d3x2t_xla": ZeroTimModeSpec(
+        name="d3x2t_xla",
+        lin_cfg=(3, 3, 2),
+        lm_cfg=(3, 3, 2),
+        qk_cfg=(3, 3, 2),
+        pv_cfg=(3, 3, 2),
+        open_page_mode="a23_block",
+        use_pallas=False,
+    ),
+}
+
+
+def get_zero_tim_spec(mode: str) -> ZeroTimModeSpec:
+    """Return the ZeroTimModeSpec for a validated non-'off' TPU_ZERO_TIM_MODE."""
+    spec = ZERO_TIM_MODE_SPECS.get(mode)
+    if spec is None:
+        raise ValueError(
+            f"Unknown Zero-TIM mode {mode!r}. "
+            f"Valid active modes: {sorted(ZERO_TIM_MODE_SPECS)}."
+        )
+    return spec
