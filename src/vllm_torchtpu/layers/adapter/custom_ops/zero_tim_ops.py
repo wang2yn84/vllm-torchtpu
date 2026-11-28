@@ -30,6 +30,7 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.zero_tim import ozaki_ops as OZ
 from vllm_torchtpu.kernels.zero_tim import pallas_ozaki as PO
+from vllm_torchtpu.kernels.zero_tim import pallas_ozaki_kv as PK
 from vllm_torchtpu.kernels.zero_tim.mode_spec import (
     ZeroTimModeSpec,
     get_zero_tim_spec,
@@ -414,12 +415,13 @@ def _ensure_rmsnorm_ops(eps: float) -> None:
 def build_ozaki_rpa_op(sm_scale: float) -> Any:
     """Build and cache a donated-KV 5D Ozaki ragged paged attention op."""
     spec = _active_spec()
-    key = ("rpa_5d", spec.name, float(sm_scale))
+    presliced = bool(envs.TPU_ZERO_TIM_PRESLICED_KV)
+    key = ("rpa_5d", spec.name, float(sm_scale), presliced)
     if key in _ops:
         return _ops[key]
 
     scale_tag = f"{float(sm_scale):.8f}".replace(".", "p")
-    mode_tag = spec.name
+    mode_tag = spec.name + ("_kv8" if presliced else "")
 
     def _wrapped_rpa(
         kv_cache: jax.Array,
@@ -431,6 +433,23 @@ def build_ozaki_rpa_op(sm_scale: float) -> Any:
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
+        if presliced:
+            if not spec.use_pallas:
+                raise ValueError("TPU_ZERO_TIM_PRESLICED_KV requires a Pallas mode")
+            return PK.pallas_ozaki_rpa_presliced(
+                kv_cache=kv_cache,
+                query=query,
+                key=key_t,
+                value=value,
+                seq_lens=seq_lens,
+                block_tables=block_tables,
+                query_start_loc=query_start_loc,
+                request_distribution=request_distribution,
+                sm_scale=float(sm_scale),
+                qk_cfg=spec.qk_cfg,
+                pv_cfg=spec.pv_cfg,
+                open_page_mode=spec.open_page_mode,
+            )
         if spec.use_pallas:
             return PO.pallas_ozaki_rpa_5d(
                 kv_cache=kv_cache,

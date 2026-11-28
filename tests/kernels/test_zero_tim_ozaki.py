@@ -23,13 +23,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.zero_tim import mode_spec, ozaki_ops, pallas_ozaki
+from vllm_torchtpu.kernels.zero_tim import mode_spec, ozaki_ops, pallas_ozaki, pallas_ozaki_kv
 
 
 def test_ozaki_ops_is_pure_jax_leaf():
     """kernels/zero_tim/{ozaki_ops,pallas_ozaki,mode_spec}.py must have zero vllm/torch_tpu imports."""
     forbidden = ("vllm", "torch", "torch_tpu")
-    for mod in (ozaki_ops, pallas_ozaki, mode_spec):
+    for mod in (ozaki_ops, pallas_ozaki, pallas_ozaki_kv, mode_spec):
         src_path = Path(mod.__file__)
         tree = ast.parse(src_path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -278,3 +278,103 @@ def test_slice_w_oz_kn_matches_oz3_and_w8():
     sl1, s_w = pallas_ozaki.slice_w_oz_kn_jax(w_nk, sw=1)
     assert len(sl1) == 1 and sl1[0].shape == (128, 64) and sl1[0].dtype == jnp.int8
     assert s_w.shape == (64,) and float(jnp.min(s_w)) > 0.0
+
+
+# ===================== P67 pre-sliced KV cache (CPU-checkable parts) =====================
+
+
+@pytest.mark.parametrize(
+    ("h_kv", "sk", "sv", "want"),
+    [(8, 3, 3, 49), (4, 3, 3, 25), (2, 3, 3, 16), (8, 2, 2, 33), (4, 2, 2, 17), (2, 2, 2, 16)],
+)
+def test_presliced_slot_count_is_single_owner(h_kv, sk, sv, want):
+    """mode_spec (allocator) and PreslicedKVLayout (kernels) agree on the page slot count."""
+    assert mode_spec.presliced_kv_n_slots(h_kv, sk, sv) == want
+    lay = pallas_ozaki_kv.PreslicedKVLayout(h_kv, sk, sv)
+    assert lay.n_slots == want
+    assert lay.vs0 + h_kv * sv <= want and lay.rows_tok <= want
+
+
+def test_slice_along_matches_oz3_rows_and_columns():
+    """XLA seal-time slicing == canonical oz3_slice_2d per row (K) and per column (V)."""
+    rng = np.random.default_rng(67)
+    x = jnp.asarray(rng.standard_normal((128, 128)) * 3.0, jnp.bfloat16)
+    x = x.at[5].set(0.0).at[:, 7].set(jnp.bfloat16(1e-30))  # zero row, FTZ-scale column
+    xf = ozaki_ops.ftz_bf16(x).astype(jnp.float32)
+    sl, e = pallas_ozaki_kv.slice_along(xf, 3, axis=1)
+    r0, r1, r2, re = ozaki_ops.oz3_slice_2d(xf)
+    for a, b in zip(sl, (r0, r1, r2)):
+        np.testing.assert_array_equal(np.asarray(a, np.int32), np.asarray(b, np.int32))
+    np.testing.assert_array_equal(np.asarray(e[:, 0]), np.asarray(re))
+    slc, ec = pallas_ozaki_kv.slice_along(xf, 3, axis=0)
+    c0, _, c2, ce = ozaki_ops.oz3_slice_2d(xf.T)
+    np.testing.assert_array_equal(np.asarray(slc[0], np.int32).T, np.asarray(c0, np.int32))
+    np.testing.assert_array_equal(np.asarray(slc[2], np.int32).T, np.asarray(c2, np.int32))
+    np.testing.assert_array_equal(np.asarray(ec[0]), np.asarray(ce))
+
+
+def _ragged_meta(lens, ctx, max_num_seqs=8, pps=4):
+    sl = np.zeros((max_num_seqs,), np.int32)
+    qs = np.zeros((max_num_seqs + 1,), np.int32)
+    for r, (n, c) in enumerate(zip(lens, ctx)):
+        sl[r] = c + n
+        qs[r + 1] = qs[r] + n
+    bt = jnp.arange(max_num_seqs * pps, dtype=jnp.int32).reshape(max_num_seqs, pps)
+    return jnp.asarray(sl), bt, jnp.asarray(qs), jnp.int32(len(lens))
+
+
+@pytest.mark.parametrize("h_kv", [8, 4, 2])
+def test_presliced_write_open_view_and_seal_roundtrip(h_kv):
+    """Token writes land in the open view; sealing writes K^T/V slices + exponents of exactly those pages."""
+    lay = pallas_ozaki_kv.PreslicedKVLayout(h_kv, 3, 3)
+    nb = 8 * 4 + 1
+    kv = jnp.full((nb, lay.n_slots, 1, 128, 128), 7.0, jnp.bfloat16)  # recycled garbage
+    lens, ctx = [130, 1, 127], [0, 255, 1]  # seq0 fills page 0, seq1 fills page 1, seq2 fills page 0
+    sl, bt, qs, nr = _ragged_meta(lens, ctx)
+    t_pad = 512
+    rng = np.random.default_rng(h_kv)
+    k = ozaki_ops.ftz_bf16(jnp.asarray(rng.standard_normal((t_pad, h_kv, 128)), jnp.bfloat16))
+    v = ozaki_ops.ftz_bf16(jnp.asarray(rng.standard_normal((t_pad, h_kv, 128)), jnp.bfloat16))
+    valid, blk, poff = pallas_ozaki_kv.token_positions(sl, bt, qs, nr, t_pad)
+    kv = pallas_ozaki_kv.write_tokens(kv, k, v, valid, blk, poff, lay)
+    kk, vv = pallas_ozaki_kv.open_view_xla(kv, lay)
+    # seq0 token 129 -> block 1 (bt row 0), slot 1; seq2 token 0 (pos 1) -> block 8, slot 1
+    np.testing.assert_array_equal(np.asarray(kk[1, :, 1]), np.asarray(k[129]))
+    np.testing.assert_array_equal(np.asarray(vv[8, :, 1]), np.asarray(v[131]))
+    seal = pallas_ozaki_kv.seal_list(valid, blk, poff, t_pad, 8, nb)
+    assert sorted(int(b) for b in np.asarray(seal) if b >= 0) == [0, 5, 8]
+    sealed = pallas_ozaki_kv.seal_pages_xla(kv, seal, lay)
+    # Block 0 (seq0 tokens 0..127): K^T slices + e_k and V slices + e_v match oz3 slicing.
+    kf = k[0:128].astype(jnp.float32)  # [tok, H, d]
+    for h in range(h_kv):
+        k0, k1, k2, ek = ozaki_ops.oz3_slice_2d(kf[:, h])
+        np.testing.assert_array_equal(
+            np.asarray(sealed[0, lay.kt(h, 1), 0], np.float32).T, np.asarray(k1, np.float32)
+        )
+        np.testing.assert_array_equal(np.asarray(sealed[0, lay.slot_e, 0, h], np.int32), np.asarray(ek))
+        v0, _, _, ev = ozaki_ops.oz3_slice_2d(v[0:128, h].astype(jnp.float32).T)
+        np.testing.assert_array_equal(
+            np.asarray(sealed[0, lay.vs(h, 0), 0], np.float32).T, np.asarray(v0, np.float32)
+        )
+        np.testing.assert_array_equal(np.asarray(sealed[0, lay.slot_e, 0, h_kv + h], np.int32), np.asarray(ev))
+    # Unsealed blocks keep their open view untouched.
+    np.testing.assert_array_equal(np.asarray(sealed[1]), np.asarray(kv[1]))
+
+
+def test_presliced_kv_cache_shape_env_gated(monkeypatch):
+    """The inflated page shape only exists with Zero-TIM on AND TPU_ZERO_TIM_PRESLICED_KV=1."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "d3x2t")
+    monkeypatch.delenv("TPU_ZERO_TIM_PRESLICED_KV", raising=False)
+    base = PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16")
+    assert base == (10, 128, 8, 2, 128)
+    monkeypatch.setenv("TPU_ZERO_TIM_PRESLICED_KV", "1")
+    assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == (10, 49, 1, 128, 128)
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "w8_oz2")
+    assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == (10, 33, 1, 128, 128)
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "d3x2t_xla")
+    with pytest.raises(ValueError, match="Pallas"):
+        PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16")
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "off")
+    assert PallasAttentionBackend.get_kv_cache_shape(10, 128, 8, 128, "bfloat16") == base

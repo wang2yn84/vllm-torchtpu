@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_ZERO_TIM_MODE: str = "off"
+    TPU_ZERO_TIM_PRESLICED_KV: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -1343,6 +1344,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default "off" keeps stock BF16/FP8 serving untouched.
     # Set to "d3x2t" (aliases: "a23", "oz3_tri") for exact [A23] 0-ULP parity.
     "TPU_ZERO_TIM_MODE": _parse_tpu_zero_tim_mode,
+    # Zero-TIM only: store Ozaki slices in the KV cache (K slices per token at
+    # write time, V slices once per sealed 128-token page) instead of
+    # re-slicing bf16 K/V pages on every step. Bitwise identical outputs;
+    # costs (sk + sv + 1) * H_KV + 1 page slots instead of 2 * H_KV.
+    "TPU_ZERO_TIM_PRESLICED_KV": env_bool("TPU_ZERO_TIM_PRESLICED_KV", default=False),
 }
 
 

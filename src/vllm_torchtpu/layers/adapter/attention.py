@@ -641,6 +641,30 @@ class PallasAttentionBackend(AttentionBackend):
         # [L, S, Kx2 / kv_packing, kv_packing, H]
         # where Kx2 = num_kv_heads for hd64 and Kx2 = num_kv_heads * 2 for v3.
         use_hd64 = head_size == 64
+        if envs.TPU_ZERO_TIM_MODE != "off" and envs.TPU_ZERO_TIM_PRESLICED_KV:
+            # Pre-sliced Zero-TIM pages: one 128x128 tile per slot (see
+            # kernels/zero_tim/pallas_ozaki_kv.py); the extra slots flow into
+            # get_kv_cache_page_size_bytes, so vLLM budgets fewer blocks.
+            from vllm_torchtpu.kernels.zero_tim.mode_spec import (
+                get_zero_tim_spec,
+                presliced_kv_n_slots,
+            )
+
+            spec = get_zero_tim_spec(envs.TPU_ZERO_TIM_MODE)
+            if not spec.use_pallas:
+                raise ValueError(
+                    "TPU_ZERO_TIM_PRESLICED_KV requires a Pallas Zero-TIM mode, "
+                    f"got {spec.name!r}."
+                )
+            if head_size != 128 or block_size not in (1, 128):
+                raise ValueError(
+                    "TPU_ZERO_TIM_PRESLICED_KV requires head_size=128 and "
+                    f"block_size=128 (got {head_size=}, {block_size=})."
+                )
+            n_slots = presliced_kv_n_slots(
+                num_kv_heads, spec.qk_cfg[1], spec.pv_cfg[1]
+            )
+            return (num_blocks, n_slots, 1, block_size, padded_head_size)
         # vLLM's OffloadingConnectorWorker.register_kv_caches probes this
         # method without a concrete dtype to discover the num_blocks logical
         # dimension (it only reads test_shape.index(num_blocks); see
@@ -1679,7 +1703,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 or self._bm_kernel
                 or sink is not None
                 or kv_cache.ndim != 5
-                or kv_cache.shape[1] != 128
+                or kv_cache.shape[-2 if envs.TPU_ZERO_TIM_PRESLICED_KV else 1] != 128
                 or kv_cache.dtype != torch.bfloat16
             ):
                 raise ValueError(
@@ -1688,6 +1712,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     f"shape={tuple(kv_cache.shape)}, dtype={kv_cache.dtype}, "
                     f"seq_along_lane={self._pool_is_seq_along_lane}, "
                     f"block_major={self._bm_kernel}, dcp={self.dcp_world_size})."
+                )
+            if (
+                envs.TPU_ZERO_TIM_PRESLICED_KV
+                and self.kv_sharing_target_layer_name is not None
+            ):
+                # The pre-sliced op writes and seals pages; a layer that only
+                # reads another layer's cache must not.
+                raise ValueError(
+                    "TPU_ZERO_TIM_PRESLICED_KV does not support KV cache sharing "
+                    f"(kv_sharing_target_layer_name={self.kv_sharing_target_layer_name!r})."
                 )
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 build_ozaki_rpa_op,
