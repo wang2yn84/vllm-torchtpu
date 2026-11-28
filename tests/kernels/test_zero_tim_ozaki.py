@@ -466,3 +466,32 @@ def test_p29_trainer_canon_dispatch_and_logsm():
     np.testing.assert_array_equal(np.asarray(gm[:, 0]), np.asarray(lg).max(axis=1))
     want = np.log(np.exp(x - x.max(axis=1, keepdims=True)).sum(axis=1))
     np.testing.assert_allclose(np.asarray(lgs[:, 0], np.float64), want, rtol=0, atol=3e-6)
+
+
+def test_vocab_log_normalizers_handle_neginf_masked_logits():
+    """-inf masked logits (top-k/top-p under processed_logprobs) must not NaN/corrupt sw_log."""
+    rng = np.random.default_rng(6903)
+    full = rng.standard_normal((2, 151936)).astype(np.float32) * 3.0
+    masked = np.full((2, 151936), -np.inf, dtype=np.float32)
+    # Row 0: top-20 concentrated in block 0 (blocks 1..7 are all -inf).
+    masked[0, :20] = np.linspace(1.0, 5.0, 20, dtype=np.float32)
+    # Row 1: unmasked finite logits (must stay bit-identical to unmasked reference).
+    masked[1, :] = full[1, :]
+    lg = jnp.asarray(masked)
+    want_r0 = float(np.log(np.exp(masked[0, :20].astype(np.float64) - 5.0).sum()))
+    want_r1 = float(
+        np.log(np.exp(full[1].astype(np.float64) - full[1].max().astype(np.float64)).sum())
+    )
+    for fn in (ozaki_ops.p29_vocab_log_normalizer, ozaki_ops.ozaki_vocab_log_normalizer):
+        gm, lgs = fn(lg)
+        gm_np, lgs_np = np.asarray(gm[:, 0], np.float64), np.asarray(lgs[:, 0], np.float64)
+        assert np.all(np.isfinite(lgs_np))
+        np.testing.assert_allclose(gm_np, [5.0, float(full[1].max())], rtol=0, atol=0)
+        np.testing.assert_allclose(lgs_np[0], want_r0, rtol=0, atol=3e-6)
+        np.testing.assert_allclose(lgs_np[1], want_r1, rtol=0, atol=3e-6)
+        # Bit-identical on the unmasked finite row vs running alone.
+        gm_u, lgs_u = fn(jnp.asarray(full[1:2]))
+        np.testing.assert_array_equal(
+            np.asarray(lgs[1:2], np.float32).view(np.int32),
+            np.asarray(lgs_u, np.float32).view(np.int32),
+        )

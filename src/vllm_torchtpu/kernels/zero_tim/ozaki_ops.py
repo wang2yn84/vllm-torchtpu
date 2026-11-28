@@ -672,7 +672,9 @@ def ozaki_vocab_log_softmax_gather(
     s_list = []
     for c in range(8):
         lg_c = lg_8[:, c, :]
-        val_c = valid_all[c][None, :]
+        # Exclude -inf (top-k/top-p masked logits in processed_logprobs): sw_exp
+        # produces (-inf) * 0.0 = NaN, which sw_log would bitcast to +89.13.
+        val_c = valid_all[c][None, :] & (~jnp.isneginf(lg_c))
         lg_m = jnp.where(val_c, lg_c, jnp.float32(-1.0e30))
         mc = jnp.max(lg_m, axis=-1, keepdims=True)
         ec = jnp.where(val_c, sw_exp(lg_m - mc), jnp.float32(0.0))
@@ -718,7 +720,9 @@ def ozaki_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Ar
     s_list = []
     for c in range(8):
         lg_c = lg_8[:, c, :]
-        val_c = valid_all[c][None, :]
+        # Exclude -inf (top-k/top-p masked logits in processed_logprobs): sw_exp
+        # produces (-inf) * 0.0 = NaN, which sw_log would bitcast to +89.13.
+        val_c = valid_all[c][None, :] & (~jnp.isneginf(lg_c))
         lg_m = jnp.where(val_c, lg_c, jnp.float32(-1.0e30))
         mc = jnp.max(lg_m, axis=-1, keepdims=True)
         ec = jnp.where(val_c, sw_exp(lg_m - mc), jnp.float32(0.0))
@@ -750,8 +754,13 @@ def p29_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Arra
     m, v_real = logits_f32.shape
     assert v_real <= 262144, f"V_real={v_real} exceeds the 262144 fold width"
     lg = logits_f32.astype(jnp.float32)
+    neg_inf = jnp.isneginf(lg)
     gm = jnp.max(lg, axis=-1, keepdims=True)
-    e = sw_exp(lg - gm)
+    # Exclude -inf (top-k/top-p masked logits in processed_logprobs): sw_exp
+    # computes (-inf) * 0.0 = NaN, which sw_log bitcasts to +89.1283. Finite
+    # rows take the unmodified sw_exp(lg - gm) branch.
+    lg_safe = jnp.where(neg_inf, gm, lg)
+    e = jnp.where(neg_inf, jnp.float32(0.0), sw_exp(lg_safe - gm))
     if v_real < 262144:
         e = jnp.concatenate([e, jnp.zeros((m, 262144 - v_real), jnp.float32)], axis=-1)
     x = e.reshape(m, 16, 16, 1024)
