@@ -89,11 +89,37 @@ def ftz_f32(x: jax.Array) -> jax.Array:
 
 
 def pow2_f32(n: jax.Array) -> jax.Array:
-    """Exact 2^n in float32 via exponent bitcast."""
+    """Exact FTZ IEEE-754 2^n in float32 via clamped exponent bitcast.
+
+    For n in [-126, 127], returns exact 2^n (0-ULP identical to (n + 127) << 23).
+    For n < -126 (e.g. e - 7 when e <= -120), flushes to +0.0 (matching B200/TPU
+    hardware FTZ) instead of wrapping into negative huge floats / -inf.
+    For n > 127 (overflow), saturates to +inf instead of wrapping into the sign bit.
+    """
+    biased = jnp.minimum(
+        jnp.maximum(n.astype(jnp.int32) + jnp.int32(127), jnp.int32(0)),
+        jnp.int32(255),
+    )
     return lax.bitcast_convert_type(
-        jnp.left_shift(n.astype(jnp.int32) + jnp.int32(127), jnp.int32(23)),
+        jnp.left_shift(biased, jnp.int32(23)),
         jnp.float32,
     )
+
+
+def oz_scale_pow2_7_minus_e(xf: jax.Array, e: jax.Array) -> jax.Array:
+    """Compute exact xf * 2^(7 - e) without float32 exponent overflow for e <= -121.
+
+    For tiny rows with e in [-126, -121] (such as near-zero weight rows in
+    Qwen3.5-35B L00 with e=-122..-125), 7 - e >= 128 overflows pow2_f32 into
+    +inf/NaN or sign-bit-wrapped values. Splitting tiny rows into
+    (xf * 2^(-e)) * 128.0 keeps every exponent strictly inside [-121, 126]
+    while remaining 0-ULP bit-identical to xf * 2^(7 - e) for all e >= -120
+    (including huge rows with e = 127, 128).
+    """
+    tiny = e < jnp.int32(-120)
+    k1 = jnp.where(tiny, -e, jnp.int32(7) - e)
+    s2 = jnp.where(tiny, jnp.float32(128.0), jnp.float32(1.0))
+    return (xf * pow2_f32(k1)) * s2
 
 
 def sw_exp(x: jax.Array) -> jax.Array:
@@ -276,7 +302,7 @@ def oz3_slice_2d(
         )
         - jnp.int32(126)
     )
-    y = xf * pow2_f32(jnp.int32(7) - e)[..., None]
+    y = oz_scale_pow2_7_minus_e(xf, e[..., None])
     q0 = jnp.trunc(y)
     y = (y - q0) * jnp.float32(128.0)
     q1 = jnp.trunc(y)
@@ -299,7 +325,7 @@ def oz3_slice_with_mx(
         )
         - jnp.int32(126)
     )
-    y = xf * pow2_f32(jnp.int32(7) - e)[:, None]
+    y = oz_scale_pow2_7_minus_e(xf, e[:, None])
     q0 = jnp.trunc(y)
     y = (y - q0) * jnp.float32(128.0)
     q1 = jnp.trunc(y)

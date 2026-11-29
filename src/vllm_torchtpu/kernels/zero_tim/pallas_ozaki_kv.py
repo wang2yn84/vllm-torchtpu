@@ -156,7 +156,7 @@ def slice_along(xf: jax.Array, s: int, axis: int) -> tuple[list[jax.Array], jax.
     """
     mx = jnp.max(jnp.abs(xf), axis=axis, keepdims=True)
     e = _exp_of_amax(mx)
-    y = xf * OZ.pow2_f32(jnp.int32(7) - e)
+    y = OZ.oz_scale_pow2_7_minus_e(xf, e)
     sl = []
     for r in range(s):
         q = jnp.trunc(y)
@@ -267,7 +267,7 @@ def presliced_from_bf16_cache(kv5d: jax.Array, sealed: jax.Array, lay: Presliced
 
 
 def _pe_from_e(e: jax.Array) -> jax.Array:
-    return lax.bitcast_convert_type(jnp.left_shift(e + jnp.int32(120), jnp.int32(23)), jnp.float32)
+    return PO._mosaic_pow2_f32(e - jnp.int32(7))
 
 
 def _slice_with_amax(xf, mx, s):
@@ -279,8 +279,7 @@ def _slice_with_amax(xf, mx, s):
         )
         - jnp.int32(126)
     )
-    sc = lax.bitcast_convert_type(jnp.left_shift(jnp.int32(134) - e, jnp.int32(23)), jnp.float32)
-    y = xf * sc
+    y = PO._mosaic_oz_scale_7_minus_e(xf, e)
     sl = []
     for r in range(s):
         q = jnp.trunc(y)

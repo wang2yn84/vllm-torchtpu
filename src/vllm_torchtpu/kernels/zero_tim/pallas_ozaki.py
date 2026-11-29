@@ -61,10 +61,22 @@ def _mosaic_ftz_f32(xf: jax.Array) -> jax.Array:
 
 
 def _mosaic_pow2_f32(n: jax.Array) -> jax.Array:
+    biased = jnp.minimum(
+        jnp.maximum(n.astype(jnp.int32) + jnp.int32(127), jnp.int32(0)),
+        jnp.int32(255),
+    )
     return lax.bitcast_convert_type(
-        jnp.left_shift(n.astype(jnp.int32) + jnp.int32(127), jnp.int32(23)),
+        jnp.left_shift(biased, jnp.int32(23)),
         jnp.float32,
     )
+
+
+def _mosaic_oz_scale_7_minus_e(xf: jax.Array, e: jax.Array) -> jax.Array:
+    """Mosaic-safe exact xf * 2^(7 - e) without overflow for e in [-126, -121]."""
+    tiny = e < jnp.int32(-120)
+    k1 = jnp.where(tiny, -e, jnp.int32(7) - e)
+    s2 = jnp.where(tiny, jnp.float32(128.0), jnp.float32(1.0))
+    return (xf * _mosaic_pow2_f32(k1)) * s2
 
 
 def _mosaic_sw_exp(x: jax.Array) -> jax.Array:
@@ -123,13 +135,8 @@ def _mosaic_oz_slice_2d(
         )
         - jnp.int32(126)
     )
-    pea = lax.bitcast_convert_type(
-        jnp.left_shift(e + jnp.int32(120), jnp.int32(23)), jnp.float32
-    )
-    sc = lax.bitcast_convert_type(
-        jnp.left_shift(jnp.int32(134) - e, jnp.int32(23)), jnp.float32
-    )
-    y = xf * sc
+    pea = _mosaic_pow2_f32(e - jnp.int32(7))
+    y = _mosaic_oz_scale_7_minus_e(xf, e)
     sl = []
     for r in range(s):
         q = jnp.trunc(y)
@@ -153,13 +160,8 @@ def _mosaic_oz_slice_with_mx(
         )
         - jnp.int32(126)
     )
-    pea = lax.bitcast_convert_type(
-        jnp.left_shift(e + jnp.int32(120), jnp.int32(23)), jnp.float32
-    )
-    sc = lax.bitcast_convert_type(
-        jnp.left_shift(jnp.int32(134) - e, jnp.int32(23)), jnp.float32
-    )
-    y = xf * sc
+    pea = _mosaic_pow2_f32(e - jnp.int32(7))
+    y = _mosaic_oz_scale_7_minus_e(xf, e)
     sl = []
     for r in range(s):
         q = jnp.trunc(y)
@@ -222,7 +224,7 @@ def slice_w_oz_kn_jax(
         )
         - jnp.int32(126)
     )
-    y = wf * OZ.pow2_f32(jnp.int32(7) - ew)[:, None]
+    y = OZ.oz_scale_pow2_7_minus_e(wf, ew[:, None])
     sl = []
     for r in range(sw):
         q = jnp.trunc(y)

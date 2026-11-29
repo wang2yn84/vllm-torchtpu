@@ -689,3 +689,138 @@ def test_p29_logsm_matches_olmoe_50304_tree():
         np.asarray(lgs1[:, 0], np.float32).view(np.int32),
         np.asarray(lgs2[:, 0], np.float32).view(np.int32),
     )
+
+
+def test_pow2_f32_clamps_underflow_and_overflow_across_leaf_helpers():
+    """pow2_f32 / _mosaic_pow2_f32 / _pe_from_e never wrap into -inf or huge negatives."""
+    exps = jnp.asarray(
+        [-200, -133, -132, -131, -130, -129, -128, -127, -126, -120, 0, 7, 127, 128, 129, 133],
+        dtype=jnp.int32,
+    )
+    for fn in (ozaki_ops.pow2_f32, pallas_ozaki._mosaic_pow2_f32):
+        got = np.asarray(fn(exps), dtype=np.float32)
+        # n < -126 -> exact +0.0 (zero sign bit, matching B200/TPU FTZ)
+        assert np.all(got[:8] == 0.0) and not np.any(np.signbit(got[:8]))
+        # n in [-126, 127] -> exact IEEE-754 2^n
+        np.testing.assert_array_equal(
+            got[8:13],
+            np.array([2.0**-126, 2.0**-120, 1.0, 128.0, 2.0**127], dtype=np.float32),
+        )
+        # n > 127 -> +inf (never sign-bit wrapped -0.0 / negative tiny float)
+        assert np.all(np.isposinf(got[13:]))
+
+    # _pe_from_e(e) == pow2_f32(e - 7): e in [-126..-120] must flush to +0.0
+    tiny_e = jnp.asarray([-126, -125, -124, -123, -122, -121, -120], dtype=jnp.int32)
+    pe = np.asarray(pallas_ozaki_kv._pe_from_e(tiny_e), dtype=np.float32)
+    assert np.all(pe == 0.0) and not np.any(np.signbit(pe))
+    assert float(pallas_ozaki_kv._pe_from_e(jnp.asarray([-119], dtype=jnp.int32))[0]) == float(
+        np.float32(2.0**-126)
+    )
+
+
+def test_ozaki_tiny_exponent_e_minus_122_to_minus_126_no_overflow():
+    """Regression test for Qwen3.5-35B L00 tiny rows (e=-122..-126) across all slicers.
+
+    Previously pow2_f32(7 - e) overflowed +127 for e <= -121 (yielding +inf/NaN
+    or sign-bit-wrapped -0.0/-2^-126) and pow2_f32(e - 7) wrapped into -inf /
+    -1.7e38. Splitting tiny rows into (xf * 2^(-e)) * 128.0 keeps every slice
+    exact and finite while remaining 0-ULP identical for all normal rows e >= -120.
+    """
+    # Direct scale-helper check across e = -126..-121 and boundary normal/huge
+    # exponents e = -120, -119, 0, 127, 128. For e = -126 use smallest normal
+    # float32 (2^-126, so FTZ does not flush the input) -> 2^-126 * 2^133 = 128.0;
+    # for e >= -125 use normal 2^(e-1) -> 2^(e-1) * 2^(7-e) = 64.0.
+    e_vec = jnp.asarray([-126, -125, -124, -123, -122, -121, -120, -119, 0, 127, 128], jnp.int32)
+    vals = np.array(
+        [2.0**-126 if int(ev) == -126 else float(2.0 ** (int(ev) - 1)) for ev in np.asarray(e_vec)],
+        dtype=np.float32,
+    )
+    want_col0 = np.array(
+        [128.0 if int(ev) == -126 else 64.0 for ev in np.asarray(e_vec)],
+        dtype=np.float32,
+    )
+    xf_test = jnp.asarray(np.stack([vals, np.zeros_like(vals)], axis=1), dtype=jnp.float32)
+    for scale_fn in (ozaki_ops.oz_scale_pow2_7_minus_e, pallas_ozaki._mosaic_oz_scale_7_minus_e):
+        y = np.asarray(scale_fn(xf_test, e_vec[:, None]), dtype=np.float32)
+        assert np.all(np.isfinite(y)), f"{scale_fn.__name__}: non-finite output {y}"
+        np.testing.assert_array_equal(y[:, 0], want_col0)
+        np.testing.assert_array_equal(y[:, 1], np.zeros((len(vals),), dtype=np.float32))
+
+    # Full slicer + GEMM regression across all 4 zero_tim leaf modules for e = -121..-125
+    # (every tiny normal bf16/f32 row after FTZ) mixed with a normal row e = 0.
+    rows = []
+    for e_tgt in (-125, -124, -123, -122, -121, -120, -119, 0):
+        v = np.float32(2.0 ** (e_tgt - 1))
+        row = np.zeros((16,), dtype=np.float32)
+        row[0] = v
+        row[1] = np.float32(1.5) * v if e_tgt >= -124 else v
+        row[2] = -v
+        rows.append(row)
+    w_f32 = jnp.asarray(np.stack(rows, axis=0), dtype=jnp.float32)
+    w_bf16 = w_f32.astype(jnp.bfloat16)
+    x_bf16 = jnp.ones((4, 16), dtype=jnp.bfloat16)
+
+    # 1. ozaki_ops: oz3_slice_2d, oz3_slice_with_mx, oz3_col_mm_fp32
+    w0, w1, w2, ew = ozaki_ops.oz3_slice_2d(w_f32)
+    mx = jnp.max(jnp.abs(w_f32), axis=-1)
+    w0m, w1m, w2m, ewm = ozaki_ops.oz3_slice_with_mx(w_f32, mx)
+    np.testing.assert_array_equal(np.asarray(w0), np.asarray(w0m))
+    np.testing.assert_array_equal(np.asarray(ew), np.asarray(ewm))
+    # Row 0 (e=-125, max=2^-126): col 0 == 64, col 2 == -64, zero cols == 0
+    assert int(w0[0, 0]) == 64 and int(w0[0, 2]) == -64 and int(w0[0, 3]) == 0
+    # Rows 1..4 (e=-124..-121, max=1.5*2^(e-1)): col 0 == 64, col 1 == 96, col 2 == -64
+    for r in range(1, 5):
+        assert int(w0[r, 0]) == 64 and int(w0[r, 1]) == 96 and int(w0[r, 2]) == -64
+        assert int(w0[r, 3]) == 0
+
+    y_col = np.asarray(ozaki_ops.oz3_col_mm_fp32(x_bf16, w0, w1, w2, ew), dtype=np.float32)
+    assert np.all(np.isfinite(y_col)), f"Non-finite oz3_col_mm_fp32 output: {y_col}"
+    # Tiny rows e <= -120 flush pew = 2^(ew - 7) to +0.0; normal row (e=0) matches exact dot 1.5*0.5=0.75
+    assert np.all(y_col[:, :6] == 0.0)
+    np.testing.assert_allclose(y_col[:, 7], 0.75, rtol=0, atol=1e-5)
+
+    # 2. pallas_ozaki: _mosaic_oz_slice_2d, _mosaic_oz_slice_with_mx, slice_w_oz_kn_jax
+    msl, mpea, me = pallas_ozaki._mosaic_oz_slice_2d(w_f32, 3)
+    mslm, mpeam, mem = pallas_ozaki._mosaic_oz_slice_with_mx(w_f32, mx[:, None], 3)
+    np.testing.assert_array_equal(np.asarray(msl[0]), np.asarray(w0))
+    np.testing.assert_array_equal(np.asarray(mslm[0]), np.asarray(w0))
+    assert np.all(np.isfinite(np.asarray(mpea))) and np.all(np.asarray(mpea[:6, 0]) == 0.0)
+    assert np.all(np.isfinite(np.asarray(mpeam))) and np.all(np.asarray(mpeam[:6, 0]) == 0.0)
+    wsl3, pew3 = pallas_ozaki.slice_w_oz_kn_jax(w_bf16, sw=3)
+    np.testing.assert_array_equal(np.asarray(wsl3[0]), np.asarray(w0.T))
+    assert np.all(np.isfinite(np.asarray(pew3))) and np.all(np.asarray(pew3[:6]) == 0.0)
+
+    # 3. pallas_ozaki_kv: slice_along and _slice_with_amax
+    kv_sl, kv_e = pallas_ozaki_kv.slice_along(w_f32, 3, axis=1)
+    kv_slm, kv_em = pallas_ozaki_kv._slice_with_amax(w_f32, mx[:, None], 3)
+    np.testing.assert_array_equal(np.asarray(kv_sl[0], np.int8), np.asarray(w0))
+    np.testing.assert_array_equal(np.asarray(kv_slm[0], np.int8), np.asarray(w0))
+    np.testing.assert_array_equal(np.asarray(kv_e[:, 0]), np.asarray(ew))
+    np.testing.assert_array_equal(np.asarray(kv_em[:, 0]), np.asarray(ew))
+
+    # 4. pallas_ozaki_moe: _oz_slice_last_var, slice_moe_w_oz_ekn_jax, oz_ragged_dot_gmm_ref
+    moe_sl, moe_e = pallas_ozaki_moe._oz_slice_last_var(w_f32, 3)
+    np.testing.assert_array_equal(np.asarray(moe_sl[0]), np.asarray(w0))
+    np.testing.assert_array_equal(np.asarray(moe_e), np.asarray(ew))
+    w_ekn = jnp.transpose(w_bf16, (1, 0))[None, :, :]  # [E=1, K=16, N=8]
+    w_esl, w_epew = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w_ekn, sw=3)
+    np.testing.assert_array_equal(np.asarray(w_esl[0][0]), np.asarray(w0.T))
+    assert np.all(np.isfinite(np.asarray(w_epew))) and np.all(np.asarray(w_epew[0, :6]) == 0.0)
+    a_sl, a_e = pallas_ozaki_moe._oz_slice_last_var(x_bf16.astype(jnp.float32), 3)
+    y_moe = np.asarray(
+        pallas_ozaki_moe.oz_ragged_dot_gmm_ref(
+            a_sl,
+            a_e,
+            w_esl,
+            w_epew,
+            jnp.zeros((4,), dtype=jnp.int32),
+            jnp.asarray([4], dtype=jnp.int32),
+            sa=3,
+            sw=3,
+            mo=2,
+            out_bf16=False,
+        ),
+        dtype=np.float32,
+    )
+    assert np.all(np.isfinite(y_moe)), f"Non-finite MoE GMM output: {y_moe}"
+    np.testing.assert_array_equal(y_moe.view(np.int32), y_col.view(np.int32))

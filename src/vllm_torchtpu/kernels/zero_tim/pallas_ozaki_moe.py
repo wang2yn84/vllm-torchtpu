@@ -64,7 +64,7 @@ def _oz_slice_last_var(
         )
         - jnp.int32(126)
     )
-    y = xf * OZ.pow2_f32(jnp.int32(7) - e)[..., None]
+    y = OZ.oz_scale_pow2_7_minus_e(xf, e[..., None])
     sl = []
     for r in range(s):
         q = jnp.trunc(y)
@@ -111,7 +111,7 @@ def slice_moe_w_oz_ekn_jax(
         )
         - jnp.int32(126)
     )
-    y = wf * OZ.pow2_f32(jnp.int32(7) - ew)[:, None, :]
+    y = OZ.oz_scale_pow2_7_minus_e(wf, ew[:, None, :])
     sl = []
     for r in range(sw):
         q = jnp.trunc(y)
