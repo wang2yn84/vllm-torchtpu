@@ -34,6 +34,8 @@ from vllm_torchtpu.kernels.zero_tim import pallas_ozaki_kv as PK
 from vllm_torchtpu.kernels.zero_tim.mode_spec import (
     ZeroTimModeSpec,
     get_zero_tim_spec,
+    is_zero_tim_active,
+    zero_tim_bypass,
 )
 
 _ops: dict[Any, Any] = {}
@@ -655,6 +657,8 @@ def prepare_zero_tim_model(model: torch.nn.Module, device: torch.device) -> None
     Called at the end of TPUModelRunner.load_model() (and safe to re-call after
     weight reloads) so Dynamo never sees buffer creation or NumPy table init.
     """
+    if not is_zero_tim_active():
+        return
     from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,

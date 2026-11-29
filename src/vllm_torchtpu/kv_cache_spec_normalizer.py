@@ -377,12 +377,23 @@ def _normalize_one_spec(
     else:
         assert attention_backend is not None
         backend = attention_backend
-    page_size = backend.get_kv_cache_page_size_bytes(
-        spec.block_size,
-        spec.num_kv_heads,
-        spec.head_size,
-        kv_cache_dtype,
-    )
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import zero_tim_bypass
+
+    if getattr(spec, "is_draft", False):
+        with zero_tim_bypass():
+            page_size = backend.get_kv_cache_page_size_bytes(
+                spec.block_size,
+                spec.num_kv_heads,
+                spec.head_size,
+                kv_cache_dtype,
+            )
+    else:
+        page_size = backend.get_kv_cache_page_size_bytes(
+            spec.block_size,
+            spec.num_kv_heads,
+            spec.head_size,
+            kv_cache_dtype,
+        )
     target_spec = backend.customize_spec(replace(spec, dtype=kv_cache_dtype))
     if not pin_page_size and spec.page_size_padded is None:
         return target_spec

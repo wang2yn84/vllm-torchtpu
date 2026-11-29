@@ -144,6 +144,17 @@ def _pool_row_tokens(vllm_config: VllmConfig, backend_cls) -> int:
     occupies a whole row. Detected by probing page linearity: with packing p
     the page stays flat until p tokens and doubles by 2p.
     """
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
+    if (
+        is_zero_tim_active()
+        and envs.TPU_ZERO_TIM_PRESLICED_KV
+        and not vllm_config.model_config.use_mla
+    ):
+        # Pre-sliced Zero-TIM GQA/RPA pages only accept block_size in (1, 128)
+        # and store one token per logical row without MLA token packing.
+        return 1
     p = 1
     while _tpu_attention_slot_size_bytes(
         vllm_config, backend_cls, 2 * p

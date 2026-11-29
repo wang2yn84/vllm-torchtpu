@@ -251,8 +251,10 @@ class TpuLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
         if (
-            envs.TPU_ZERO_TIM_MODE != "off"
+            is_zero_tim_active()
             and hidden_states.device.type == "tpu"
             and hasattr(lm_head, "_ozaki_lm_w0")
         ):

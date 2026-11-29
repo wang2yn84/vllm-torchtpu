@@ -1597,7 +1597,9 @@ class TPUModelRunner(GPUModelRunner):
             self._truncate_rope_caches(model)
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
             runner_utils.relayout_rope_caches(model)
-        if envs.TPU_ZERO_TIM_MODE != "off":
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
+        if is_zero_tim_active():
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 prepare_zero_tim_model,
             )

@@ -356,13 +356,34 @@ def can_share_attention_cache(
         attn_specs.append(spec)
     if kernel_block_size is None:
         kernel_block_size = min(s.block_size for s in attn_specs)
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import (
+        is_zero_tim_active,
+        zero_tim_bypass,
+    )
+
+    if (
+        is_zero_tim_active()
+        and envs.TPU_ZERO_TIM_PRESLICED_KV
+        and any(getattr(s, "is_draft", False) for s in attn_specs)
+        and any(not getattr(s, "is_draft", False) for s in attn_specs)
+    ):
+        # Target Zero-TIM presliced pages and BF16 draft pages use incompatible
+        # 5D layouts and must never share one backing attention tensor.
+        return False
     for spec in attn_specs:
         if spec.block_size % kernel_block_size != 0:
             return False
         split = spec.block_size // kernel_block_size
-        shape = attn_backend.get_kv_cache_shape(
-            1, kernel_block_size, spec.num_kv_heads, spec.head_size, spec.dtype
-        )
+        if getattr(spec, "is_draft", False):
+            with zero_tim_bypass():
+                shape = attn_backend.get_kv_cache_shape(
+                    1, kernel_block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+                )
+        else:
+            shape = attn_backend.get_kv_cache_shape(
+                1, kernel_block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+            )
         if spec.page_size_bytes % (split * math.prod(shape) * spec.dtype.itemsize):
             return False
     return True

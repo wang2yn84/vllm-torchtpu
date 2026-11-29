@@ -19,7 +19,7 @@ import torch
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.activation import SiluAndMul
 
-from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
 
 @CustomOp.register_oot(name="SiluAndMul")
@@ -27,7 +27,7 @@ class TpuSiluAndMul(SiluAndMul):
     """Delegates to stock SiluAndMul unless TPU_ZERO_TIM_MODE is active."""
 
     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore[bad-override]
-        if envs.TPU_ZERO_TIM_MODE != "off" and x.device.type == "tpu":
+        if is_zero_tim_active() and x.device.type == "tpu":
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 ozaki_silu_mul,
             )

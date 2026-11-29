@@ -530,3 +530,59 @@ def test_vocab_log_normalizers_handle_neginf_masked_logits():
     assert not np.any(np.isnan(gathered))
     assert np.isneginf(gathered[3, 0])
     np.testing.assert_array_equal(gathered.view(np.int32), expected.view(np.int32))
+
+
+def test_zero_tim_bypass_nesting_and_kv_shape(monkeypatch):
+    """zero_tim_bypass() is reentrant, exception-safe, and restores standard BF16 KV pages."""
+    import types
+
+    from vllm_torchtpu.layers.adapter import attention as attn_mod
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "w8_oz2")
+    monkeypatch.setenv("TPU_ZERO_TIM_PRESLICED_KV", "1")
+    monkeypatch.setattr(
+        attn_mod,
+        "get_current_vllm_config_or_none",
+        lambda: types.SimpleNamespace(speculative_config=object()),
+    )
+
+    assert mode_spec.is_zero_tim_active() is True
+    assert PallasAttentionBackend.get_kv_cache_shape(4, 128, 8, 128, "bfloat16") == (
+        4,
+        49,
+        1,
+        128,
+        128,
+    )
+
+    with mode_spec.zero_tim_bypass():
+        assert mode_spec.is_zero_tim_active() is False
+        assert PallasAttentionBackend.get_kv_cache_shape(
+            4, 128, 8, 128, "bfloat16"
+        ) == (4, 128, 8, 2, 128)
+        with mode_spec.zero_tim_bypass():
+            assert mode_spec.is_zero_tim_active() is False
+        # Still inside outer bypass.
+        assert mode_spec.is_zero_tim_active() is False
+
+    # Restored on exit.
+    assert mode_spec.is_zero_tim_active() is True
+    assert PallasAttentionBackend.get_kv_cache_shape(4, 128, 8, 128, "bfloat16") == (
+        4,
+        49,
+        1,
+        128,
+        128,
+    )
+
+    # Restored on exception.
+    with pytest.raises(RuntimeError, match="boom"):
+        with mode_spec.zero_tim_bypass():
+            assert mode_spec.is_zero_tim_active() is False
+            raise RuntimeError("boom")
+    assert mode_spec.is_zero_tim_active() is True
+
+    # Inactive when TPU_ZERO_TIM_MODE=off.
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "off")
+    assert mode_spec.is_zero_tim_active() is False
