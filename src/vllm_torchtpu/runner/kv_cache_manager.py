@@ -629,6 +629,24 @@ class KVCacheManager:
             )
         return kv_cache_spec
 
+    def _is_draft_layer_name(
+        self, layer_name: str, spec: KVCacheSpec | None = None
+    ) -> bool:
+        """True if `layer_name` belongs to a draft model.
+
+        vLLM merges target and draft `FullAttentionSpec` layers with matching
+        page geometry into a single `KVCacheGroup` (because `is_draft` is
+        excluded from equality), so `group.kv_cache_spec.is_draft` reflects
+        only the group's first layer. Consult `static_forward_context` as the
+        authoritative per-layer source.
+        """
+        if spec is not None and bool(getattr(spec, "is_draft", False)):
+            return True
+        mod = self.runner.vllm_config.compilation_config.static_forward_context.get(
+            layer_name
+        )
+        return bool(getattr(mod, "is_draft_layer", False))
+
     def _pad_native_attention_regions(
         self,
         kv_cache_specs: dict[str, KVCacheSpec],
@@ -2064,7 +2082,7 @@ class KVCacheManager:
                             layer_name, (kv_cache_spec.block_size, 1)
                         )
                         with _kv_zero_tim_scope(
-                            bool(getattr(kv_cache_spec, "is_draft", False))
+                            self._is_draft_layer_name(layer_name, kv_cache_spec)
                         ):
                             kv_cache_shape = backend_cls.get_kv_cache_shape(
                                 num_blocks * subpage_split,

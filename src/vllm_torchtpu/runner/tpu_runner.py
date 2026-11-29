@@ -8122,11 +8122,10 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens, self.vocab_size),
                     dtype=torch.float32,
                 ).to(self.device)
-                # Each graph the random path picks from, as in
-                # _precompile_sample_from_logits.
+                # DraftModelProposer always passes a dense FP32 draft_probs tensor
+                # on non-greedy verify steps; ngram / eagle pass None.
                 warm_draft_probs_variants: tuple[torch.Tensor | None, ...] = (
                     (
-                        None,
                         torch.zeros(
                             (num_tokens, self.vocab_size),
                             dtype=torch.float32,

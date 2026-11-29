@@ -229,27 +229,32 @@ def alias_self_draft_weights(
     }
 
 
+def _greedy_from_selected_impl(
+    draft_model: torch.nn.Module,
+    selected: torch.Tensor,
+) -> torch.Tensor:
+    logits = cast(Any, draft_model).compute_logits(selected)
+    return torch.argmax(logits, dim=-1).to(torch.int32)
+
+
 def _select_and_greedy_impl(
     draft_model: torch.nn.Module,
     hidden: torch.Tensor,
     indices: torch.Tensor,
 ) -> torch.Tensor:
     selected = torch.index_select(hidden, 0, indices)
-    logits = cast(Any, draft_model).compute_logits(selected)
-    return torch.argmax(logits, dim=-1).to(torch.int32)
+    return _greedy_from_selected_impl(draft_model, selected)
 
 
-def _select_and_prob_sample_impl(
+def _prob_sample_from_selected_impl(
     draft_model: torch.nn.Module,
-    hidden: torch.Tensor,
-    indices: torch.Tensor,
+    selected: torch.Tensor,
     temperatures: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     sample_u: torch.Tensor,
     apply_topk_topp: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    selected = torch.index_select(hidden, 0, indices)
     logits = cast(Any, draft_model).compute_logits(selected)
     is_greedy = temperatures.squeeze(-1) <= SAMPLING_EPS
     greedy_ids = torch.argmax(logits, dim=-1).to(torch.int32)
@@ -271,6 +276,36 @@ def _select_and_prob_sample_impl(
     ).to(probs.dtype)
     probs = torch.where(is_greedy.unsqueeze(-1), one_hot, probs)
     return tok_ids, probs
+
+
+def _select_and_prob_sample_impl(
+    draft_model: torch.nn.Module,
+    hidden: torch.Tensor,
+    indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    sample_u: torch.Tensor,
+    apply_topk_topp: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    selected = torch.index_select(hidden, 0, indices)
+    return _prob_sample_from_selected_impl(
+        draft_model,
+        selected,
+        temperatures,
+        top_k,
+        top_p,
+        sample_u,
+        apply_topk_topp,
+    )
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _gather_hidden_compiled(
+    hidden: torch.Tensor,
+    indices: torch.Tensor,
+) -> torch.Tensor:
+    return torch.index_select(hidden, 0, indices)
 
 
 def _gather_draft_probs_impl(
@@ -560,15 +595,14 @@ class DraftModelProposer:
 
         @_static_shape_args
         @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-        def _greedy(hidden: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+        def _greedy(selected: torch.Tensor) -> torch.Tensor:
             with zero_tim_bypass():
-                return _select_and_greedy_impl(draft_model, hidden, indices)
+                return _greedy_from_selected_impl(draft_model, selected)
 
         @_static_shape_args
         @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
         def _prob(
-            hidden: torch.Tensor,
-            indices: torch.Tensor,
+            selected: torch.Tensor,
             temperatures: torch.Tensor,
             top_k: torch.Tensor,
             top_p: torch.Tensor,
@@ -576,10 +610,9 @@ class DraftModelProposer:
             apply_topk_topp: bool,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             with zero_tim_bypass():
-                return _select_and_prob_sample_impl(
+                return _prob_sample_from_selected_impl(
                     draft_model,
-                    hidden,
-                    indices,
+                    selected,
                     temperatures,
                     top_k,
                     top_p,
@@ -667,7 +700,8 @@ class DraftModelProposer:
         use_compiled = not self.runner.enforce_eager and hidden.device.type == "tpu"
         if all_greedy:
             if use_compiled:
-                tok_ids = self._compiled_greedy(hidden, indices_dev)
+                selected = _gather_hidden_compiled(hidden, indices_dev)
+                tok_ids = self._compiled_greedy(selected)
             else:
                 with zero_tim_bypass():
                     tok_ids = _select_and_greedy_impl(
@@ -683,9 +717,9 @@ class DraftModelProposer:
             generator=sampling_generator,
         )
         if use_compiled:
+            selected = _gather_hidden_compiled(hidden, indices_dev)
             return self._compiled_prob(
-                hidden,
-                indices_dev,
+                selected,
                 temps_dev,
                 top_k_dev,
                 top_p_dev,
@@ -1259,7 +1293,8 @@ class DraftModelProposer:
             out = self._run_draft_forward(ids_dev, pos_dev, md)
             synchronize_tensors([out])
 
-        # 2. Compiled logits + greedy / probabilistic draft samplers.
+        # 2. Compiled hidden gather (tiny, per (num_tokens, num_reqs)) and
+        #    LM-head + greedy/probabilistic draft samplers (per num_reqs only!).
         for num_tokens in runner.num_tokens_paddings:
             dummy_h = torch.zeros(
                 (num_tokens, hsize),
@@ -1270,30 +1305,41 @@ class DraftModelProposer:
                 if num_reqs > max_reqs or num_reqs > num_tokens:
                     continue
                 idx_dev = torch.zeros(num_reqs, dtype=torch.int32, device=dev)
-                g_out = self._compiled_greedy(dummy_h, idx_dev)
-                synchronize_tensors([g_out])
+                gathered_h = _gather_hidden_compiled(dummy_h, idx_dev)
+                synchronize_tensors([gathered_h])
 
-                temps_dev = torch.ones((num_reqs, 1), dtype=torch.float32, device=dev)
-                top_k_dev = torch.zeros((num_reqs, 1), dtype=torch.int32, device=dev)
-                top_p_dev = torch.ones((num_reqs, 1), dtype=torch.float32, device=dev)
-                u_dev = torch.full(
-                    (num_reqs, vocab_size), 0.5, dtype=torch.float32, device=dev
+        for num_reqs in runner.num_reqs_paddings:
+            if num_reqs > max_reqs:
+                continue
+            selected_h = torch.zeros(
+                (num_reqs, hsize),
+                dtype=runner._hidden_states_dtype,
+                device=dev,
+            )
+            g_out = self._compiled_greedy(selected_h)
+            synchronize_tensors([g_out])
+
+            temps_dev = torch.ones((num_reqs, 1), dtype=torch.float32, device=dev)
+            top_k_dev = torch.zeros((num_reqs, 1), dtype=torch.int32, device=dev)
+            top_p_dev = torch.ones((num_reqs, 1), dtype=torch.float32, device=dev)
+            u_dev = torch.full(
+                (num_reqs, vocab_size), 0.5, dtype=torch.float32, device=dev
+            )
+            for apply_tt in (False, True):
+                p_tok, p_pr = self._compiled_prob(
+                    selected_h,
+                    temps_dev,
+                    top_k_dev,
+                    top_p_dev,
+                    u_dev,
+                    apply_tt,
                 )
-                for apply_tt in (False, True):
-                    p_tok, p_pr = self._compiled_prob(
-                        dummy_h,
-                        idx_dev,
-                        temps_dev,
-                        top_k_dev,
-                        top_p_dev,
-                        u_dev,
-                        apply_tt,
-                    )
-                    synchronize_tensors([p_tok, p_pr])
+                synchronize_tensors([p_tok, p_pr])
 
-        # 3. Loop advance helper across num_reqs_paddings.
+        # 3. Loop advance helper across num_reqs_paddings (distinct pos/seq_len!).
         if k > 1:
             z_pos = torch.zeros(attn_nr, dtype=torch.int32, device=dev)
+            z_sl = torch.zeros(attn_nr, dtype=torch.int32, device=dev)
             z_bool = torch.zeros(attn_nr, dtype=torch.bool, device=dev)
             for num_reqs in runner.num_reqs_paddings:
                 if num_reqs > max_reqs:
@@ -1301,11 +1347,11 @@ class DraftModelProposer:
                 loop_toks = _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
                 z_tok = torch.zeros(num_reqs, dtype=torch.int32, device=dev)
                 res = _loop_advance_compiled(
-                    z_tok, z_pos, z_pos, z_bool, int(runner.max_model_len) - 1, loop_toks
+                    z_tok, z_pos, z_sl, z_bool, int(runner.max_model_len) - 1, loop_toks
                 )
                 synchronize_tensors(list(res))
 
-        # 4. draft_probs stack & verify-gather helpers across buckets.
+        # 4. draft_probs stack & verify-gather helpers across buckets (distinct tensors!).
         max_logits_len = _get_padded_token_len(
             runner.num_tokens_paddings,
             min(max_reqs * (k + 1), int(runner.num_tokens_paddings[-1])),
@@ -1313,10 +1359,11 @@ class DraftModelProposer:
         for num_reqs in runner.num_reqs_paddings:
             if num_reqs > max_reqs:
                 continue
-            step_p = torch.zeros(
-                (num_reqs, vocab_size), dtype=torch.float32, device=dev
-            )
-            stacked_p = self._compiled_stack_probs(*([step_p] * k))
+            step_ps = [
+                torch.zeros((num_reqs, vocab_size), dtype=torch.float32, device=dev)
+                for _ in range(k)
+            ]
+            stacked_p = self._compiled_stack_probs(*step_ps)
             synchronize_tensors([stacked_p])
             for num_tokens in runner.num_tokens_paddings:
                 if num_tokens > max_logits_len:

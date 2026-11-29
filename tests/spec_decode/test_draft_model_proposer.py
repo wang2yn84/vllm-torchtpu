@@ -112,6 +112,22 @@ def test_alias_self_draft_weights_zero_extra_hbm(tie: bool):
     assert all(not p.is_meta for p in draft.parameters())
 
 
+def test_alias_self_draft_preserves_shared_singleton_buffers():
+    """Shared singletons (e.g. cached RotaryEmbedding) must keep target _ozaki_* buffers."""
+    shared_rope = nn.Module()
+    shared_rope.register_buffer("_ozaki_cos_full", torch.ones(8, 4), persistent=False)
+
+    target = _DummyLM(16, 32, tie=True)
+    target.rotary_emb = shared_rope
+    with torch.device("meta"):
+        draft = _DummyLM(16, 32, tie=True)
+    draft.rotary_emb = shared_rope
+
+    alias_self_draft_weights(draft, target)
+    assert target.rotary_emb._ozaki_cos_full is not None
+    assert target.rotary_emb._ozaki_cos_full.shape == (8, 4)
+
+
 class _FakeDraftLM(nn.Module):
     """Deterministic stub draft LM checking zero_tim_bypass() on every call."""
 
