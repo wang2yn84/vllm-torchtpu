@@ -55,8 +55,13 @@ def normalize_kv_cache_specs_for_tpu(
     exempt_layers: set[str] | None = None,
     attention_backend: type[PallasAttentionBackend] | None,
     pin_page_size: bool = True,
+    per_layer_kv_cache_dtype: dict[str, torch.dtype] | None = None,
 ) -> dict[str, KVCacheSpec]:
     """Normalize KV cache specs to the TPU's real page geometry.
+
+    `per_layer_kv_cache_dtype` overrides `kv_cache_dtype` for the named
+    layers; it carries `--kv-cache-dtype-skip-layers` (a skipped layer keeps
+    the model dtype while the rest use the quantized KV dtype).
 
     `pin_page_size=False` leaves `page_size_padded` unset on specs that came
     in without one: `customize_spec` already publishes the exact TPU page, and
@@ -78,7 +83,7 @@ def normalize_kv_cache_specs_for_tpu(
             continue
         normalized[layer_name] = _normalize_one_spec(
             spec,
-            kv_cache_dtype,
+            (per_layer_kv_cache_dtype or {}).get(layer_name, kv_cache_dtype),
             attention_backend=attention_backend,
             pin_page_size=pin_page_size,
         )

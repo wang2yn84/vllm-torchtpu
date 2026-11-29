@@ -84,6 +84,7 @@ from vllm_torchtpu.kv_cache_spec_normalizer import (
     resolve_subpage_packing_block_size,
 )
 from vllm_torchtpu.layers.adapter.attention import (
+    TPU_STR_DTYPE_TO_TORCH_DTYPE,
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
     PallasMLAttentionBackend,
@@ -291,6 +292,31 @@ class KVCacheManager:
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
 
+    def _layer_kv_cache_dtype(self, attn_module: AttentionLayerBase) -> torch.dtype:
+        """KV storage dtype of one attention layer.
+
+        Upstream `Attention.__init__` resets a layer's `kv_cache_dtype` to
+        "auto" when it is listed in `--kv-cache-dtype-skip-layers` (and the
+        TPU attention impl then writes unquantized K/V for it). The layer's
+        cache must therefore be allocated in the model dtype, not in the
+        global quantized `runner.kv_cache_dtype`; otherwise the kernel sees an
+        fp8 cache with bf16 K/V and fails its dtype check.
+        """
+        if getattr(attn_module, "kv_cache_dtype", None) == "auto":
+            return self._layer_kv_cache_dtype_auto()
+        return self.runner.kv_cache_dtype
+
+    def _layer_kv_cache_dtype_auto(self) -> torch.dtype:
+        dtype = self.runner.dtype
+        return TPU_STR_DTYPE_TO_TORCH_DTYPE[dtype] if isinstance(dtype, str) else dtype
+
+    def _kv_cache_skip_layers_active(self, layers: dict[str, AttentionLayerBase]) -> bool:
+        """True iff some attention layers keep a different KV dtype (skip-layers)."""
+        dtypes = {
+            self._layer_kv_cache_dtype(m) for m in layers.values() if isinstance(m, Attention)
+        }
+        return len(dtypes) > 1
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Generates the KVCacheSpec by parsing the kv cache format from each
@@ -365,6 +391,40 @@ class KVCacheManager:
             and not self.runner._uniform_mamba_layout
             and self.runner._mamba_num_blocks is not None
         )
+
+        if self._kv_cache_skip_layers_active(layers):
+            # Mixed per-layer KV dtypes are only modelled by the per-layer
+            # (direct) cache layout. Fail closed elsewhere rather than retype
+            # a skipped layer's cache to the quantized dtype.
+            unsupported = [
+                name
+                for name, on in (
+                    ("unified KV block pool", self.runner._unified_kv_layout),
+                    ("block-major KV pool", unified_block_major_enabled(self.runner.vllm_config)),
+                    ("TPU_ZERO_TIM_MODE", getattr(envs, "TPU_ZERO_TIM_MODE", "off") != "off"),
+                    ("Mamba/linear-attention layers", has_mamba),
+                    ("KV transfer connector", has_kv_transfer_group()),
+                )
+                if on
+            ]
+            if unsupported:
+                raise NotImplementedError(
+                    "kv_cache_dtype_skip_layers on TPU is not supported with "
+                    + ", ".join(unsupported)
+                    + "."
+                )
+            logger.info(
+                "kv_cache_dtype_skip_layers: %d attention layers keep %s KV, the "
+                "rest use %s.",
+                sum(
+                    1
+                    for m in layers.values()
+                    if isinstance(m, Attention)
+                    and self._layer_kv_cache_dtype(m) != self.runner.kv_cache_dtype
+                ),
+                self._layer_kv_cache_dtype_auto(),
+                self.runner.kv_cache_dtype,
+            )
 
         kv_cache_spec: dict[str, KVCacheSpec] = {}
         # DSv4 layers whose specs must reach vLLM verbatim; see
@@ -441,6 +501,7 @@ class KVCacheManager:
                     continue
 
                 if attn_module.attn_type == AttentionType.DECODER:
+                    layer_kv_dtype = self._layer_kv_cache_dtype(attn_module)
                     if isinstance(attn_module, ChunkedLocalAttention):
                         logger.warning_once(
                             "Using irope in Pallas is not supported yet, it "
@@ -455,7 +516,7 @@ class KVCacheManager:
                         attn_block_size,
                         attn_module.num_kv_heads,
                         attn_module.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_kv_dtype,
                     )
                     page_size_padded: int | None
                     if subpage_packing:
@@ -470,14 +531,14 @@ class KVCacheManager:
                             attn_block_size,
                             attn_module.num_kv_heads,
                             attn_module.head_size,
-                            self.runner.kv_cache_dtype,
+                            layer_kv_dtype,
                         )
                     if attn_module.sliding_window is not None:
                         kv_cache_spec[layer_name] = SlidingWindowSpec(
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
-                            dtype=self.runner.kv_cache_dtype,
+                            dtype=layer_kv_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
                         )
@@ -486,7 +547,7 @@ class KVCacheManager:
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
-                            dtype=self.runner.kv_cache_dtype,
+                            dtype=layer_kv_dtype,
                             page_size_padded=page_size_padded,
                         )
                 elif attn_module.attn_type in (
@@ -600,6 +661,11 @@ class KVCacheManager:
         kv_cache_spec = normalize_kv_cache_specs_for_tpu(
             kv_cache_spec,
             self.runner.kv_cache_dtype,
+            per_layer_kv_cache_dtype={
+                name: self._layer_kv_cache_dtype(layers[name])
+                for name in kv_cache_spec
+                if isinstance(layers.get(name), Attention)
+            },
             enable_unified_kv_layout=self.runner._unified_kv_layout,
             exempt_layers=ds_v4_layers | sparse_mla_layers,
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
@@ -814,7 +880,7 @@ class KVCacheManager:
                         block_size,
                         m.num_kv_heads,
                         m.head_size,
-                        self.runner.kv_cache_dtype,
+                        self._layer_kv_cache_dtype(m),
                     )
                 )
             elif isinstance(m, MLAAttention):
