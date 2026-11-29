@@ -124,9 +124,8 @@ class RepetitionPenaltyTracker:
         self.vocab_size = vocab_size
         # TODO(#2861): apply under async_scheduling. There the previous step's
         # sampled token is still on the device when the bitmask is built.
-        # TODO(#2862): apply in speculative decoding. There each verify row
-        # needs the bitmask plus its draft prefix.
-        self.supported = not async_scheduling and not speculative_decoding
+        self.supported = not async_scheduling
+        self._speculative_decoding = speculative_decoding
         self._seen: dict[str, SeenTokenBitmask] = {}
         self._bitmask_buf = np.zeros(
             (max_num_reqs, cdiv(vocab_size, 32)), dtype=np.int32
@@ -149,9 +148,8 @@ class RepetitionPenaltyTracker:
         if not self.supported:
             logger.warning_once(
                 "repetition_penalty is not yet applied on TPU with "
-                "async_scheduling or speculative decoding; requests run without "
-                "it. Run with async_scheduling=False and no speculative_config "
-                "to apply it."
+                "async_scheduling; requests run without it. Run with "
+                "async_scheduling=False to apply it."
             )
             return False
         self._prune(penalized)
@@ -178,8 +176,15 @@ class RepetitionPenaltyTracker:
         does for a chunk of ``logits.shape[0]`` rows. The runner's precompile
         calls this, so warmup and serving stage their inputs in one way."""
         num_rows = logits.shape[0]
+        if num_rows <= self._bitmask_buf.shape[0]:
+            return apply_penalties_table(
+                logits, self._bitmask_buf[:num_rows], self._penalties_buf[:num_rows]
+            )
+        num_words = self._bitmask_buf.shape[1]
         return apply_penalties_table(
-            logits, self._bitmask_buf[:num_rows], self._penalties_buf[:num_rows]
+            logits,
+            np.zeros((num_rows, num_words), dtype=np.int32),
+            np.ones((num_rows, 1), dtype=np.float32),
         )
 
     def _prune(self, req_ids: Collection[str]) -> None:
@@ -228,6 +233,87 @@ class RepetitionPenaltyTracker:
             ]
             self._dirty_rows.append(row)
         return self._bitmask_buf[:num_rows], self._penalties_buf[:num_rows]
+
+    def build_verify_inputs(
+        self,
+        input_batch: InputBatch,
+        requests: Mapping[str, Any],
+        start: int,
+        end: int,
+        draft_lengths: list[int],
+        draft_token_ids_cpu: Sequence[int] | np.ndarray,
+        num_rows: int,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Stage ``(seen_bitmask, penalties)`` for speculative verify rows.
+
+        Each request ``i`` in ``[start, end)`` owns ``1 + draft_lengths[i - start]``
+        contiguous verify rows: row ``j`` (``0 <= j <= k``) predicts the token
+        after the prompt, committed outputs, and the first ``j`` draft tokens
+        ``draft_token_ids[draft_offset : draft_offset + j]``.
+        """
+        req_id_to_index = input_batch.req_id_to_index
+        penalized_indices = {
+            index
+            for req_id in input_batch.repetition_penalties_reqs
+            if start <= (index := req_id_to_index[req_id]) < end
+        }
+        if not penalized_indices:
+            return None
+        num_words = cdiv(self.vocab_size, 32)
+        bitmask = np.zeros((num_rows, num_words), dtype=np.int32)
+        penalties = np.ones((num_rows, 1), dtype=np.float32)
+
+        row_cursor = 0
+        draft_cursor = 0
+        for local_i, k in enumerate(draft_lengths):
+            batch_idx = start + local_i
+            n_verify = k + 1
+            if batch_idx in penalized_indices:
+                req_id = input_batch.req_ids[batch_idx]
+                seen = self._seen.get(req_id)
+                if seen is None:
+                    seen = self._seen[req_id] = SeenTokenBitmask(self.vocab_size)
+                output_ids = input_batch.req_output_token_ids[batch_idx]
+                assert req_id is not None and output_ids is not None
+                base_mask = seen.update(
+                    requests[req_id].prompt_token_ids, output_ids
+                ).copy()
+                pen = input_batch.repetition_penalties_cpu[batch_idx]
+                for j in range(n_verify):
+                    if row_cursor + j < num_rows:
+                        bitmask[row_cursor + j] = base_mask
+                        penalties[row_cursor + j, 0] = pen
+                    if j < k:
+                        tok = int(draft_token_ids_cpu[draft_cursor + j])
+                        if 0 <= tok < self.vocab_size:
+                            base_mask[tok >> 5] |= np.int32(1 << (tok & 31))
+            row_cursor += n_verify
+            draft_cursor += k
+        return bitmask, penalties
+
+    def apply_verify(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        requests: Mapping[str, Any],
+        start: int,
+        end: int,
+        draft_lengths: list[int],
+        draft_token_ids_cpu: Sequence[int] | np.ndarray,
+    ) -> torch.Tensor:
+        """Scale speculative verify logits rows with causal draft-prefix bitmasks."""
+        inputs = self.build_verify_inputs(
+            input_batch,
+            requests,
+            start,
+            end,
+            draft_lengths,
+            draft_token_ids_cpu,
+            logits.shape[0],
+        )
+        if inputs is None:
+            return logits
+        return apply_penalties_table(logits, *inputs)
 
 
 def apply_penalties_table(

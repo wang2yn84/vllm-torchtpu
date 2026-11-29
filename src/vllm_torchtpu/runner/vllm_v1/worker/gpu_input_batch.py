@@ -226,6 +226,13 @@ class InputBatch:
         self.top_p_cpu = self.top_p_cpu_tensor.numpy()
         self.top_p_reqs: set[str] = set()
 
+        self.min_p = torch.zeros((max_num_reqs,), dtype=torch.float32, device=device)
+        self.min_p_cpu_tensor = torch.zeros(
+            (max_num_reqs,), dtype=torch.float32, device="cpu", pin_memory=PIN_MEMORY
+        )
+        self.min_p_cpu = self.min_p_cpu_tensor.numpy()
+        self.min_p_reqs: set[str] = set()
+
         self.top_k = torch.empty((max_num_reqs,), dtype=torch.int32, device=device)
         self.top_k_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
@@ -421,6 +428,9 @@ class InputBatch:
             self.top_p_cpu[req_index] = sampling_params.top_p
             if sampling_params.top_p < 1:
                 self.top_p_reqs.add(req_id)
+            self.min_p_cpu[req_index] = sampling_params.min_p
+            if sampling_params.min_p > 0:
+                self.min_p_reqs.add(req_id)
             top_k = sampling_params.top_k
             if 0 < top_k < self.vocab_size:
                 self.top_k_reqs.add(req_id)
@@ -576,6 +586,7 @@ class InputBatch:
         self.greedy_reqs.discard(req_id)
         self.random_reqs.discard(req_id)
         self.top_p_reqs.discard(req_id)
+        self.min_p_reqs.discard(req_id)
         self.top_k_reqs.discard(req_id)
         self.frequency_penalties_reqs.discard(req_id)
         self.presence_penalties_reqs.discard(req_id)
@@ -681,6 +692,7 @@ class InputBatch:
             self.temperature_cpu[i1],
         )
         self.top_p_cpu[i1], self.top_p_cpu[i2] = self.top_p_cpu[i2], self.top_p_cpu[i1]
+        self.min_p_cpu[i1], self.min_p_cpu[i2] = self.min_p_cpu[i2], self.min_p_cpu[i1]
         self.top_k_cpu[i1], self.top_k_cpu[i2] = self.top_k_cpu[i2], self.top_k_cpu[i1]
         self.frequency_penalties_cpu[i1], self.frequency_penalties_cpu[i2] = (
             self.frequency_penalties_cpu[i2],
@@ -810,6 +822,7 @@ class InputBatch:
 
             self.temperature_cpu[empty_index] = self.temperature_cpu[last_req_index]
             self.top_p_cpu[empty_index] = self.top_p_cpu[last_req_index]
+            self.min_p_cpu[empty_index] = self.min_p_cpu[last_req_index]
             self.top_k_cpu[empty_index] = self.top_k_cpu[last_req_index]
             self.frequency_penalties_cpu[empty_index] = self.frequency_penalties_cpu[
                 last_req_index
@@ -875,6 +888,8 @@ class InputBatch:
             temperature = None
         if not self.no_top_p:
             copy_slice(self.top_p_cpu_tensor, self.top_p, num_reqs)
+        if not self.no_min_p:
+            copy_slice(self.min_p_cpu_tensor, self.min_p, num_reqs)
         if not self.no_top_k:
             copy_slice(self.top_k_cpu_tensor, self.top_k, num_reqs)
 
@@ -1132,6 +1147,10 @@ class InputBatch:
     @property
     def no_top_p(self) -> bool:
         return len(self.top_p_reqs) == 0
+
+    @property
+    def no_min_p(self) -> bool:
+        return len(self.min_p_reqs) == 0
 
     @property
     def no_top_k(self) -> bool:
