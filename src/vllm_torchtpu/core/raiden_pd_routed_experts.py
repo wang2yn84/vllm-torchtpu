@@ -44,6 +44,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import math
+import time
 import zlib
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
@@ -57,6 +58,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     kv_connector_names,
 )
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -221,9 +223,21 @@ class _PdRoutedExpertsProducer:
                             f"req_id={req_id}, first_start={first_start}, "
                             f"num_tokens={num_tokens}, captured_rows={len(full_rows)}"
                         )
+                    t_enc = time.perf_counter()
                     params[PD_ROUTED_EXPERTS_PARAM] = encode_pd_routed_experts(
                         first_start, full_rows[:needed]
                     )
+                    if tpu_envs.TPU_PD_R3_TIMING_LOG:
+                        logger.info(
+                            "[pd-r3-timing] encode req_id=%s rows=%d raw_bytes=%d "
+                            "wire_bytes=%d chunks=%d ms=%.3f",
+                            req_id,
+                            needed,
+                            int(full_rows[:needed].nbytes),
+                            len(params[PD_ROUTED_EXPERTS_PARAM]),
+                            len(chunks),
+                            (time.perf_counter() - t_enc) * 1000.0,
+                        )
         return outputs
 
     def finish_requests(
@@ -352,7 +366,19 @@ def _patch_aux_output_scheduler_connector() -> None:
 
         params = getattr(request, "kv_transfer_params", None)
         if isinstance(params, dict) and PD_ROUTED_EXPERTS_PARAM in params:
+            t_dec = time.perf_counter()
             pd_r3 = decode_pd_routed_experts(params.get(PD_ROUTED_EXPERTS_PARAM))
+            if tpu_envs.TPU_PD_R3_TIMING_LOG:
+                calls = self.__dict__.setdefault("_tpu_pd_r3_decode_calls", {})
+                calls[request.request_id] = calls.get(request.request_id, 0) + 1
+                raw_param = params.get(PD_ROUTED_EXPERTS_PARAM)
+                logger.info(
+                    "[pd-r3-timing] decode req_id=%s call=%d wire_bytes=%d ms=%.3f",
+                    request.request_id,
+                    calls[request.request_id],
+                    len(raw_param) if isinstance(raw_param, str) else -1,
+                    (time.perf_counter() - t_dec) * 1000.0,
+                )
             if (
                 pd_r3 is not None
                 and pd_r3.token_start <= req_start
