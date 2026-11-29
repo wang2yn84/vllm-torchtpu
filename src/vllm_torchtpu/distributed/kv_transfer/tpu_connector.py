@@ -1260,7 +1260,15 @@ class TPURaidenConnectorScheduler:
             # only on first admission — the post-async-load resume re-enters
             # with the loaded count set, and must not re-release.
             if (
-                self._stage3_prefix_aware_load_enabled
+                (
+                    self._stage3_prefix_aware_load_enabled
+                    or getattr(
+                        getattr(self.vllm_config, "aux_output_config", None),
+                        "enabled",
+                        False,
+                    )
+                    is True
+                )
                 and int(request.num_computed_tokens) == 0
             ):
                 self._enqueue_stage3_release(request)
@@ -2237,9 +2245,27 @@ class TPURaidenConnectorWorker:
             return
 
         topology = self._raiden_hybrid_admission_topology()
-        head_geometry = None if self._stage3_kimi else self._gdn_head_geometry()
-        if self.is_producer and head_geometry is not None:
-            self._validate_gdn_transfer_geometry(head_geometry)
+        kv_cache_config_preview = getattr(runner, "kv_cache_config", None)
+        kv_cache_groups_preview = (
+            tuple(kv_cache_config_preview.kv_cache_groups or ())
+            if kv_cache_config_preview is not None
+            else ()
+        )
+        has_mamba = (
+            any(isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_groups_preview)
+            or any(
+                isinstance(v, (tuple, list))
+                for v in (self.named_kv_caches or {}).values()
+            )
+            or self._model_config_int("linear_num_key_heads", 0) > 0
+            or self._model_config_int("linear_num_value_heads", 0) > 0
+        )
+        head_geometry = (
+            None if (self._stage3_kimi or not has_mamba) else self._gdn_head_geometry()
+        )
+        if self.is_producer and not self._stage3_kimi:
+            if head_geometry is not None:
+                self._validate_gdn_transfer_geometry(head_geometry)
             _raiden_dst_dcp_size(self.vllm_config)
         controller_address = self._require_reshard_controller_address()
 
@@ -2297,17 +2323,26 @@ class TPURaidenConnectorWorker:
                 )
             manifest = rpm.build_kimi_k3_pool_manifest(**manifest_args)
         else:
-            assert head_geometry is not None
-            gdn_geometry = rpm.GdnHeadGeometry(
-                local_key_heads=head_geometry.local_num_kq_heads,
-                local_value_heads=head_geometry.local_num_v_heads,
-                key_head_dim=self._model_config_int("linear_key_head_dim", 1),
-                value_head_dim=self._model_config_int(
-                    "linear_value_head_dim",
-                    self._model_config_int("linear_key_head_dim", 1),
-                ),
-                conv_kernel_size=self._model_config_int("linear_conv_kernel_dim", 4),
-            )
+            if head_geometry is not None:
+                gdn_geometry = rpm.GdnHeadGeometry(
+                    local_key_heads=head_geometry.local_num_kq_heads,
+                    local_value_heads=head_geometry.local_num_v_heads,
+                    key_head_dim=self._model_config_int("linear_key_head_dim", 1),
+                    value_head_dim=self._model_config_int(
+                        "linear_value_head_dim",
+                        self._model_config_int("linear_key_head_dim", 1),
+                    ),
+                    conv_kernel_size=self._model_config_int(
+                        "linear_conv_kernel_dim", 4
+                    ),
+                )
+            else:
+                gdn_geometry = rpm.GdnHeadGeometry(
+                    local_key_heads=0,
+                    local_value_heads=0,
+                    key_head_dim=0,
+                    value_head_dim=0,
+                )
             if _raiden_seq_on_lane_layout():
                 if runner.bm_pool_layout is not None:
                     raise NotImplementedError(
