@@ -44,6 +44,71 @@ logger = init_logger(__name__)
 
 UPSTREAM_DECODER_LAYER_FORWARD = qwen3_next.Qwen3NextDecoderLayer.forward
 UPSTREAM_MODEL_FORWARD = qwen3_next.Qwen3NextModel.forward
+UPSTREAM_ATTENTION_FORWARD = qwen3_next.Qwen3NextAttention.forward
+UPSTREAM_MOE_BLOCK_FORWARD = qwen3_next.Qwen3NextSparseMoeBlock.forward
+
+
+def _patched_qwen3_next_moe_block_forward(
+    self,
+    hidden_states: torch.Tensor,
+    already_sequence_parallel: bool = False,
+) -> torch.Tensor:
+    if (
+        envs.TPU_ZERO_TIM_MODE != "off"
+        and hidden_states.device.type == "tpu"
+        and self.replicate_shared_expert
+        and self.shared_expert is not None
+        and hasattr(getattr(self.shared_expert, "gate_up_proj", None), "_ozaki_w0")
+    ):
+        from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+            ozaki_shared_expert_forward_f32,
+        )
+
+        orig_shape = hidden_states.shape
+        num_tokens, hidden_dim = hidden_states.shape
+        hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.is_sequence_parallel and not already_sequence_parallel:
+            hidden_states = qwen3_next.sequence_parallel_chunk(hidden_states)
+        replicated_shared_output = ozaki_shared_expert_forward_f32(
+            hidden_states, self.shared_expert
+        )
+        final_hidden_states = self.experts(
+            hidden_states=hidden_states, router_logits=hidden_states
+        )
+        final_hidden_states = final_hidden_states + replicated_shared_output
+        if self.is_sequence_parallel and not already_sequence_parallel:
+            final_hidden_states = tensor_model_parallel_all_gather(
+                final_hidden_states, 0
+            )
+            final_hidden_states = final_hidden_states[:num_tokens]
+        return final_hidden_states.view(orig_shape)
+    return UPSTREAM_MOE_BLOCK_FORWARD(
+        self, hidden_states, already_sequence_parallel=already_sequence_parallel
+    )
+
+
+def _patched_qwen3_next_attn_forward(
+    self,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        envs.TPU_ZERO_TIM_MODE != "off"
+        and hidden_states.device.type == "tpu"
+        and getattr(self, "attn_output_gate", False)
+    ):
+        from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+            ozaki_sigmoid_gate_mul,
+        )
+
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        attn_output = self.attn(q, k, v)
+        if gate is not None:
+            attn_output = ozaki_sigmoid_gate_mul(attn_output, gate)
+        output, _ = self.o_proj(attn_output)
+        return output
+    return UPSTREAM_ATTENTION_FORWARD(self, positions, hidden_states)
 
 
 def _check_tokens_divide_by_tp(num_tokens: int) -> None:
@@ -197,7 +262,16 @@ def patched_model_forward(
 
 
 def maybe_patch_qwen3_next(*args: object, **kwargs: object) -> None:
-    """Install trace-stable forwards when TPU_MOE_SEQUENCE_PARALLEL=1."""
+    """Install trace-stable SP forwards and Zero-TIM Qwen3Next/3.5 hooks."""
+    if envs.TPU_ZERO_TIM_MODE != "off":
+        qwen3_next.Qwen3NextAttention.forward = _patched_qwen3_next_attn_forward
+        qwen3_next.Qwen3NextSparseMoeBlock.forward = (
+            _patched_qwen3_next_moe_block_forward
+        )
+        logger.info(
+            "Applied TPU Zero-TIM patch: Qwen3NextAttention canonical output gate "
+            "and replicated shared expert."
+        )
     if not envs.TPU_MOE_SEQUENCE_PARALLEL:
         return None
     qwen3_next.Qwen3NextDecoderLayer.forward = patched_decoder_layer_forward

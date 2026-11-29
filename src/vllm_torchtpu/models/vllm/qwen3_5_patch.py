@@ -288,6 +288,13 @@ def maybe_patch_qwen3_5_attn_moe_overlap(
             )
             raise ValueError(msg)
         return None
+    if envs.TPU_ZERO_TIM_MODE != "off":
+        logger.warning(
+            "Skipping TPU_ATTN_MOE_OVERLAP under TPU_ZERO_TIM_MODE=%s "
+            "(overlap uses BF16/FP8 collectives).",
+            envs.TPU_ZERO_TIM_MODE,
+        )
+        return None
     if (
         model_config is None
         or model_config.hf_text_config.model_type != "qwen3_5_moe_text"

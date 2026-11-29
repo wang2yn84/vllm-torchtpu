@@ -197,7 +197,7 @@ def _rotary_forward_fp32(
         envs.TPU_ZERO_TIM_MODE != "off"
         and query.device.type == "tpu"
         and self.is_neox_style
-        and self.rotary_dim == self.head_size
+        and self.rotary_dim <= self.head_size
     ):
         from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
             ozaki_rope_neox,
@@ -209,7 +209,10 @@ def _rotary_forward_fp32(
 
             prebuild_zero_tim_ops()
             base = float(getattr(self, "base", 1000000.0))
-            max_pos = int(self.cos_sin_cache.shape[0])
+            max_pos = max(
+                int(self.cos_sin_cache.shape[0]),
+                int(getattr(self, "max_position_embeddings", 0)),
+            )
             c_np, s_np = rope_tables_sw_np(max_pos, self.rotary_dim, base)
             c_t = torch.from_numpy(c_np).to(dtype=torch.bfloat16, device=query.device)
             s_t = torch.from_numpy(s_np).to(dtype=torch.bfloat16, device=query.device)
@@ -420,6 +423,78 @@ def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from vllm_torchtpu import envs
+
+        if (
+            envs.TPU_ZERO_TIM_MODE != "off"
+            and query.device.type == "tpu"
+            and self.is_neox_style
+            and self.rotary_dim <= self.head_size
+        ):
+            pos_in = positions + offsets if offsets is not None else positions
+            if pos_in.ndim == 1:
+                return _rotary_forward_fp32(self, pos_in, query, key)
+            # 2D M-RoPE [3, T]: build interleaved/sectioned cos_full/sin_full from
+            # the canonical Cody-Waite Zero-TIM tables (0-ULP for text-only & MM).
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_rope_neox,
+                prebuild_zero_tim_ops,
+            )
+
+            if not hasattr(self, "_ozaki_cos_full"):
+                from vllm_torchtpu.kernels.zero_tim.ozaki_ops import rope_tables_sw_np
+
+                prebuild_zero_tim_ops()
+                base_val = float(getattr(self, "base", 1000000.0))
+                max_pos = max(
+                    int(self.cos_sin_cache.shape[0]),
+                    int(getattr(self, "max_position_embeddings", 0)),
+                )
+                c_np, s_np = rope_tables_sw_np(max_pos, self.rotary_dim, base_val)
+                c_t = torch.from_numpy(c_np).to(dtype=torch.bfloat16, device=query.device)
+                s_t = torch.from_numpy(s_np).to(dtype=torch.bfloat16, device=query.device)
+                self.register_buffer("_ozaki_cos_full", c_t, persistent=False)
+                self.register_buffer("_ozaki_sin_full", s_t, persistent=False)
+
+            half = self.rotary_dim // 2
+            num_tokens = pos_in.shape[-1]
+            c3 = self._ozaki_cos_full.index_select(0, pos_in.reshape(-1)).view(
+                3, num_tokens, self.rotary_dim
+            )[..., :half]
+            s3 = self._ozaki_sin_full.index_select(0, pos_in.reshape(-1)).view(
+                3, num_tokens, self.rotary_dim
+            )[..., :half]
+            mrope_sec = getattr(self, "mrope_section", None)
+            if mrope_sec is not None and getattr(self, "mrope_interleaved", False):
+                c_half = c3[0].clone()
+                s_half = s3[0].clone()
+                for dim_idx, offset in enumerate((1, 2), start=1):
+                    length = mrope_sec[dim_idx] * 3
+                    idx = slice(offset, length, 3)
+                    c_half[..., idx] = c3[dim_idx, ..., idx]
+                    s_half[..., idx] = s3[dim_idx, ..., idx]
+            elif mrope_sec is not None:
+                c_parts = [
+                    m[i % 3]
+                    for i, m in enumerate(torch.split(c3, mrope_sec, dim=-1))
+                ]
+                s_parts = [
+                    m[i % 3]
+                    for i, m in enumerate(torch.split(s3, mrope_sec, dim=-1))
+                ]
+                c_half = torch.cat(c_parts, dim=-1)
+                s_half = torch.cat(s_parts, dim=-1)
+            else:
+                c_half, s_half = c3[0], s3[0]
+            cos_full = torch.cat([c_half, c_half], dim=-1)
+            sin_full = torch.cat([s_half, s_half], dim=-1)
+            q_3d = query.view(num_tokens, -1, self.head_size)
+            query = ozaki_rope_neox(q_3d, cos_full, sin_full).reshape(query.shape)
+            if key is not None:
+                k_3d = key.view(num_tokens, -1, self.head_size)
+                key = ozaki_rope_neox(k_3d, cos_full, sin_full).reshape(key.shape)
+            return query, key
+
         if self._in_graph_spec is None:
             return table_forward(self, positions, query, key, offsets)
         if requires_key and key is None:

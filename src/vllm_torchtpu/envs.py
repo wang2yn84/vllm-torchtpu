@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_ZERO_TIM_MODE: str = "off"
     TPU_ZERO_TIM_PRESLICED_KV: bool = False
+    TPU_ZERO_TIM_FREE_BF16: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -450,13 +451,17 @@ def _parse_tpu_zero_tim_mode() -> str:
         "w8_oz2_all",
         "moe_d3x2t",
         "l2x2f",
+        "hybrid_mxfp4_a",
+        "hybrid_mxfp4_b",
+        "hybrid_mxfp4_b_had32",
         "d3x2t_xla",
     ):
         return raw
     raise ValueError(
         f"Invalid TPU_ZERO_TIM_MODE={raw!r}. "
         "Expected one of: 'off', 'd3x2t' (aliases: 'a23', 'oz3_tri'), "
-        "'d3x2t_p7', 'w8_oz2', 'w8_oz2_all', 'moe_d3x2t', 'l2x2f', 'd3x2t_xla'."
+        "'d3x2t_p7', 'w8_oz2', 'w8_oz2_all', 'moe_d3x2t', 'l2x2f', "
+        "'hybrid_mxfp4_a', 'hybrid_mxfp4_b', 'hybrid_mxfp4_b_had32', 'd3x2t_xla'."
     )
 
 
@@ -1356,6 +1361,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # re-slicing bf16 K/V pages on every step. Bitwise identical outputs;
     # costs (sk + sv + 1) * H_KV + 1 page slots instead of 2 * H_KV.
     "TPU_ZERO_TIM_PRESLICED_KV": env_bool("TPU_ZERO_TIM_PRESLICED_KV", default=False),
+    # Zero-TIM only: release original BF16 weight tensors after pre-slicing to
+    # reclaim HBM (needed for TP=1 35B fit and -72.5% hybrid HBM). Default False
+    # keeps in-place RL weight reloads zero-allocation; when True, callers use
+    # prepare_for_reload_zero_tim / finalize_reload_zero_tim around reloads.
+    "TPU_ZERO_TIM_FREE_BF16": env_bool("TPU_ZERO_TIM_FREE_BF16", default=False),
 }
 
 

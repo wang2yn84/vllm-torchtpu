@@ -223,23 +223,29 @@ def seal_list(valid, blk_id, p_off, t_pad: int, max_num_seqs: int, num_blocks: i
 
 def seal_pages_xla(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout) -> jax.Array:
     """Reference (pure XLA) seal of pages `blk` [S] (-1 = none). Used by tests."""
-    num_blocks = kv.shape[0]
+    num_blocks, _, _, _, d = kv.shape
     h = lay.h_kv
     safe = jnp.clip(blk, 0, num_blocks - 1)
     k_all, v_all = open_view_xla(kv[safe], lay)
     ksl, ek = slice_along(k_all.astype(jnp.float32), lay.sk, axis=3)  # ek [S, H, tok, 1]
     vsl, ev = slice_along(v_all.astype(jnp.float32), lay.sv, axis=2)  # ev [S, H, 1, d]
     n = blk.shape[0]
-    kt = jnp.stack([jnp.swapaxes(q, 2, 3) for q in ksl], axis=2).reshape(n, h * lay.sk, PAGE, PAGE)
-    vs = jnp.stack(vsl, axis=2).reshape(n, h * lay.sv, PAGE, PAGE)
-    e = jnp.zeros((n, PAGE, PAGE), jnp.float32)
-    e = e.at[:, 0:h, :].set(ek[..., 0].astype(jnp.float32))
+    if d == PAGE:
+        kt = jnp.stack([jnp.swapaxes(q, 2, 3) for q in ksl], axis=2).reshape(
+            n, h * lay.sk, PAGE, d
+        )
+    else:
+        # For d=256, keep K slices non-transposed [tok=128, d=256] and read with _BNT.
+        kt = jnp.stack(ksl, axis=2).reshape(n, h * lay.sk, PAGE, d)
+    vs = jnp.stack(vsl, axis=2).reshape(n, h * lay.sv, PAGE, d)
+    e = jnp.zeros((n, PAGE, d), jnp.float32)
+    e = e.at[:, 0:h, :PAGE].set(ek[..., 0].astype(jnp.float32))
     e = e.at[:, h : 2 * h, :].set(ev[:, :, 0, :].astype(jnp.float32))
     page = jnp.concatenate([kt, e[:, None], vs], axis=1)
     n_out = lay.n_slots - lay.slices0
     if page.shape[1] < n_out:
         page = jnp.pad(page, ((0, 0), (0, n_out - page.shape[1]), (0, 0), (0, 0)))
-    page = page.astype(kv.dtype)  # [S, n_slots - slices0, 128, 128]
+    page = page.astype(kv.dtype)  # [S, n_slots - slices0, 128, d]
     blk_d = jnp.where(blk >= 0, blk, num_blocks)
     return kv.at[blk_d, lay.slices0 :, 0].set(page, mode="drop")
 
@@ -319,19 +325,28 @@ def _tree_sum_128_rows(x: jax.Array) -> jax.Array:
 _EVEN_ROW_LOW = True
 
 
-def _open_kv_f32(u32_ref, h: int, lay: PreslicedKVLayout):
+def _open_kv_f32(u32_ref, h: int, lay: PreslicedKVLayout, n_d: int = 1):
     """(K_h, V_h) [tok, d] f32 of an open page from its uint32 VMEM view.
 
-    u32_ref: [>= rows_tok, 1, 64, 128] uint32 view of the page's first slots.
+    u32_ref: [n_d, >= rows_tok, 64, 128] uint32 view of the page's first slots,
+    split into `n_d = d // 128` contiguous 128-lane slices so the base VMEM
+    memref always has minor dim 128 (required by Mosaic `bitcast`).
     Token t / head h lives in uint32 row (t % tps) * (R / 2) + h of slot t // tps.
     """
     r = lay.rows_tok
     tps = PAGE // r
-    parts = [u32_ref[s, 0, pl.ds(h, tps, stride=r // 2), :] for s in range(r)]
-    u = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)  # [tok, d]
-    lo = lax.bitcast_convert_type(jnp.left_shift(u, jnp.uint32(16)), jnp.float32)
-    hi = lax.bitcast_convert_type(jnp.bitwise_and(u, jnp.uint32(0xFFFF0000)), jnp.float32)
-    return (lo, hi) if _EVEN_ROW_LOW else (hi, lo)
+    k_cols, v_cols = [], []
+    for c in range(n_d):
+        parts = [u32_ref[c, s, pl.ds(h, tps, stride=r // 2), :] for s in range(r)]
+        u = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)  # [tok, 128]
+        lo = lax.bitcast_convert_type(jnp.left_shift(u, jnp.uint32(16)), jnp.float32)
+        hi = lax.bitcast_convert_type(jnp.bitwise_and(u, jnp.uint32(0xFFFF0000)), jnp.float32)
+        kc, vc = (lo, hi) if _EVEN_ROW_LOW else (hi, lo)
+        k_cols.append(kc)
+        v_cols.append(vc)
+    if n_d == 1:
+        return k_cols[0], v_cols[0]
+    return jnp.concatenate(k_cols, axis=-1), jnp.concatenate(v_cols, axis=-1)
 
 
 def _stack_rows(sl_f32, rows: int, valid_rows=None):
@@ -394,6 +409,7 @@ def _combine_pairs(g, sa: int, sb: int, mo: int, pea, peb):
 def seal_pages_pallas(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout, after: jax.Array) -> jax.Array:
     """Seal pages `blk` [S] (-1 = none) in place. `after` only orders this op after its producer."""
     num_blocks, n_slots, _, page, d = kv.shape
+    n_d = d // PAGE
     h = lay.h_kv
     r = lay.rows_tok
     n = blk.shape[0]
@@ -406,18 +422,31 @@ def seal_pages_pallas(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout, aft
 
             @pl.when(b >= 0)
             def _seal():
-                cp_in = pltpu.make_async_copy(kv_out_ref.at[b, pl.ds(0, r)], in_buf, sem.at[0])
-                cp_in.start()
-                cp_in.wait()
-                e_buf[...] = jnp.zeros((PAGE, PAGE), jnp.float32)
+                cps_in = [
+                    pltpu.make_async_copy(
+                        kv_out_ref.at[b, pl.ds(0, r), 0, :, pl.ds(c * PAGE, PAGE)],
+                        in_buf.at[c],
+                        sem.at[c],
+                    )
+                    for c in range(n_d)
+                ]
+                for cp in cps_in:
+                    cp.start()
+                for cp in cps_in:
+                    cp.wait()
+                e_buf[...] = jnp.zeros((PAGE, d), jnp.float32)
                 out_buf[...] = jnp.zeros(out_buf.shape, out_buf.dtype)
                 in_u32 = in_buf.bitcast(jnp.uint32)
                 for hh in range(h):
-                    kf, vf = _open_kv_f32(in_u32, hh, lay)  # [tok, d]
+                    kf, vf = _open_kv_f32(in_u32, hh, lay, n_d)  # [tok, d]
                     ksl, ek = _slice_with_amax(kf, jnp.max(jnp.abs(kf), axis=1, keepdims=True), lay.sk)
                     for j in range(lay.sk):
-                        out_buf[lay.kt(hh, j), 0] = ksl[j].T.astype(jnp.bfloat16)
-                    e_buf[pl.ds(hh, 1), :] = ek.astype(jnp.float32).T
+                        out_buf[lay.kt(hh, j), 0] = (
+                            ksl[j].T.astype(jnp.bfloat16)
+                            if d == PAGE
+                            else ksl[j].astype(jnp.bfloat16)
+                        )
+                    e_buf[pl.ds(hh, 1), pl.ds(0, PAGE)] = ek.astype(jnp.float32).T
                     vsl, ev = _slice_with_amax(vf, jnp.max(jnp.abs(vf), axis=0, keepdims=True), lay.sv)
                     for j in range(lay.sv):
                         out_buf[lay.vs(hh, j), 0] = vsl[j].astype(jnp.bfloat16)
@@ -427,7 +456,7 @@ def seal_pages_pallas(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout, aft
                 cp_out = pltpu.make_async_copy(
                     out_buf.at[pl.ds(lay.slices0, n_out)],
                     kv_out_ref.at[b, pl.ds(lay.slices0, n_out)],
-                    sem.at[1],
+                    sem.at[n_d],
                 )
                 cp_out.start()
                 cp_out.wait()
@@ -448,10 +477,10 @@ def seal_pages_pallas(kv: jax.Array, blk: jax.Array, lay: PreslicedKVLayout, aft
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             grid=(1,),
             scratch_shapes=[
-                pltpu.VMEM((r, 1, page, d), kv.dtype),
+                pltpu.VMEM((n_d, r, page, PAGE), kv.dtype),
                 pltpu.VMEM((n_slots, 1, page, d), kv.dtype),
-                pltpu.VMEM((PAGE, PAGE), jnp.float32),
-                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.VMEM((PAGE, d), jnp.float32),
+                pltpu.SemaphoreType.DMA((n_d + 1,)),
             ],
         ),
         input_output_aliases={2: 0},
@@ -487,7 +516,10 @@ def pallas_ozaki_rpa_presliced(
     kv_cache: [num_blocks, n_slots, 1, 128, 128] bf16 (PreslicedKVLayout).
     """
     num_blocks, n_slots, _, page_size, d = kv_cache.shape
-    assert page_size == PAGE and d == PAGE
+    assert page_size == PAGE and d in (PAGE, 2 * PAGE), (
+        f"Pre-sliced RPA supports page_size=128 and head_dim in (128, 256), got {page_size=}, {d=}"
+    )
+    n_d = d // PAGE
     t_pad, h_q, _ = query.shape
     h_kv = key.shape[1]
     gqa = h_q // h_kv
@@ -577,26 +609,37 @@ def pallas_ozaki_rpa_presliced(
             # this step still hold bf16 K/V until the seal pass.
             return (kb + 1) * PAGE <= _req_geom(r)[2]
 
-        def _kv_copy(r, kb, slot, sealed: bool):
+        def _kv_copies(r, kb, slot, sealed: bool):
             src = kv_hbm_ref.at[bt_ref[r, kb]]
-            if sealed:
-                n_sl = n_slots - lay.slices0
-                return pltpu.make_async_copy(
-                    src.at[pl.ds(lay.slices0, n_sl)],
-                    kv_buf_ref.at[slot, pl.ds(lay.slices0, n_sl)],
-                    kv_sems.at[slot],
-                )
-            return pltpu.make_async_copy(
-                src.at[pl.ds(0, n_open)], kv_buf_ref.at[slot, pl.ds(0, n_open)], kv_sems.at[slot]
+            sl_ds = (
+                pl.ds(lay.slices0, n_slots - lay.slices0)
+                if sealed
+                else pl.ds(0, n_open)
             )
+            return [
+                pltpu.make_async_copy(
+                    src.at[sl_ds, 0, :, pl.ds(c * PAGE, PAGE)],
+                    kv_buf_ref.at[slot, c, sl_ds],
+                    kv_sems.at[slot, c],
+                )
+                for c in range(n_d)
+            ]
 
         def _kv_start(r, kb, slot):
-            pl.when(_pre_r(r, kb))(lambda: _kv_copy(r, kb, slot, True).start())
-            pl.when(jnp.logical_not(_pre_r(r, kb)))(lambda: _kv_copy(r, kb, slot, False).start())
+            def _s(sealed):
+                for cp in _kv_copies(r, kb, slot, sealed):
+                    cp.start()
+
+            pl.when(_pre_r(r, kb))(lambda: _s(True))
+            pl.when(jnp.logical_not(_pre_r(r, kb)))(lambda: _s(False))
 
         def _kv_wait(r, kb, slot):
-            pl.when(_pre_r(r, kb))(lambda: _kv_copy(r, kb, slot, True).wait())
-            pl.when(jnp.logical_not(_pre_r(r, kb)))(lambda: _kv_copy(r, kb, slot, False).wait())
+            def _w(sealed):
+                for cp in _kv_copies(r, kb, slot, sealed):
+                    cp.wait()
+
+            pl.when(_pre_r(r, kb))(lambda: _w(True))
+            pl.when(jnp.logical_not(_pre_r(r, kb)))(lambda: _w(False))
 
         def _q_copy(r, qb, qslot):
             row0 = (_req_geom(r)[0] + qb * bq_tok) * gqa_pad
@@ -641,7 +684,7 @@ def pallas_ozaki_rpa_presliced(
             tok_in_blk = row_iota // gqa_pad
             col_iota = lax.broadcasted_iota(jnp.int32, (bm, PAGE), 1)
             row3 = lax.broadcasted_iota(jnp.int32, (1, bm, PAGE), 1)
-            tok_row3 = lax.broadcasted_iota(jnp.int32, (1, PAGE, PAGE), 1)
+            tok_row3 = lax.broadcasted_iota(jnp.int32, (1, PAGE, d), 1)
             key_col3 = lax.broadcasted_iota(jnp.int32, (1, PAGE, 1), 1)
 
             def _pre(kb):
@@ -659,14 +702,14 @@ def pallas_ozaki_rpa_presliced(
                 pctr0 = ctr_ref[0]
                 m_ref[...] = jnp.full((h_kv, bm, PAGE), jnp.float32(-1.0e30))
                 l_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
-                acc_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
+                acc_ref[...] = jnp.zeros((h_kv, bm, d), jnp.float32)
                 if trainer:
                     mg_ref[...] = jnp.full((h_kv, bm, PAGE), jnp.float32(-1.0e30))
                     lg_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
-                    accg_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
+                    accg_ref[...] = jnp.zeros((h_kv, bm, d), jnp.float32)
                 _q_copy(req_idx, qb, qslot).wait()  # started by the previous work item
 
-                # All heads are processed as one batch ([H, rows, 128] arrays and
+                # All heads are processed as one batch ([H, rows, d] arrays and
                 # head-batched MXU ops): independent heads give the VPU/MXU the
                 # parallelism a per-head dependency chain lacks.
                 qf = PO._mosaic_ftz_f32(q_vmem_ref[qslot].astype(jnp.float32))  # [H, bm, d]
@@ -679,15 +722,18 @@ def pallas_ozaki_rpa_presliced(
                     q_bf = tuple(x.astype(jnp.bfloat16) for x in q_sl_f)
                 q_pos_2d = (pos0 + q_off) + tok_in_blk
 
+                def _bcast_d(x):
+                    return x if d == PAGE else jnp.broadcast_to(x[..., 0:1], (h_kv, bm, d))
+
                 def _qk(b_tiles, nb_sl, pek, nt: bool):
-                    """b_tiles: [H * nb_sl, 128, 128] (head-major); pek: [H, 1, tok]."""
+                    """b_tiles: [H * nb_sl, 128, d] (head-major); pek: [H, 1, tok]."""
                     dn = _BNT if nt else _BNN
                     if stack:
                         a = jnp.broadcast_to(q_st[:, None], (h_kv, nb_sl, bm, d)).reshape(h_kv * nb_sl, bm, d)
                         g = lax.dot_general(a, b_tiles, dn, preferred_element_type=jnp.float32)
                         g = g.reshape(h_kv, nb_sl, bm, PAGE)
                         return _combine_stacked(g, sq, gqa, mo_qk, q_pe, pek)
-                    b4 = b_tiles.reshape(h_kv, nb_sl, PAGE, PAGE)
+                    b4 = b_tiles.reshape(h_kv, nb_sl, PAGE, d)
                     g = {}
                     for i in range(sq):
                         for j in range(nb_sl):
@@ -722,7 +768,8 @@ def pallas_ozaki_rpa_presliced(
                     a0 = PO._mosaic_sw_exp(m_g - mn)
                     a1 = PO._mosaic_sw_exp(m_c - mn)
                     lg_ref[...] = jnp.where(has, (l_g * a0) + (l_c * a1), l_g)
-                    accg_ref[...] = jnp.where(has, (a_g * a0) + (a_c * a1), a_g)
+                    has_d = _bcast_d(has)
+                    accg_ref[...] = jnp.where(has_d, (a_g * _bcast_d(a0)) + (a_c * _bcast_d(a1)), a_g)
                     mg_ref[...] = mn
 
                 def _trainer_open_pv(kb, p, vbf, v_full):
@@ -745,10 +792,15 @@ def pallas_ozaki_rpa_presliced(
                     lax.fori_loop(0, q_tok_cnt, _tok, None)
                     pv_open = pvo_scr[...]
                     last_pg = (pos0 + q_off + q_tok_cnt - 1) // PAGE
-                    tok_pg = (pos0 + q_off + row3 // gqa_pad) // PAGE  # [1, bm, 1-bcast]
+                    tok_pg = (pos0 + q_off + row3 // gqa_pad) // PAGE  # [1, bm, PAGE]
+                    tok_pg_d = (
+                        tok_pg
+                        if d == PAGE
+                        else jnp.broadcast_to(tok_pg[..., 0:1], (1, bm, d))
+                    )
                     return lax.cond(
                         kb < last_pg,
-                        lambda: jnp.where(tok_pg > kb, v_full(), pv_open),
+                        lambda: jnp.where(tok_pg_d > kb, v_full(), pv_open),
                         lambda: pv_open,
                     )
 
@@ -779,7 +831,7 @@ def pallas_ozaki_rpa_presliced(
                             _merge_segment()
                             m_ref[...] = jnp.full((h_kv, bm, PAGE), jnp.float32(-1.0e30))
                             l_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
-                            acc_ref[...] = jnp.zeros((h_kv, bm, PAGE), jnp.float32)
+                            acc_ref[...] = jnp.zeros((h_kv, bm, d), jnp.float32)
 
                     def _softmax(s):
                         s = jnp.where(valid_qk, s, jnp.float32(-1.0e30))
@@ -793,20 +845,28 @@ def pallas_ozaki_rpa_presliced(
                         l_ref[...] = (l_ref[...] * alpha) + _tree_sum_128_lanes(p)
                         return p, alpha
 
+                    def _read_kv_d(slot, sl_idx):
+                        if n_d == 1:
+                            return kv_buf_ref[slot, 0, sl_idx]
+                        return jnp.concatenate(
+                            [kv_buf_ref[slot, c, sl_idx] for c in range(n_d)],
+                            axis=-1,
+                        )
+
                     def _sealed_heads():
-                        e_f = kv_buf_ref[cur, lay.slot_e, 0].astype(jnp.float32).astype(jnp.int32)
-                        pek = _pe_from_e(jnp.stack([e_f[h : h + 1, :] for h in range(h_kv)], axis=0))
+                        e_f = _read_kv_d(cur, lay.slot_e).astype(jnp.float32).astype(jnp.int32)
+                        pek = _pe_from_e(jnp.stack([e_f[h : h + 1, :PAGE] for h in range(h_kv)], axis=0))
                         pev = _pe_from_e(
                             jnp.stack([e_f[h_kv + h : h_kv + h + 1, :] for h in range(h_kv)], axis=0)
                         )
-                        kt = kv_buf_ref[cur, pl.ds(lay.slices0, h_kv * sk), 0]  # [H*sk, d, tok]
-                        s = _qk(kt, sk, pek, nt=False) * jnp.float32(sc)
+                        kt = _read_kv_d(cur, pl.ds(lay.slices0, h_kv * sk))  # [H*sk, 128, d]
+                        s = _qk(kt, sk, pek, nt=(d != PAGE)) * jnp.float32(sc)
                         p, alpha = _softmax(s)
-                        vs = kv_buf_ref[cur, pl.ds(lay.vs0, h_kv * sv), 0]  # [H*sv, tok, d]
-                        acc_ref[...] = (acc_ref[...] * alpha) + _pv(p, vs, sv, pev)
+                        vs = _read_kv_d(cur, pl.ds(lay.vs0, h_kv * sv))  # [H*sv, tok, d]
+                        acc_ref[...] = (acc_ref[...] * _bcast_d(alpha)) + _pv(p, vs, sv, pev)
 
                     def _bf16_heads():
-                        kvs = [_open_kv_f32(kv_u32.at[cur], h, lay) for h in range(h_kv)]
+                        kvs = [_open_kv_f32(kv_u32.at[cur], h, lay, n_d) for h in range(h_kv)]
                         kf = jnp.stack([x[0] for x in kvs], axis=0)  # [H, tok, d]
                         vbf = jnp.stack([x[1] for x in kvs], axis=0)
                         k_sl_f, k_e = _slice_with_amax(kf, jnp.max(jnp.abs(kf), axis=-1, keepdims=True), sk)
@@ -859,7 +919,7 @@ def pallas_ozaki_rpa_presliced(
                                 return jnp.concatenate(rows, axis=1)
 
                             pv = lax.cond(kb < min_q_blk, _v_full, _per_tok)
-                        acc_ref[...] = (acc_ref[...] * alpha) + pv
+                        acc_ref[...] = (acc_ref[...] * _bcast_d(alpha)) + pv
 
                     pl.when(_pre(kb))(_sealed_heads)
                     pl.when(jnp.logical_not(_pre(kb)))(_bf16_heads)
@@ -874,9 +934,9 @@ def pallas_ozaki_rpa_presliced(
                     pl.when(qslot == sl_)(lambda sl_=sl_: _o_drain(sl_))
                 if trainer:
                     _merge_segment()
-                    o_vmem_ref[qslot] = (accg_ref[...] * PO._mosaic_sw_recip(lg_ref[...])).astype(jnp.bfloat16)
+                    o_vmem_ref[qslot] = (accg_ref[...] * PO._mosaic_sw_recip(_bcast_d(lg_ref[...]))).astype(jnp.bfloat16)
                 else:
-                    o_vmem_ref[qslot] = (acc_ref[...] * PO._mosaic_sw_recip(l_ref[...])).astype(jnp.bfloat16)
+                    o_vmem_ref[qslot] = (acc_ref[...] * PO._mosaic_sw_recip(_bcast_d(l_ref[...]))).astype(jnp.bfloat16)
                 write_rows = q_tok_cnt * gqa_pad  # multiple of 8, never clobbers the next request
                 _o_copy(qslot, q_row_start, write_rows).start()
                 ctr_ref[2 + qslot] = write_rows
@@ -903,7 +963,7 @@ def pallas_ozaki_rpa_presliced(
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             grid=(max_num_seqs,),
             scratch_shapes=[
-                pltpu.VMEM((2, n_slots, 1, PAGE, d), jnp.bfloat16),
+                pltpu.VMEM((2, n_d, n_slots, PAGE, PAGE), jnp.bfloat16),
                 pltpu.VMEM((2, h_kv, bm, d), jnp.bfloat16),
                 pltpu.VMEM((2, h_kv, bm, d), jnp.bfloat16),
                 pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
@@ -914,7 +974,7 @@ def pallas_ozaki_rpa_presliced(
                 pltpu.VMEM((h_kv, bm, d), jnp.float32),
                 pltpu.VMEM((h_kv, bm, PAGE), jnp.float32),
                 pltpu.VMEM((h_kv, bm, d), jnp.float32),
-                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2, n_d)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SMEM((6,), jnp.int32),

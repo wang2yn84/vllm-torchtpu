@@ -458,3 +458,109 @@ def recurrent_gdn(
             state_list.append(state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
+
+def recurrent_gdn_zero_tim(
+    real_sizes: jax.Array,
+    q_compact: jax.Array,
+    k_compact: jax.Array,
+    v_compact: jax.Array,
+    b_compact: jax.Array,
+    a_compact: jax.Array,
+    state_prev: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """Canonical Zero-TIM pure-FP32 tree-sum GDN recurrence (P16 rec_f32 contract).
+
+    Runs identically for both BATCHED (decode/spec) and PER_SEQ (prefill/mixed)
+    so Prefill[t] == Decode[t] == B200 trainer to 0-ULP.
+    """
+    from vllm_torchtpu.kernels.zero_tim import pallas_ozaki as PO
+
+    assert cfg.kq_head_dim == 128 and cfg.v_head_dim == 128, (
+        f"Zero-TIM GDN requires d_k=d_v=128, got d_k={cfg.kq_head_dim}, d_v={cfg.v_head_dim}"
+    )
+
+    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
+    iota = jax.lax.broadcasted_iota(
+        mask_dtype, (cfg.seq_tile_size, 1, cfg.chunk_size, 1, 1), 2
+    )
+    mask = iota < real_sizes.reshape(-1, 1, 1, 1, 1).astype(mask_dtype)
+
+    a_log_f = PO._mosaic_ftz_f32(a_log.reshape(1, 1, 1, -1).astype(jnp.float32))
+    dt_bias_f = PO._mosaic_ftz_bf16_from_f32(
+        dt_bias.reshape(1, 1, 1, -1).astype(jnp.float32)
+    ).astype(jnp.float32)
+    neg_exp_alog = -PO._mosaic_sw_exp(a_log_f)
+    q_scale = PO._mosaic_sw_rsqrt(jnp.float32(cfg.kq_head_dim))
+
+    def _l2_norm_ztim(x: jax.Array) -> jax.Array:
+        xf = PO._mosaic_ftz_f32(x)
+        ss = PO._mosaic_tree_sum_128_lanes(xf * xf)
+        return PO._mosaic_ftz_f32(xf * PO._mosaic_sw_rsqrt(ss + jnp.float32(1e-6)))
+
+    out_list = []
+    state_list = []
+    state = PO._mosaic_ftz_f32(state_prev.astype(jnp.float32))
+    for c_idx in range(cfg.chunk_size):
+        mask_c = mask[:, :, c_idx]
+        q_c = jnp.where(mask_c, q_compact[:, :, c_idx].astype(jnp.float32), jnp.float32(0.0))
+        k_c = jnp.where(mask_c, k_compact[:, :, c_idx].astype(jnp.float32), jnp.float32(0.0))
+        v_curr = jnp.where(
+            mask_c,
+            PO._mosaic_ftz_f32(v_compact[:, :, c_idx].astype(jnp.float32)),
+            jnp.float32(0.0),
+        )
+
+        q_c = PO._mosaic_ftz_f32(_l2_norm_ztim(q_c) * q_scale)
+        k_c = _l2_norm_ztim(k_c)
+
+        b_c = PO._mosaic_ftz_f32(b_compact[:, :, c_idx].astype(jnp.float32))
+        a_c = PO._mosaic_ftz_f32(a_compact[:, :, c_idx].astype(jnp.float32))
+        beta_c = jnp.where(mask_c, PO._mosaic_sw_sigmoid(b_c), jnp.float32(0.0))
+        g_log_c = jnp.where(
+            mask_c,
+            PO._mosaic_ftz_f32(
+                neg_exp_alog * PO._mosaic_sw_softplus(PO._mosaic_ftz_f32(a_c + dt_bias_f))
+            ),
+            jnp.float32(0.0),
+        )
+        gamma_c = PO._mosaic_sw_exp(g_log_c)
+
+        beta_curr = fused_transpose_broadcast(beta_c, src_dim=3, dst_dim=1)[
+            :, : cfg.num_v_heads
+        ]
+        gamma_curr = fused_transpose_broadcast(gamma_c, src_dim=3, dst_dim=1)[
+            :, : cfg.num_v_heads
+        ]
+
+        k_curr_t = jnp.repeat(
+            fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2),
+            cfg.v_per_kq_head,
+            axis=1,
+        )  # [B, n_v, 128, 1]
+        q_curr_t = jnp.repeat(
+            fused_transpose_broadcast(q_c, src_dim=3, dst_dim=2),
+            cfg.v_per_kq_head,
+            axis=1,
+        )  # [B, n_v, 128, 1]
+
+        # 1. State decay
+        s_dec = PO._mosaic_ftz_f32(state * gamma_curr)
+        # 2. v_pred = sum_{d_k} k * S_dec (exact 7-stage binary tree in FP32)
+        v_pred = PO._mosaic_tree_sum_128_rows(PO._mosaic_ftz_f32(k_curr_t * s_dec))
+        # 3. Delta & rank-1 state update
+        delta = PO._mosaic_ftz_f32(PO._mosaic_ftz_f32(v_curr - v_pred) * beta_curr)
+        s_new = PO._mosaic_ftz_f32(s_dec + PO._mosaic_ftz_f32(k_curr_t * delta))
+        state = jnp.where(mask_c, s_new, state)
+        # 4. Output y_t = sum_{d_k} q * S_t (after state update, matching P16)
+        y_t = PO._mosaic_tree_sum_128_rows(PO._mosaic_ftz_f32(q_curr_t * state))
+        out_bf = PO._mosaic_ftz_bf16_from_f32(y_t).astype(cfg.dtypes.compute)
+
+        out_list.append(out_bf[:, :, 0, :])
+        if c_idx >= cfg.chunk_size - cfg.window_size:
+            state_list.append(state)
+
+    return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)

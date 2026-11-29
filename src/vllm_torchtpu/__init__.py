@@ -1970,6 +1970,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     a later hit would fail with `BlockObjectStoreError`.
     """
     import functools
+    import os
 
     from vllm.distributed.aux_output_connector.connector import (
         AuxOutputSchedulerConnector,
@@ -1997,6 +1998,14 @@ def _patch_vllm_same_step_prefix_hits() -> None:
 
     @functools.wraps(original_get_cached_block)
     def get_cached_block(self, block_hash, kv_cache_group_ids):
+        if (
+            (
+                globals().get("_SUPPRESS_ZERO_TIM_HYBRID_PREFIX_HITS", False)
+                or os.environ.get("_TPU_SUPPRESS_ZTIM_HYBRID_PREFIX_HITS") == "1"
+            )
+            and not self.__dict__.get("_tpu_in_aux_gpu_cached", False)
+        ):
+            return None
         blocks = original_get_cached_block(self, block_hash, kv_cache_group_ids)
         unwritten = self.__dict__.get("_tpu_unwritten_block_ids")
         if (
@@ -2019,9 +2028,12 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     def _gpu_cached(self, block_hash):
         pool_state = self._manager.block_pool.__dict__
         unwritten = pool_state.pop("_tpu_unwritten_block_ids", None)
+        prev_aux = pool_state.get("_tpu_in_aux_gpu_cached", False)
+        pool_state["_tpu_in_aux_gpu_cached"] = True
         try:
             return original_gpu_cached(self, block_hash)
         finally:
+            pool_state["_tpu_in_aux_gpu_cached"] = prev_aux
             if unwritten is not None:
                 pool_state["_tpu_unwritten_block_ids"] = unwritten
 

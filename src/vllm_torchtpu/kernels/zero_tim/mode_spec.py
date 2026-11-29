@@ -45,6 +45,17 @@ class ZeroTimModeSpec:
     # Defaults to lin_cfg when None (P19/P61 moe_d3x2t uses (3, 2, 2)).
     down_cfg: tuple[int, int, int] | None = None
     gate_cfg: tuple[int, int, int] | None = None
+    # P87 Hybrid Zero-TIM 2.0: keep Ozaki dense spine + router gate, quantize
+    # routed MoE experts to bit-exact OCP MXFP4 with CertiSum B_row certificate
+    # and pure on-device lax.cond Ozaki (3,3,2) fallback.
+    routed_mxfp4: bool = False
+    # False = Var A (BF16 weight-cache ragged_dot, 1x BF16 MXU);
+    # True  = Var B (HBM-packed 4.25-bit grouped Mosaic Pallas VMEM-unpack GMM).
+    mxfp4_packed: bool = False
+    # "noclip" (ceil(log2(amax/6))) or "ocp_v1" (floor(log2(amax))-2).
+    mxfp4_scale_mode: str = "noclip"
+    # Apply 5-stage butterfly FWHT32 before MXFP4 quant (folds 2^-5 into E8M0).
+    mxfp4_had32: bool = False
 
     def attention_open_page_mode(self, presliced_kv: bool) -> str:
         return "p29_trainer" if (presliced_kv and self.p29_trainer) else self.open_page_mode
@@ -147,6 +158,54 @@ ZERO_TIM_MODE_SPECS: dict[str, ZeroTimModeSpec] = {
         open_page_mode="p7_per_token",
         use_pallas=True,
         p29_trainer=True,
+    ),
+    # P87 Hybrid Zero-TIM 2.0 Var A: w8_oz2 dense spine + CertiSum MXFP4 BF16-cache
+    "hybrid_mxfp4_a": ZeroTimModeSpec(
+        name="hybrid_mxfp4_a",
+        lin_cfg=(2, 1, 1),
+        lm_cfg=(2, 2, 2),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+        p29_trainer=True,
+        gate_cfg=(3, 2, 2),
+        routed_mxfp4=True,
+        mxfp4_packed=False,
+        mxfp4_scale_mode="noclip",
+        mxfp4_had32=False,
+    ),
+    # P87 Hybrid Zero-TIM 2.0 Var B: w8_oz2 spine + 4.25b Pallas VMEM-unpack MXFP4
+    "hybrid_mxfp4_b": ZeroTimModeSpec(
+        name="hybrid_mxfp4_b",
+        lin_cfg=(2, 1, 1),
+        lm_cfg=(2, 2, 2),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+        p29_trainer=True,
+        gate_cfg=(3, 2, 2),
+        routed_mxfp4=True,
+        mxfp4_packed=True,
+        mxfp4_scale_mode="noclip",
+        mxfp4_had32=False,
+    ),
+    # P87 Hybrid Zero-TIM 2.0 Var B + butterfly FWHT32 (for outlier-heavy layers)
+    "hybrid_mxfp4_b_had32": ZeroTimModeSpec(
+        name="hybrid_mxfp4_b_had32",
+        lin_cfg=(2, 1, 1),
+        lm_cfg=(2, 2, 2),
+        qk_cfg=(2, 2, 2),
+        pv_cfg=(3, 2, 2),
+        open_page_mode="p7_per_token",
+        use_pallas=True,
+        p29_trainer=True,
+        gate_cfg=(3, 2, 2),
+        routed_mxfp4=True,
+        mxfp4_packed=True,
+        mxfp4_scale_mode="noclip",
+        mxfp4_had32=True,
     ),
     # Pure-JAX XLA reference fallback (P62 baseline for ablation / debugging)
     "d3x2t_xla": ZeroTimModeSpec(

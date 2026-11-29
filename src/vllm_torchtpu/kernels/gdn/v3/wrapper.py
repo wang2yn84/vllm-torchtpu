@@ -127,7 +127,14 @@ def inner_kernel(
         carry_conv_scratch_ref[...] = new_conv_state[:, -1]
 
     # Apply activation function.
-    qkv_out_compact = jax.nn.silu(qkv_out_compact)
+    if cfg.zero_tim:
+        from vllm_torchtpu.kernels.zero_tim import pallas_ozaki as PO
+
+        qkv_out_compact = PO._mosaic_ftz_bf16_from_f32(
+            qkv_out_compact * PO._mosaic_sw_sigmoid(qkv_out_compact)
+        ).astype(jnp.float32)
+    else:
+        qkv_out_compact = jax.nn.silu(qkv_out_compact)
 
     # Step 2: GDN.
 
@@ -146,9 +153,12 @@ def inner_kernel(
     # load_activation_as_compact and load_activation_as_large leverages vmem ldst.
     # Passing refs into gdn.py breaks strict separation of concerns.
     if cfg.use_recurrent:
-        recurrent_fn = (
-            compute_kda.recurrent_kda if cfg.is_kda else compute_gdn.recurrent_gdn
-        )
+        if cfg.zero_tim and not cfg.is_kda:
+            recurrent_fn = compute_gdn.recurrent_gdn_zero_tim
+        else:
+            recurrent_fn = (
+                compute_kda.recurrent_kda if cfg.is_kda else compute_gdn.recurrent_gdn
+            )
         q_compact, k_compact, v_compact, b_compact, a_compact = (
             vmem_ldst.load_activation_as_compact(
                 qkv_vreg=qkv_out_compact,
@@ -328,6 +338,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "beta_scale",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
+    "zero_tim",
 )
 
 
@@ -373,6 +384,7 @@ def fused_conv1d_gdn(
     # TODO(kyuyeunk): Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
+    zero_tim: bool = False,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -488,9 +500,23 @@ def fused_conv1d_gdn(
             f"state; got conv={conv_dtype} recurrent={recurrent_dtype}."
         )
 
-    qkv = qkv.astype(kernel_act_dtype)
-    b = b.astype(kernel_act_dtype)
-    a = a.astype(kernel_act_dtype)
+    if zero_tim:
+        from vllm_torchtpu.kernels.zero_tim import ozaki_ops as OZ
+
+        def _ftz_to_act(t: jax.Array) -> jax.Array:
+            if t.dtype == jnp.bfloat16:
+                return OZ.ftz_bf16(t).astype(kernel_act_dtype)
+            return OZ.ftz_f32(t.astype(kernel_act_dtype))
+
+        qkv = _ftz_to_act(qkv)
+        b = _ftz_to_act(b)
+        a = _ftz_to_act(a)
+        a_log = _ftz_to_act(a_log)
+        dt_bias = _ftz_to_act(dt_bias)
+    else:
+        qkv = qkv.astype(kernel_act_dtype)
+        b = b.astype(kernel_act_dtype)
+        a = a.astype(kernel_act_dtype)
 
     # Step 1: Validate inputs.
     is_kda = attention_mode == config.AttentionMode.KDA
@@ -644,6 +670,12 @@ def fused_conv1d_gdn(
             # TPU_ENABLE_GDN_DYNAMIC_TILING is off.
             decode_tile_size = 1
 
+    if zero_tim:
+        # Keep unrolled canonical FP32 recurrence compile-fast & VMEM-safe.
+        mixed_tile_size = min(mixed_tile_size, 16)
+        if n_v >= 16:
+            decode_tile_size = min(decode_tile_size, 4)
+
     batch_padding_size = padded_batch_size - batch_size
     num_v_padding_size = aligned_num_v_heads - n_v
     # KDA's gate carries d_k channels per value head, so it pads out to a
@@ -672,9 +704,24 @@ def fused_conv1d_gdn(
     # Step 3: Weights pre-processing.
     # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
     # loading stage.
-    conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
-    if conv_bias is not None:
-        conv_bias = conv_bias.astype(kernel_conv_weight_dtype)
+    if zero_tim:
+        from vllm_torchtpu.kernels.zero_tim import ozaki_ops as OZ
+
+        conv_weight = (
+            OZ.ftz_bf16(conv_weight.swapaxes(0, 2)).astype(kernel_conv_weight_dtype)
+            if conv_weight.dtype == jnp.bfloat16
+            else OZ.ftz_f32(conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype))
+        )
+        if conv_bias is not None:
+            conv_bias = (
+                OZ.ftz_bf16(conv_bias).astype(kernel_conv_weight_dtype)
+                if conv_bias.dtype == jnp.bfloat16
+                else OZ.ftz_f32(conv_bias.astype(kernel_conv_weight_dtype))
+            )
+    else:
+        conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
+        if conv_bias is not None:
+            conv_bias = conv_bias.astype(kernel_conv_weight_dtype)
 
     # Step 4: Wrap inputs for the kernel.
     conv_weights = memory_ref.ConvWeightsRef(weight=conv_weight, bias=conv_bias)
@@ -722,6 +769,7 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            zero_tim=zero_tim,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer

@@ -131,11 +131,14 @@ def ozaki_bitkey_router_topk_jax(
     *,
     renormalize: bool = False,
     scoring_func: str = "softmax",
+    e_score_correction_bias: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Exact power-of-2 binary-tree softmax + signed-int32 bit-key stable top-k.
 
     Matches P19/P61 `bitkey_router_topk64_jax` bit-for-bit on E=64 (OLMoE) and
-    generalizes cleanly to any E (e.g. E=128 for Qwen3-30B-A3B). Lowest expert
+    generalizes cleanly to any E (e.g. E=128 Qwen3-30B-A3B, E=256 Qwen3.5-35B-A3B),
+    with optional biased routing (`e_score_correction_bias` added to selection
+    scores while `topk_weights` are gathered from unbiased `probs`). Lowest expert
     ID deterministically wins ties.
 
     Returns:
@@ -166,7 +169,15 @@ def ozaki_bitkey_router_topk_jax(
             "expected 'softmax' or 'sigmoid'."
         )
 
-    safe_p = jnp.where(jnp.isnan(probs), jnp.float32(-jnp.inf), probs)
+    if e_score_correction_bias is not None:
+        bias_f = OZ.ftz_f32(e_score_correction_bias.astype(jnp.float32))
+        scores_for_choice = OZ.ftz_f32(probs + bias_f[None, :])
+    else:
+        scores_for_choice = probs
+
+    safe_p = jnp.where(
+        jnp.isnan(scores_for_choice), jnp.float32(-jnp.inf), scores_for_choice
+    )
     bits = lax.bitcast_convert_type(safe_p, jnp.int32)
     cur_keys = jnp.where(
         bits < jnp.int32(0), jnp.bitwise_xor(bits, jnp.int32(0x7FFFFFFF)), bits
@@ -286,6 +297,7 @@ def pallas_oz_gmm(
     mo: int,
     tm: int | None = None,
     out_bf16: bool = False,
+    bias_en: jax.Array | None = None,
 ) -> jax.Array:
     """Fused Mosaic Pallas Grouped Ozaki int8 GEMM (zero int32 HBM, bk <= 1024).
 
@@ -295,29 +307,53 @@ def pallas_oz_gmm(
         w_sl_ekn: Tuple of `sw` expert weight int8 slices `[E, K, N]`.
         peb_en: Weight scale `[E, N]` float32.
         group_sizes: `[E]` int32 token counts per expert (`sum <= M_orig`).
+        bias_en: Optional per-expert FP32/BF16 output bias `[E, N]`.
     """
-    m_orig, k = a_sl[0].shape
-    e_cnt, kw, n = w_sl_ekn[0].shape
-    assert kw == k and group_sizes.shape == (e_cnt,)
-    tk = PO._pick_bk(k)
-    tn = PO._pick_bn(n)
+    m_orig, k_orig = a_sl[0].shape
+    e_cnt, kw, n_orig = w_sl_ekn[0].shape
+    assert kw == k_orig and group_sizes.shape == (e_cnt,)
+    k_pad = ((k_orig + 127) // 128) * 128
+    n_pad = ((n_orig + 127) // 128) * 128
+    tk = PO._pick_bk(k_pad)
+    tn = PO._pick_bn(n_pad)
     tm_val = _pick_gmm_tm(m_orig) if tm is None else tm
 
     # Guard tiles_m >= 2 so make_group_metadata's histogram is always valid.
     m_min = max(m_orig, 2 * tm_val)
     m_pad_tot = ((m_min + tm_val - 1) // tm_val) * tm_val
     pad_m = m_pad_tot - m_orig
+    pad_k = k_pad - k_orig
+    pad_n = n_pad - n_orig
 
     pea_m128 = jnp.broadcast_to(pea_1d[:, None], (m_orig, 128))
-    if pad_m > 0:
-        a_sl_pad = tuple(jnp.pad(s, ((0, pad_m), (0, 0))) for s in a_sl[:sa])
-        pea_m128 = jnp.pad(pea_m128, ((0, pad_m), (0, 0)), constant_values=1.0)
+    if pad_m > 0 or pad_k > 0:
+        a_sl_pad = tuple(
+            jnp.pad(s, ((0, pad_m), (0, pad_k))) for s in a_sl[:sa]
+        )
     else:
         a_sl_pad = a_sl[:sa]
+    if pad_m > 0:
+        pea_m128 = jnp.pad(pea_m128, ((0, pad_m), (0, 0)), constant_values=1.0)
 
-    peb_e8n = jnp.broadcast_to(peb_en[:, None, :], (e_cnt, 8, n))
-    tiles_k = k // tk
-    tiles_n = n // tn
+    if pad_k > 0 or pad_n > 0:
+        w_sl_pad = tuple(
+            jnp.pad(w, ((0, 0), (0, pad_k), (0, pad_n))) for w in w_sl_ekn[:sw]
+        )
+    else:
+        w_sl_pad = w_sl_ekn[:sw]
+    peb_pad = jnp.pad(peb_en, ((0, 0), (0, pad_n))) if pad_n > 0 else peb_en
+    peb_e8n = jnp.broadcast_to(peb_pad[:, None, :], (e_cnt, 8, n_pad))
+
+    has_bias = bias_en is not None
+    if has_bias:
+        b_f = OZ.ftz_f32(bias_en.astype(jnp.float32))
+        b_pad = jnp.pad(b_f, ((0, 0), (0, pad_n))) if pad_n > 0 else b_f
+        bias_e8n = jnp.broadcast_to(b_pad[:, None, :], (e_cnt, 8, n_pad))
+    else:
+        bias_e8n = None
+
+    tiles_k = k_pad // tk
+    tiles_n = n_pad // tn
     group_metadata, num_active_tiles = make_group_metadata(
         group_sizes, m_pad_tot, tm_val
     )
@@ -335,6 +371,9 @@ def pallas_oz_gmm(
             idx += sw
             peb_ref = refs[idx]
             idx += 1
+            bias_ref = refs[idx] if has_bias else None
+            if has_bias:
+                idx += 1
             o_ref = refs[idx]
             idx += 1
             g_scs = refs[idx : idx + mo + 1]
@@ -372,6 +411,8 @@ def pallas_oz_gmm(
                 y = PO._mosaic_ftz_f32(
                     PO._mosaic_ftz_f32(acc * pea_ref[:, 0:1]) * peb_ref[0:1, :]
                 )
+                if bias_ref is not None:
+                    y = PO._mosaic_ftz_f32(y + bias_ref[0:1, :])
                 if out_bf16:
                     y = PO._mosaic_ftz_f32(
                         y.astype(jnp.bfloat16).astype(jnp.float32)
@@ -425,10 +466,20 @@ def pallas_oz_gmm(
             + [pl.BlockSpec((None, tk, tn), w_idx) for _ in range(sw)]
             + [pl.BlockSpec((None, 8, tn), peb_idx)]
         )
+        call_args = [
+            group_metadata,
+            *(lax.optimization_barrier(s) for s in a_sl_pad),
+            lax.optimization_barrier(pea_m128),
+            *w_sl_pad,
+            peb_e8n,
+        ]
+        if has_bias:
+            in_specs.append(pl.BlockSpec((None, 8, tn), peb_idx))
+            call_args.append(bias_e8n)
         scratch_shapes = [pltpu.VMEM((tm_val, tn), jnp.int32) for _ in range(mo + 1)]
         return pl.pallas_call(
             kernel,
-            out_shape=jax.ShapeDtypeStruct((m_pad_tot, n), out_dtype),
+            out_shape=jax.ShapeDtypeStruct((m_pad_tot, n_pad), out_dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
                 in_specs=in_specs,
@@ -440,21 +491,15 @@ def pallas_oz_gmm(
                 dimension_semantics=("parallel", "arbitrary", "arbitrary"),
                 vmem_limit_bytes=VMEM_LIMIT_BYTES,
             ),
-        )(
-            group_metadata,
-            *(lax.optimization_barrier(s) for s in a_sl_pad),
-            lax.optimization_barrier(pea_m128),
-            *w_sl_ekn[:sw],
-            peb_e8n,
-        )
+        )(*call_args)
 
     out = lax.cond(
         num_active_tiles > 0,
         _run_pallas,
-        lambda _: jnp.zeros((m_pad_tot, n), dtype=out_dtype),
+        lambda _: jnp.zeros((m_pad_tot, n_pad), dtype=out_dtype),
         None,
     )
-    return out[:m_orig] if pad_m > 0 else out
+    return out[:m_orig, :n_orig] if (pad_m > 0 or pad_n > 0) else out
 
 
 def pallas_oz_gmm_row_raw(
@@ -473,24 +518,36 @@ def pallas_oz_gmm_row_raw(
     partials are summed exactly via `AllReduce(SUM, int32)` before the FP32
     epilogue.
     """
-    m_orig, k = a_sl[0].shape
-    e_cnt, kw, n = w_sl_ekn[0].shape
-    assert kw == k and group_sizes.shape == (e_cnt,)
-    tk = PO._pick_bk(k)
-    tn = PO._pick_bn(n)
+    m_orig, k_orig = a_sl[0].shape
+    e_cnt, kw, n_orig = w_sl_ekn[0].shape
+    assert kw == k_orig and group_sizes.shape == (e_cnt,)
+    k_pad = ((k_orig + 127) // 128) * 128
+    n_pad = ((n_orig + 127) // 128) * 128
+    tk = PO._pick_bk(k_pad)
+    tn = PO._pick_bn(n_pad)
     tm_val = _pick_gmm_tm(m_orig) if tm is None else tm
 
     m_min = max(m_orig, 2 * tm_val)
     m_pad_tot = ((m_min + tm_val - 1) // tm_val) * tm_val
     pad_m = m_pad_tot - m_orig
+    pad_k = k_pad - k_orig
+    pad_n = n_pad - n_orig
 
-    if pad_m > 0:
-        a_sl_pad = tuple(jnp.pad(s, ((0, pad_m), (0, 0))) for s in a_sl[:sa])
+    if pad_m > 0 or pad_k > 0:
+        a_sl_pad = tuple(
+            jnp.pad(s, ((0, pad_m), (0, pad_k))) for s in a_sl[:sa]
+        )
     else:
         a_sl_pad = a_sl[:sa]
+    if pad_k > 0 or pad_n > 0:
+        w_sl_pad = tuple(
+            jnp.pad(w, ((0, 0), (0, pad_k), (0, pad_n))) for w in w_sl_ekn[:sw]
+        )
+    else:
+        w_sl_pad = w_sl_ekn[:sw]
 
-    tiles_k = k // tk
-    tiles_n = n // tn
+    tiles_k = k_pad // tk
+    tiles_n = n_pad // tn
     n_terms = mo + 1
     group_metadata, num_active_tiles = make_group_metadata(
         group_sizes, m_pad_tot, tm_val
@@ -567,7 +624,7 @@ def pallas_oz_gmm_row_raw(
         ]
         out_specs = [pl.BlockSpec((tm_val, tn), o_idx) for _ in range(n_terms)]
         out_shapes = [
-            jax.ShapeDtypeStruct((m_pad_tot, n), jnp.int32)
+            jax.ShapeDtypeStruct((m_pad_tot, n_pad), jnp.int32)
             for _ in range(n_terms)
         ]
         scratch_shapes = [
@@ -590,17 +647,17 @@ def pallas_oz_gmm_row_raw(
         )(
             group_metadata,
             *(lax.optimization_barrier(s) for s in a_sl_pad),
-            *w_sl_ekn[:sw],
+            *w_sl_pad,
         )
         return jnp.stack(outs, axis=0)
 
     g_cat = lax.cond(
         num_active_tiles > 0,
         _run_pallas,
-        lambda _: jnp.zeros((n_terms, m_pad_tot, n), dtype=jnp.int32),
+        lambda _: jnp.zeros((n_terms, m_pad_tot, n_pad), dtype=jnp.int32),
         None,
     )
-    return g_cat[:, :m_orig, :] if pad_m > 0 else g_cat
+    return g_cat[:, :m_orig, :n_orig] if (pad_m > 0 or pad_n > 0) else g_cat
 
 
 # ==================== Pure-JAX Reference (CPU / XLA Fallback) ================
@@ -672,6 +729,7 @@ def oz_gmm_epilogue_f32(
     sorted_eids: jax.Array,
     *,
     out_bf16: bool = False,
+    bias_en: jax.Array | None = None,
 ) -> jax.Array:
     """Canonical FP32 epilogue for grouped Ozaki raw int32 partials."""
     n_terms = g_cat.shape[0]
@@ -684,6 +742,9 @@ def oz_gmm_epilogue_f32(
     pea = OZ.pow2_f32(eh - jnp.int32(7))[:, None]
     pew = pew_en[sorted_eids]
     y = OZ.ftz_f32(OZ.ftz_f32(acc * pea) * pew)
+    if bias_en is not None:
+        b = OZ.ftz_f32(bias_en.astype(jnp.float32))[sorted_eids]
+        y = OZ.ftz_f32(y + b)
     return OZ.ftz_bf16(y.astype(jnp.bfloat16)) if out_bf16 else y
 
 
@@ -699,13 +760,14 @@ def oz_ragged_dot_gmm_ref(
     sw: int,
     mo: int,
     out_bf16: bool = False,
+    bias_en: jax.Array | None = None,
 ) -> jax.Array:
     """Pure-JAX Ironwood-exact Ozaki GMM reference (0-ULP == pallas_oz_gmm)."""
     g_cat = oz_ragged_dot_row_raw_ref(
         a_sl, w_sl_ekn, group_sizes, sa=sa, sw=sw, mo=mo
     )
     return oz_gmm_epilogue_f32(
-        g_cat, ea, pew_en, sorted_eids, out_bf16=out_bf16
+        g_cat, ea, pew_en, sorted_eids, out_bf16=out_bf16, bias_en=bias_en
     )
 
 
@@ -753,6 +815,8 @@ def ozaki_moe_forward_tp1(
     lin_cfg: tuple[int, int, int],
     down_cfg: tuple[int, int, int],
     use_pallas: bool = True,
+    w13_bias: jax.Array | None = None,
+    w2_bias: jax.Array | None = None,
 ) -> jax.Array:
     """Fused TP=1 non-EP Zero-TIM MoE forward returning `[M, H]` float32."""
     m = x_bf16.shape[0]
@@ -785,6 +849,7 @@ def ozaki_moe_forward_tp1(
             sw=sw_lin,
             mo=mo_lin,
             out_bf16=True,
+            bias_en=w13_bias,
         )
     else:
         gu_sorted = oz_ragged_dot_gmm_ref(
@@ -798,6 +863,7 @@ def ozaki_moe_forward_tp1(
             sw=sw_lin,
             mo=mo_lin,
             out_bf16=True,
+            bias_en=w13_bias,
         )
 
     act_sorted = OZ.silu_mul_sw(gu_sorted)
@@ -817,6 +883,7 @@ def ozaki_moe_forward_tp1(
             sw=sw_dn,
             mo=mo_dn,
             out_bf16=False,
+            bias_en=w2_bias,
         )
     else:
         ye_sorted = oz_ragged_dot_gmm_ref(
@@ -830,6 +897,7 @@ def ozaki_moe_forward_tp1(
             sw=sw_dn,
             mo=mo_dn,
             out_bf16=False,
+            bias_en=w2_bias,
         )
 
     ye_slots = (
@@ -849,6 +917,7 @@ def ozaki_moe_w13_act_tp(
     *,
     lin_cfg: tuple[int, int, int],
     use_pallas: bool = True,
+    w13_bias: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """TP > 1 stage 1: w13 GMM + SwiGLU + local row amax for w2 AllReduce(MAX)."""
     topk = topk_ids_i32.shape[1]
@@ -879,6 +948,7 @@ def ozaki_moe_w13_act_tp(
             sw=sw_lin,
             mo=mo_lin,
             out_bf16=True,
+            bias_en=w13_bias,
         )
     else:
         gu_sorted = oz_ragged_dot_gmm_ref(
@@ -892,6 +962,7 @@ def ozaki_moe_w13_act_tp(
             sw=sw_lin,
             mo=mo_lin,
             out_bf16=True,
+            bias_en=w13_bias,
         )
 
     act_sorted = OZ.silu_mul_sw(gu_sorted)
@@ -945,11 +1016,18 @@ def ozaki_moe_epilogue_combine_tp(
     sorted_e: jax.Array,
     order: jax.Array,
     topk_weights_f32: jax.Array,
+    *,
+    w2_bias: jax.Array | None = None,
 ) -> jax.Array:
     """TP > 1 stage 3: exact FP32 epilogue on summed int32 partials + combine."""
     m, topk = topk_weights_f32.shape
     ye_sorted = oz_gmm_epilogue_f32(
-        g_cat_global, eh_dn, w2_pew_en, sorted_e, out_bf16=False
+        g_cat_global,
+        eh_dn,
+        w2_pew_en,
+        sorted_e,
+        out_bf16=False,
+        bias_en=w2_bias,
     )
     ye_slots = (
         jnp.empty_like(ye_sorted)
@@ -972,6 +1050,8 @@ def ozaki_moe_forward_ep_local(
     lin_cfg: tuple[int, int, int],
     down_cfg: tuple[int, int, int],
     use_pallas: bool = True,
+    w13_bias: jax.Array | None = None,
+    w2_bias: jax.Array | None = None,
 ) -> jax.Array:
     """EP stage 1: compute local experts only -> bitcast int32 `[M, topk, H]`.
 
@@ -1019,6 +1099,7 @@ def ozaki_moe_forward_ep_local(
             sw=sw_lin,
             mo=mo_lin,
             out_bf16=True,
+            bias_en=w13_bias,
         )
     else:
         gu_sorted = oz_ragged_dot_gmm_ref(
@@ -1032,6 +1113,7 @@ def ozaki_moe_forward_ep_local(
             sw=sw_lin,
             mo=mo_lin,
             out_bf16=True,
+            bias_en=w13_bias,
         )
 
     act_sorted = OZ.silu_mul_sw(gu_sorted)
@@ -1051,6 +1133,7 @@ def ozaki_moe_forward_ep_local(
             sw=sw_dn,
             mo=mo_dn,
             out_bf16=False,
+            bias_en=w2_bias,
         )
     else:
         ye_sorted = oz_ragged_dot_gmm_ref(
@@ -1064,6 +1147,7 @@ def ozaki_moe_forward_ep_local(
             sw=sw_dn,
             mo=mo_dn,
             out_bf16=False,
+            bias_en=w2_bias,
         )
 
     valid_row = jnp.arange(m * topk, dtype=jnp.int32) < n_local
@@ -1080,9 +1164,1194 @@ def ozaki_moe_forward_ep_local(
     return jnp.where(local_mask_3d, ye_i32, jnp.int32(0))
 
 
+def ozaki_moe_w13_act_ep_tp(
+    x_bf16: jax.Array,
+    topk_ids_i32: jax.Array,
+    experts_start_i32: jax.Array,
+    w13_sl: tuple[jax.Array, ...],
+    w13_pew: jax.Array,
+    *,
+    lin_cfg: tuple[int, int, int],
+    use_pallas: bool = True,
+    w13_bias: jax.Array | None = None,
+) -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+]:
+    """2D mixed TP_moe x EP stage 1: local experts w13 + SwiGLU + local amax.
+
+    Caller AllReduces `mx_act_loc` with MAX over `moe_tp_group`, then runs
+    `ozaki_moe_w2_raw_tp` -> `AllReduce(SUM, int32)` over `moe_tp_group` ->
+    `ozaki_moe_epilogue_ep_tp` -> `AllReduce(SUM, int32)` over `ep_group` ->
+    `ozaki_moe_ep_combine_f32`. Guarantees 0-ULP == TP=1, EP=1.
+    """
+    topk = topk_ids_i32.shape[1]
+    e_loc = w13_sl[0].shape[0]
+    sa_lin, sw_lin, mo_lin = lin_cfg
+
+    flat_e = topk_ids_i32.reshape(-1)
+    local_e = flat_e - experts_start_i32
+    is_local = (local_e >= jnp.int32(0)) & (local_e < jnp.int32(e_loc))
+    bucket_e = jnp.where(is_local, local_e, jnp.int32(e_loc))
+    order = jnp.argsort(bucket_e, stable=True).astype(jnp.int32)
+    sorted_bucket = bucket_e[order]
+    counts = jnp.bincount(sorted_bucket, length=e_loc + 1).astype(jnp.int32)
+    group_sizes = counts[:e_loc]
+    n_local = jnp.sum(group_sizes).astype(jnp.int32)
+    sorted_local_e = jnp.minimum(sorted_bucket, jnp.int32(e_loc - 1))
+    tok_idx = (order // jnp.int32(topk)).astype(jnp.int32)
+
+    a_h, eh = _oz_slice_last_var(
+        OZ.ftz_bf16(x_bf16).astype(jnp.float32), sa_lin
+    )
+    a_gu_sorted = tuple(a_h[r][tok_idx] for r in range(sa_lin))
+    eh_gu_sorted = eh[tok_idx]
+
+    if use_pallas:
+        pea_gu = OZ.pow2_f32(eh_gu_sorted - jnp.int32(7))
+        gu_sorted = pallas_oz_gmm(
+            a_gu_sorted,
+            pea_gu,
+            w13_sl,
+            w13_pew,
+            group_sizes,
+            sa=sa_lin,
+            sw=sw_lin,
+            mo=mo_lin,
+            out_bf16=True,
+            bias_en=w13_bias,
+        )
+    else:
+        gu_sorted = oz_ragged_dot_gmm_ref(
+            a_gu_sorted,
+            eh_gu_sorted,
+            w13_sl,
+            w13_pew,
+            sorted_local_e,
+            group_sizes,
+            sa=sa_lin,
+            sw=sw_lin,
+            mo=mo_lin,
+            out_bf16=True,
+            bias_en=w13_bias,
+        )
+
+    act_sorted = OZ.silu_mul_sw(gu_sorted)
+    valid_row = jnp.arange(flat_e.shape[0], dtype=jnp.int32) < n_local
+    act_sorted = jnp.where(
+        valid_row[:, None], act_sorted, jnp.zeros_like(act_sorted)
+    )
+    mx_act_loc = jnp.max(
+        jnp.abs(OZ.ftz_bf16(act_sorted).astype(jnp.float32)), axis=-1
+    )
+    return (
+        act_sorted,
+        mx_act_loc,
+        order,
+        sorted_local_e,
+        group_sizes,
+        n_local,
+        is_local.astype(jnp.int32),
+    )
+
+
+def ozaki_moe_epilogue_ep_tp(
+    g_cat_tp_global: jax.Array,
+    eh_dn: jax.Array,
+    w2_pew_en: jax.Array,
+    sorted_local_e: jax.Array,
+    order: jax.Array,
+    n_local: jax.Array,
+    is_local_i32: jax.Array,
+    *,
+    num_tokens: int,
+    topk: int,
+    w2_bias: jax.Array | None = None,
+) -> jax.Array:
+    """2D mixed TP_moe x EP stage 3: FP32 epilogue -> disjoint bitcast int32 [M, K, H]."""
+    h_dim = g_cat_tp_global.shape[2]
+    ye_sorted = oz_gmm_epilogue_f32(
+        g_cat_tp_global,
+        eh_dn,
+        w2_pew_en,
+        sorted_local_e,
+        out_bf16=False,
+        bias_en=w2_bias,
+    )
+    valid_row = jnp.arange(num_tokens * topk, dtype=jnp.int32) < n_local
+    ye_sorted = jnp.where(
+        valid_row[:, None], OZ.ftz_f32(ye_sorted), jnp.float32(0.0)
+    )
+    ye_slots = (
+        jnp.zeros((num_tokens * topk, h_dim), dtype=jnp.float32)
+        .at[order]
+        .set(ye_sorted)
+        .reshape(num_tokens, topk, h_dim)
+    )
+    local_mask_3d = is_local_i32.reshape(num_tokens, topk, 1) != jnp.int32(0)
+    ye_i32 = lax.bitcast_convert_type(OZ.ftz_f32(ye_slots), jnp.int32)
+    return jnp.where(local_mask_3d, ye_i32, jnp.int32(0))
+
+
 def ozaki_moe_ep_combine_f32(
     ye_slots_i32: jax.Array, topk_weights_f32: jax.Array
 ) -> jax.Array:
     """EP stage 2: bitcast summed int32 disjoint slots -> float32 + tree combine."""
     ye_slots_f32 = lax.bitcast_convert_type(ye_slots_i32, jnp.float32)
     return canon_moe_combine_f32(ye_slots_f32, topk_weights_f32)
+
+
+# =============================================================================
+# P87 Hybrid Zero-TIM 2.0: CertiSum MXFP4 routed experts (pure JAX + Pallas)
+# =============================================================================
+#
+# Contract (P87 [A-P87], 0-ULP B200 <-> v7x):
+#   1. Live bit-exact IEEE-754 int32 BF16 -> OCP MXFP4 (E2M1 + E8M0 block-32)
+#      quantization of activations and weights (optional butterfly FWHT32 with
+#      the 2^-5 scale folded into E8M0: -2 on A, -3 on W).
+#   2. Exact O(R + N) CertiSum `B_row` row certificate. A certified row's
+#      dot product is computed exactly by any FP32-accumulating BF16 MXU, so
+#      the fast path is order-, tiling-, TP- and EP-invariant.
+#   3. Uncertified rows use a canonical Ozaki (3, 3, 2) GEMM on the decoded FP32
+#      operands, computed on device under `lax.cond` (no host sync).
+#
+# TP invariance: block-level activation descriptors are all-gathered and
+# per-expert weight descriptors are reduced (MAX) across `moe_tp` at load, so
+# the certificate is always evaluated on the full K and N exactly as at TP=1.
+# The fallback runs on raw int32 Ozaki partials with full-K amax, which can be
+# summed exactly with int32 AllReduce(SUM).
+
+MXFP4_BLOCK = 32
+MXFP4_K_ALIGN = 256
+MXFP4_N_ALIGN = 128
+CERTISUM_T_THRESH = 16600000.0
+MXFP4_FB_CFG = (3, 3, 2)
+MXFP4_FB_EXPERT_CHUNK = 4
+# Packed padding scale (E8M0 127 == 2^0) for zero code blocks.
+_MXFP4_PAD_SCALE_U8 = 127
+_E2M1_HI_POS = (0, 1, 2, 3, 4, 6, 8, 12)
+_E2M1_VAL_POS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def fwht32_unnorm_jax(x: jax.Array) -> jax.Array:
+    """Exact 5-stage butterfly unnormalized FWHT over 32-blocks of the last dim."""
+    orig = x.shape
+    v = OZ.ftz_f32(x.astype(jnp.float32)).reshape(-1, 32)
+    for stage in range(5):
+        step = 1 << stage
+        v = v.reshape(-1, 16 // step, 2, step)
+        a = v[:, :, 0, :]
+        b = v[:, :, 1, :]
+        v = jnp.stack([a + b, a - b], axis=2).reshape(-1, 32)
+    return OZ.ftz_f32(v.reshape(orig))
+
+
+def mxfp4_quantize_blocks_jax(
+    x_bf16: jax.Array,
+    *,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    exp_shift: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Bit-exact live BF16 -> MXFP4 on `[R, K]` (K % 32 == 0).
+
+    Returns:
+        codes `[R, K]` uint8 (sign | E2M1 magnitude index), scale_u8 `[R, K//32]`,
+        decoded_f32 `[R, K]`, decoded_bf16 `[R, K]`, and block descriptors
+        `[4, R, K//32]` int32 = (l1_hi, max_hi, e_eff, block_nz).
+    """
+    xf = OZ.ftz_bf16(x_bf16.astype(jnp.bfloat16)).astype(jnp.float32)
+    if use_fwht32:
+        xf = fwht32_unnorm_jax(xf)
+    r, k = xf.shape
+    assert k % MXFP4_BLOCK == 0, f"MXFP4 requires K % 32 == 0, got K={k}"
+    nb = k // MXFP4_BLOCK
+    xb = xf.reshape(r, nb, MXFP4_BLOCK)
+    amax = jnp.max(jnp.abs(xb), axis=-1)
+    bits = lax.bitcast_convert_type(amax, jnp.int32)
+    nz = bits > jnp.int32(0)
+    exp_raw = jnp.bitwise_and(jnp.right_shift(bits, jnp.int32(23)), jnp.int32(0xFF))
+    mant = jnp.bitwise_and(bits, jnp.int32(0x7FFFFF))
+    e_max = exp_raw - jnp.int32(127)
+    if scale_mode == "ocp_v1":
+        e_scale = e_max - jnp.int32(2)
+    elif scale_mode == "noclip":
+        e_scale = (
+            e_max - jnp.int32(2) + (mant > jnp.int32(0x400000)).astype(jnp.int32)
+        )
+    else:
+        raise ValueError(f"Unknown MXFP4 scale_mode={scale_mode!r}")
+    e_scale_c = jnp.clip(e_scale, jnp.int32(-126), jnp.int32(126))
+    inv_scale = jnp.where(nz, OZ.pow2_f32(-e_scale_c), jnp.zeros_like(amax))
+    s = xb * inv_scale[:, :, None]
+
+    ax = jnp.abs(s)
+    neg = s < jnp.float32(0.0)
+    mag = jnp.zeros(ax.shape, dtype=jnp.int32)
+    mag = jnp.where(ax > jnp.float32(0.25), jnp.int32(1), mag)
+    mag = jnp.where(ax >= jnp.float32(0.75), jnp.int32(2), mag)
+    mag = jnp.where(ax > jnp.float32(1.25), jnp.int32(3), mag)
+    mag = jnp.where(ax >= jnp.float32(1.75), jnp.int32(4), mag)
+    mag = jnp.where(ax > jnp.float32(2.50), jnp.int32(5), mag)
+    mag = jnp.where(ax >= jnp.float32(3.50), jnp.int32(6), mag)
+    mag = jnp.where(ax > jnp.float32(5.00), jnp.int32(7), mag)
+    sign_bit = jnp.where(neg & (mag > jnp.int32(0)), jnp.int32(8), jnp.int32(0))
+    codes = (sign_bit | mag).astype(jnp.uint8).reshape(r, k)
+
+    hi_tab = jnp.asarray(_E2M1_HI_POS, dtype=jnp.int32)
+    val_tab = jnp.asarray(_E2M1_VAL_POS, dtype=jnp.float32)
+    mag_hi = hi_tab[mag]
+    q_mag = val_tab[mag]
+    q_vals = jnp.where(neg & (mag > jnp.int32(0)), -q_mag, q_mag)
+
+    e_eff = jnp.clip(
+        e_scale_c + jnp.int32(exp_shift), jnp.int32(-126), jnp.int32(126)
+    )
+    block_nz = jnp.any(mag_hi > jnp.int32(0), axis=-1)
+    scale_u8 = jnp.where(
+        block_nz, e_eff + jnp.int32(127), jnp.int32(_MXFP4_PAD_SCALE_U8)
+    ).astype(jnp.uint8)
+    scale_f32 = jnp.where(block_nz, OZ.pow2_f32(e_eff), jnp.zeros_like(amax))
+    decoded_f32 = (q_vals * scale_f32[:, :, None]).reshape(r, k)
+    decoded_bf16 = decoded_f32.astype(jnp.bfloat16)
+
+    l1_hi = jnp.sum(mag_hi, axis=-1).astype(jnp.int32)
+    max_hi = jnp.max(mag_hi, axis=-1).astype(jnp.int32)
+    blk = jnp.stack(
+        [l1_hi, max_hi, e_eff.astype(jnp.int32), block_nz.astype(jnp.int32)],
+        axis=0,
+    )
+    return codes, scale_u8, decoded_f32, decoded_bf16, blk
+
+
+def mxfp4_row_desc_jax(
+    blk: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Exact CertiSum row descriptors from block descriptors `[4, ..., nb]`.
+
+    Returns (row_e_min, row_has_nz, row_span_fail, row_S, row_M), each `[...]`.
+    """
+    l1_hi, max_hi, e_eff, block_nz_i = blk[0], blk[1], blk[2], blk[3]
+    block_nz = block_nz_i != jnp.int32(0)
+    nb = l1_hi.shape[-1]
+    e_for_min = jnp.where(block_nz, e_eff, jnp.int32(1000))
+    row_e_min = jnp.min(e_for_min, axis=-1)
+    row_has_nz = jnp.any(block_nz, axis=-1)
+    row_e_min_safe = jnp.where(row_has_nz, row_e_min, jnp.int32(0))
+    shift = jnp.where(
+        block_nz,
+        jnp.clip(e_eff - row_e_min_safe[..., None], 0, 60),
+        jnp.int32(0),
+    )
+    row_span_fail = jnp.any(shift >= jnp.int32(24), axis=-1)
+    shift_c = jnp.clip(shift, 0, 23)
+    nb_levels = (nb - 1).bit_length()
+    nb_pad = 1 << nb_levels
+    zero = jnp.zeros(l1_hi.shape, dtype=jnp.float32)
+    s_terms = jnp.where(
+        block_nz, l1_hi.astype(jnp.float32) * OZ.pow2_f32(shift_c), zero
+    )
+    if nb_pad != nb:
+        pad_cfg = [(0, 0)] * (s_terms.ndim - 1) + [(0, nb_pad - nb)]
+        s_terms = jnp.pad(s_terms, pad_cfg)
+    row_s = OZ.tree_sum_pow2(s_terms, nb_levels)[..., 0]
+    m_terms = jnp.where(
+        block_nz, max_hi.astype(jnp.float32) * OZ.pow2_f32(shift_c), zero
+    )
+    row_m = jnp.max(m_terms, axis=-1)
+    return row_e_min_safe, row_has_nz, row_span_fail, row_s, row_m
+
+
+def certisum_expert_desc_jax(blk_w_enb: jax.Array) -> jax.Array:
+    """Per-expert weight certificate aggregate `[4, E]` float32.
+
+    Rows = (span_fail, -min_e, max_M, max_S); every field reduces with MAX, so a
+    single AllReduce(MAX) over `moe_tp` yields the global (TP=1) descriptor for
+    column-parallel shards.
+    """
+    e_min, has_nz, span_fail, row_s, row_m = mxfp4_row_desc_jax(blk_w_enb)
+    b_span_fail = jnp.any(span_fail & has_nz, axis=-1)
+    b_min_e = jnp.min(jnp.where(has_nz, e_min, jnp.int32(1000)), axis=-1)
+    return jnp.stack(
+        [
+            b_span_fail.astype(jnp.float32),
+            (-b_min_e).astype(jnp.float32),
+            jnp.max(row_m, axis=-1),
+            jnp.max(row_s, axis=-1),
+        ],
+        axis=0,
+    )
+
+
+def certisum_row_pass_jax(
+    a_blk: jax.Array, exp_desc: jax.Array, sorted_eids: jax.Array
+) -> jax.Array:
+    """CertiSum `B_row` mask `[R]` bool for sorted rows vs. their experts."""
+    a_e_min, a_any, a_span_fail, a_s, a_m = mxfp4_row_desc_jax(a_blk)
+    d = exp_desc[:, sorted_eids]
+    b_span_fail = d[0] > jnp.float32(0.0)
+    b_min_e = (-d[1]).astype(jnp.int32)
+    b_max_m = d[2]
+    b_max_s = d[3]
+    t_row = jnp.minimum(a_s * b_max_m, a_m * b_max_s)
+    e_min_row = a_e_min + b_min_e - jnp.int32(2)
+    return (~a_any) | (
+        (~a_span_fail)
+        & (~b_span_fail)
+        & (e_min_row >= jnp.int32(-126))
+        & (t_row < jnp.float32(CERTISUM_T_THRESH))
+    )
+
+
+def _round_up(v: int, m: int) -> int:
+    return ((v + m - 1) // m) * m
+
+
+def pack_mxfp4_u32_ekn_jax(
+    codes_enk: jax.Array, scale_u8_enb: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Pack `[E, N, K]` codes + `[E, N, K//32]` scales into Var B HBM layout.
+
+    Returns wp `[E, K_pad//8, N_pad]` uint32 (8 nibbles per word along K) and
+    ws `[E, K_pad//32, N_pad]` uint32, with `K_pad = ceil(K/256)*256` and
+    `N_pad = ceil(N/128)*128` (zero codes, scale 2^0 padding).
+    """
+    e_cnt, n_dim, k_dim = codes_enk.shape
+    k_pad = _round_up(k_dim, MXFP4_K_ALIGN)
+    n_pad = _round_up(n_dim, MXFP4_N_ALIGN)
+    c = codes_enk.astype(jnp.uint32)
+    sc = scale_u8_enb.astype(jnp.uint32)
+    if k_pad != k_dim or n_pad != n_dim:
+        c = jnp.pad(c, ((0, 0), (0, n_pad - n_dim), (0, k_pad - k_dim)))
+        sc = jnp.pad(
+            sc,
+            ((0, 0), (0, n_pad - n_dim), (0, (k_pad - k_dim) // MXFP4_BLOCK)),
+            constant_values=jnp.uint32(_MXFP4_PAD_SCALE_U8),
+        )
+    c_ekn = jnp.transpose(c, (0, 2, 1))
+    wp = c_ekn[:, 0::8, :]
+    for s_i in range(1, 8):
+        wp = jnp.bitwise_or(
+            wp, jnp.left_shift(c_ekn[:, s_i::8, :], jnp.uint32(4 * s_i))
+        )
+    ws = jnp.transpose(sc, (0, 2, 1))
+    return wp, ws
+
+
+def _mxfp4_decode_nibble_f32(c_u32: jax.Array) -> jax.Array:
+    """Exact E2M1 nibble -> float32 via IEEE-754 bit assembly (P87 contract)."""
+    sign_bit = jnp.left_shift(jnp.bitwise_and(c_u32, jnp.uint32(8)), jnp.uint32(28))
+    e = jnp.bitwise_and(jnp.right_shift(c_u32, jnp.uint32(1)), jnp.uint32(3))
+    m = jnp.bitwise_and(c_u32, jnp.uint32(1))
+    norm_bits = (
+        sign_bit
+        | jnp.left_shift(e + jnp.uint32(126), jnp.uint32(23))
+        | jnp.left_shift(m, jnp.uint32(22))
+    )
+    sub_bits = jnp.where(
+        m != jnp.uint32(0),
+        sign_bit | jnp.left_shift(jnp.uint32(126), jnp.uint32(23)),
+        jnp.uint32(0),
+    )
+    return lax.bitcast_convert_type(
+        jnp.where(e == jnp.uint32(0), sub_bits, norm_bits), jnp.float32
+    )
+
+
+def unpack_mxfp4_u32_ekn_jax(
+    wp: jax.Array, ws: jax.Array, k_dim: int, n_dim: int
+) -> jax.Array:
+    """Inverse of `pack_mxfp4_u32_ekn_jax` -> decoded bf16 `[E, K, N]`."""
+    e_cnt, k8, n_pad = wp.shape
+    k_pad = k8 * 8
+    nibbles = [
+        _mxfp4_decode_nibble_f32(
+            jnp.bitwise_and(jnp.right_shift(wp, jnp.uint32(4 * s)), jnp.uint32(0xF))
+        )
+        for s in range(8)
+    ]
+    w_q = jnp.stack(nibbles, axis=2).reshape(e_cnt, k_pad // 32, 32, n_pad)
+    sc = lax.bitcast_convert_type(jnp.left_shift(ws, jnp.uint32(23)), jnp.float32)
+    w = (w_q * sc[:, :, None, :]).reshape(e_cnt, k_pad, n_pad)
+    return w[:, :k_dim, :n_dim].astype(jnp.bfloat16)
+
+
+def _prepare_mxfp4_expert_chunk_jax(
+    w_ekn: jax.Array,
+    *,
+    scale_mode: str,
+    use_fwht32: bool,
+    packed: bool,
+) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array]:
+    e_cnt, k_dim, n_dim = w_ekn.shape
+    w_enk = jnp.transpose(w_ekn.astype(jnp.bfloat16), (0, 2, 1)).reshape(
+        e_cnt * n_dim, k_dim
+    )
+    codes, scale_u8, dec_f32, dec_bf16, blk = mxfp4_quantize_blocks_jax(
+        w_enk,
+        scale_mode=scale_mode,
+        use_fwht32=use_fwht32,
+        exp_shift=(-3 if use_fwht32 else 0),
+    )
+    nb = k_dim // MXFP4_BLOCK
+    blk_w = jnp.transpose(blk.reshape(4, e_cnt, n_dim, nb), (1, 0, 2, 3))
+    w_fb_mx = jnp.max(
+        jnp.abs(OZ.ftz_f32(dec_f32)), axis=-1
+    ).reshape(e_cnt, n_dim)
+    if packed:
+        wp, ws = pack_mxfp4_u32_ekn_jax(
+            codes.reshape(e_cnt, n_dim, k_dim), scale_u8.reshape(e_cnt, n_dim, nb)
+        )
+        w_main: tuple[jax.Array, ...] = (wp, ws)
+    else:
+        w_main = (
+            jnp.transpose(dec_bf16.reshape(e_cnt, n_dim, k_dim), (0, 2, 1)),
+        )
+    return w_main, blk_w, w_fb_mx
+
+
+def prepare_mxfp4_expert_weights_jax(
+    w_ekn: jax.Array,
+    *,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    packed: bool = False,
+) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array]:
+    """Quantize `[E, K, N]` bf16 expert weights to CertiSum MXFP4.
+
+    Chunks along the expert axis with `lax.scan` when `E > 8` so XLA HLO
+    temporaries stay bounded (< 2 GiB) even at TP=1 (E=256).
+
+    Returns:
+        w_main: `(w_dec_bf16 [E, K, N],)` for Var A or `(wp, ws)` for Var B.
+        blk_w: weight block descriptors `[4, E, N, K//32]` int32.
+        w_fb_mx: `[E, N]` float32 amax over K of decoded weights (Ozaki fallback).
+    """
+    e_cnt, k_dim, n_dim = w_ekn.shape
+    chunk = 8
+    if e_cnt <= chunk:
+        w_main, blk_e, w_fb_mx = _prepare_mxfp4_expert_chunk_jax(
+            w_ekn, scale_mode=scale_mode, use_fwht32=use_fwht32, packed=packed
+        )
+        return w_main, jnp.transpose(blk_e, (1, 0, 2, 3)), w_fb_mx
+
+    n_chunks = (e_cnt + chunk - 1) // chunk
+    e_pad = n_chunks * chunk
+    if e_pad != e_cnt:
+        w_in = jnp.pad(w_ekn, ((0, e_pad - e_cnt), (0, 0), (0, 0)))
+    else:
+        w_in = w_ekn
+    w_chunks = w_in.reshape(n_chunks, chunk, k_dim, n_dim)
+
+    def _scan_body(_, w_c):
+        return None, _prepare_mxfp4_expert_chunk_jax(
+            w_c, scale_mode=scale_mode, use_fwht32=use_fwht32, packed=packed
+        )
+
+    _, (w_main_c, blk_c, fb_c) = lax.scan(_scan_body, None, w_chunks)
+    w_main_out = tuple(
+        t.reshape((e_pad,) + t.shape[2:])[:e_cnt] for t in w_main_c
+    )
+    blk_e = blk_c.reshape((e_pad,) + blk_c.shape[2:])[:e_cnt]
+    blk_w = jnp.transpose(blk_e, (1, 0, 2, 3))
+    w_fb_mx = fb_c.reshape(e_pad, n_dim)[:e_cnt]
+    return w_main_out, blk_w, w_fb_mx
+
+
+def pallas_mxfp4_gmm(
+    a_bf16: jax.Array,
+    wp: jax.Array,
+    ws: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    tm: int | None = None,
+) -> jax.Array:
+    """Grouped Mosaic Pallas 4.25-bit MXFP4 VMEM-unpack GMM (1x BF16 MXU).
+
+    a_bf16 `[R, K_pad]` (decoded MXFP4 activations), wp `[E, K_pad//8, N_pad]`,
+    ws `[E, K_pad//32, N_pad]` -> `[R, N_pad]` float32. Rows outside
+    `sum(group_sizes)` are unspecified; callers mask them.
+    """
+    m_orig, k_pad = a_bf16.shape
+    e_cnt, k8, n_pad = wp.shape
+    assert k8 * 8 == k_pad and k_pad % MXFP4_K_ALIGN == 0
+    assert n_pad % MXFP4_N_ALIGN == 0 and group_sizes.shape == (e_cnt,)
+    bk = MXFP4_K_ALIGN
+    tn = 256 if n_pad % 256 == 0 else 128
+    tm_val = _pick_gmm_tm(m_orig) if tm is None else tm
+    m_min = max(m_orig, 2 * tm_val)
+    m_pad_tot = _round_up(m_min, tm_val)
+    pad_m = m_pad_tot - m_orig
+    a_pad = jnp.pad(a_bf16, ((0, pad_m), (0, 0))) if pad_m > 0 else a_bf16
+    tiles_k = k_pad // bk
+    tiles_n = n_pad // tn
+    group_metadata, num_active_tiles = make_group_metadata(
+        group_sizes, m_pad_tot, tm_val
+    )
+
+    def _run_pallas(_):
+        def kernel(group_metadata_ref, a_ref, wp_ref, ws_ref, o_ref, acc_ref):
+            group_offsets, group_ids, m_tile_ids = group_metadata_ref
+            grid_id = pl.program_id(1)
+            k_i = pl.program_id(2)
+
+            @pl.when(k_i == 0)
+            def _zero_acc():
+                acc_ref[...] = jnp.zeros((tm_val, tn), dtype=jnp.float32)
+
+            wp_tile = wp_ref[...]
+            ws_tile = ws_ref[...]
+            nibbles = [
+                _mxfp4_decode_nibble_f32(
+                    jnp.bitwise_and(
+                        jnp.right_shift(wp_tile, jnp.uint32(4 * s)), jnp.uint32(0xF)
+                    )
+                )
+                for s in range(8)
+            ]
+            w_q = jnp.stack(nibbles, axis=1).reshape(bk // 32, 32, tn)
+            sc = lax.bitcast_convert_type(
+                jnp.left_shift(ws_tile, jnp.uint32(23)), jnp.float32
+            )
+            w_bf16 = (w_q * sc[:, None, :]).reshape(bk, tn).astype(jnp.bfloat16)
+            acc_ref[...] = acc_ref[...] + jnp.dot(
+                a_ref[...], w_bf16, preferred_element_type=jnp.float32
+            )
+
+            @pl.when(k_i == tiles_k - 1)
+            def _store():
+                y = acc_ref[...]
+                group_id = group_ids[grid_id]
+                group_start = group_offsets[group_id]
+                group_end = group_offsets[group_id + 1]
+                m_base = m_tile_ids[grid_id] * tm_val
+                row_idx = lax.broadcasted_iota(jnp.int32, (tm_val, tn), 0) + m_base
+                store_mask = jnp.logical_and(
+                    row_idx >= group_start, row_idx < group_end
+                )
+                prev_grid_id = jnp.where(grid_id > 0, grid_id - 1, jnp.int32(0))
+                first_visit = jnp.logical_or(
+                    grid_id == 0, m_tile_ids[grid_id] != m_tile_ids[prev_grid_id]
+                )
+                prev_out = jnp.where(
+                    first_visit, jnp.zeros((tm_val, tn), jnp.float32), o_ref[...]
+                )
+                o_ref[...] = lax.select(store_mask, y, prev_out)
+
+        def a_idx(n_i, grid_id, k_i, gm):
+            del n_i
+            return gm[2][grid_id], k_i
+
+        def wp_idx(n_i, grid_id, k_i, gm):
+            return gm[1][grid_id], k_i, n_i
+
+        def o_idx(n_i, grid_id, k_i, gm):
+            del k_i
+            return gm[2][grid_id], n_i
+
+        return pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((m_pad_tot, n_pad), jnp.float32),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                in_specs=[
+                    pl.BlockSpec((tm_val, bk), a_idx),
+                    pl.BlockSpec((None, bk // 8, tn), wp_idx),
+                    pl.BlockSpec((None, bk // 32, tn), wp_idx),
+                ],
+                out_specs=pl.BlockSpec((tm_val, tn), o_idx),
+                grid=(tiles_n, num_active_tiles, tiles_k),
+                scratch_shapes=[pltpu.VMEM((tm_val, tn), jnp.float32)],
+            ),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "arbitrary", "arbitrary"),
+                vmem_limit_bytes=VMEM_LIMIT_BYTES,
+            ),
+        )(group_metadata, a_pad, wp, ws)
+
+    out = lax.cond(
+        num_active_tiles > 0,
+        _run_pallas,
+        lambda _: jnp.zeros((m_pad_tot, n_pad), dtype=jnp.float32),
+        None,
+    )
+    return out[:m_orig]
+
+
+def pallas_bf16_gmm(
+    a_bf16: jax.Array,
+    w_bf16: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    tm: int | None = None,
+) -> jax.Array:
+    """Grouped Mosaic Pallas BF16 -> FP32 GMM for CertiSum Var A (no mhlo.ragged_dot).
+
+    a_bf16 `[R, K]`, w_bf16 `[E, K, N]`, group_sizes `[E]` -> `[R, N]` float32.
+    Pads K to a multiple of 128 (or 64 for K=64) and N to a multiple of 128.
+    """
+    m_orig, k_orig = a_bf16.shape
+    e_cnt, k_w, n_orig = w_bf16.shape
+    assert k_w == k_orig and group_sizes.shape == (e_cnt,)
+    bk = 256 if k_orig >= 256 else (128 if k_orig >= 128 else 64)
+    k_pad = _round_up(k_orig, bk)
+    n_pad = _round_up(n_orig, MXFP4_N_ALIGN)
+    tn = 256 if n_pad % 256 == 0 else 128
+    tm_val = _pick_gmm_tm(m_orig) if tm is None else tm
+    m_min = max(m_orig, 2 * tm_val)
+    m_pad_tot = _round_up(m_min, tm_val)
+    pad_m = m_pad_tot - m_orig
+    pad_k = k_pad - k_orig
+    pad_n = n_pad - n_orig
+    a_pad = (
+        jnp.pad(a_bf16, ((0, pad_m), (0, pad_k)))
+        if (pad_m or pad_k)
+        else a_bf16
+    )
+    w_pad = (
+        jnp.pad(w_bf16, ((0, 0), (0, pad_k), (0, pad_n)))
+        if (pad_k or pad_n)
+        else w_bf16
+    )
+    tiles_k = k_pad // bk
+    tiles_n = n_pad // tn
+    group_metadata, num_active_tiles = make_group_metadata(
+        group_sizes, m_pad_tot, tm_val
+    )
+
+    def _run_pallas(_):
+        def kernel(group_metadata_ref, a_ref, w_ref, o_ref, acc_ref):
+            group_offsets, group_ids, m_tile_ids = group_metadata_ref
+            grid_id = pl.program_id(1)
+            k_i = pl.program_id(2)
+
+            @pl.when(k_i == 0)
+            def _zero_acc():
+                acc_ref[...] = jnp.zeros((tm_val, tn), dtype=jnp.float32)
+
+            acc_ref[...] = acc_ref[...] + jnp.dot(
+                a_ref[...], w_ref[...], preferred_element_type=jnp.float32
+            )
+
+            @pl.when(k_i == tiles_k - 1)
+            def _store():
+                y = acc_ref[...]
+                group_id = group_ids[grid_id]
+                group_start = group_offsets[group_id]
+                group_end = group_offsets[group_id + 1]
+                m_base = m_tile_ids[grid_id] * tm_val
+                row_idx = lax.broadcasted_iota(jnp.int32, (tm_val, tn), 0) + m_base
+                store_mask = jnp.logical_and(
+                    row_idx >= group_start, row_idx < group_end
+                )
+                prev_grid_id = jnp.where(grid_id > 0, grid_id - 1, jnp.int32(0))
+                first_visit = jnp.logical_or(
+                    grid_id == 0, m_tile_ids[grid_id] != m_tile_ids[prev_grid_id]
+                )
+                prev_out = jnp.where(
+                    first_visit, jnp.zeros((tm_val, tn), jnp.float32), o_ref[...]
+                )
+                o_ref[...] = lax.select(store_mask, y, prev_out)
+
+        def a_idx(n_i, grid_id, k_i, gm):
+            del n_i
+            return gm[2][grid_id], k_i
+
+        def w_idx(n_i, grid_id, k_i, gm):
+            return gm[1][grid_id], k_i, n_i
+
+        def o_idx(n_i, grid_id, k_i, gm):
+            del k_i
+            return gm[2][grid_id], n_i
+
+        return pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((m_pad_tot, n_pad), jnp.float32),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                in_specs=[
+                    pl.BlockSpec((tm_val, bk), a_idx),
+                    pl.BlockSpec((None, bk, tn), w_idx),
+                ],
+                out_specs=pl.BlockSpec((tm_val, tn), o_idx),
+                grid=(tiles_n, num_active_tiles, tiles_k),
+                scratch_shapes=[pltpu.VMEM((tm_val, tn), jnp.float32)],
+            ),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "arbitrary", "arbitrary"),
+                vmem_limit_bytes=VMEM_LIMIT_BYTES,
+            ),
+        )(group_metadata, a_pad, w_pad)
+
+    out = lax.cond(
+        num_active_tiles > 0,
+        _run_pallas,
+        lambda _: jnp.zeros((m_pad_tot, n_pad), dtype=jnp.float32),
+        None,
+    )
+    return out[:m_orig, :n_orig]
+
+
+def mxfp4_fast_gmm_jax(
+    a_dec_bf16: jax.Array,
+    w_main: tuple[jax.Array, ...],
+    group_sizes: jax.Array,
+    *,
+    packed: bool,
+    use_pallas: bool,
+    n_dim: int,
+) -> jax.Array:
+    """CertiSum fast path: exact for certified rows on any FP32-accumulating MXU."""
+    k_dim = a_dec_bf16.shape[1]
+    if packed:
+        wp, ws = w_main
+        if use_pallas:
+            k_pad = wp.shape[1] * 8
+            a_in = (
+                jnp.pad(a_dec_bf16, ((0, 0), (0, k_pad - k_dim)))
+                if k_pad != k_dim
+                else a_dec_bf16
+            )
+            return pallas_mxfp4_gmm(a_in, wp, ws, group_sizes)[:, :n_dim]
+        w_dec = unpack_mxfp4_u32_ekn_jax(wp, ws, k_dim, n_dim)
+    else:
+        (w_dec,) = w_main
+        if use_pallas:
+            return pallas_bf16_gmm(a_dec_bf16, w_dec, group_sizes)[:, :n_dim]
+    return lax.ragged_dot(
+        a_dec_bf16, w_dec, group_sizes, preferred_element_type=jnp.float32
+    )
+
+
+def _mxfp4_decoded_expert_weights(
+    w_main: tuple[jax.Array, ...],
+    ex: jax.Array,
+    *,
+    packed: bool,
+    k_dim: int,
+    n_dim: int,
+) -> jax.Array:
+    if packed:
+        wp, ws = w_main
+        return unpack_mxfp4_u32_ekn_jax(wp[ex], ws[ex], k_dim, n_dim)
+    (w_dec,) = w_main
+    return w_dec[ex]
+
+
+def _row_exponent_from_amax(mx: jax.Array) -> jax.Array:
+    mx_s = jnp.where(mx > jnp.float32(0.0), mx, jnp.float32(1.0))
+    return (
+        jnp.bitwise_and(
+            jnp.right_shift(lax.bitcast_convert_type(mx_s, jnp.int32), jnp.int32(23)),
+            jnp.int32(0xFF),
+        )
+        - jnp.int32(126)
+    )
+
+
+def mxfp4_fb_raw_jax(
+    a_dec_f32: jax.Array,
+    mx_a: jax.Array,
+    w_main: tuple[jax.Array, ...],
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+    group_sizes: jax.Array,
+    fail: jax.Array,
+    *,
+    packed: bool,
+    n_dim: int,
+    use_pallas: bool = False,
+    expert_chunk: int = MXFP4_FB_EXPERT_CHUNK,
+) -> jax.Array:
+    """Raw int32 Ozaki (3, 3, 2) partials `[3, R, N]` for experts with failing rows.
+
+    Only experts owning at least one failing row are sliced (on the fly, in
+    chunks of `expert_chunk`), so the fallback never materializes int8 slices of
+    all experts. Rows of other experts get exact zeros. Uses full-K amax
+    (`mx_a`, `w_fb_mx`), so partials are exactly summable across K shards.
+    """
+    r_dim, k_dim = a_dec_f32.shape
+    e_cnt = group_sizes.shape[0]
+    sa, sw, mo = MXFP4_FB_CFG
+    c = int(expert_chunk)
+    a_sl, _ = _oz_slice_last_var(OZ.ftz_f32(a_dec_f32), sa, mx_global=mx_a)
+
+    has_fail = (
+        jnp.bincount(
+            jnp.where(fail, sorted_eids, jnp.int32(e_cnt)), length=e_cnt + 1
+        )[:e_cnt]
+        > 0
+    )
+    n_fe = jnp.sum(has_fail).astype(jnp.int32)
+    (fail_ex,) = jnp.nonzero(has_fail, size=e_cnt, fill_value=e_cnt)
+    fail_ex = jnp.concatenate(
+        [fail_ex.astype(jnp.int32), jnp.full((c,), e_cnt, dtype=jnp.int32)]
+    )
+    g_offsets = jnp.concatenate(
+        [jnp.zeros((1,), jnp.int32), jnp.cumsum(group_sizes).astype(jnp.int32)]
+    )
+    n_chunks = (n_fe + jnp.int32(c - 1)) // jnp.int32(c)
+
+    def body(ci, g_acc):
+        ex = lax.dynamic_slice(fail_ex, (ci * jnp.int32(c),), (c,))
+        ex_valid = ex < jnp.int32(e_cnt)
+        ex_safe = jnp.where(ex_valid, ex, jnp.int32(0))
+        starts = jnp.where(ex_valid, g_offsets[ex_safe], jnp.int32(0))
+        ends = jnp.where(ex_valid, g_offsets[ex_safe + 1], jnp.int32(0))
+        # Invalid (padding) experts collapse to empty groups at the last end.
+        prev_end = jnp.int32(0)
+        sizes = []
+        for j in range(c):
+            s_j = jnp.where(ex_valid[j], starts[j], prev_end)
+            e_j = jnp.where(ex_valid[j], ends[j], prev_end)
+            sizes.append(s_j - prev_end)  # zero-weight gap group
+            sizes.append(e_j - s_j)  # chunk expert group
+            prev_end = e_j
+        sizes.append(jnp.int32(r_dim) - prev_end)  # zero-weight tail group
+        gs = jnp.stack(sizes).astype(jnp.int32)
+
+        w_dec = _mxfp4_decoded_expert_weights(
+            w_main, ex_safe, packed=packed, k_dim=k_dim, n_dim=n_dim
+        )
+        w_sl, _ = slice_moe_w_oz_ekn_jax(w_dec, sw=sw, mx_global=w_fb_mx[ex_safe])
+        zero_w = jnp.zeros((1, k_dim, n_dim), dtype=jnp.int8)
+        w_stack = []
+        for s_w in w_sl:
+            parts = []
+            for j in range(c):
+                parts.append(zero_w)
+                parts.append(s_w[j : j + 1])
+            parts.append(zero_w)
+            w_stack.append(jnp.concatenate(parts, axis=0))
+        if use_pallas:
+            raw = pallas_oz_gmm_row_raw(
+                a_sl, tuple(w_stack), gs, sa=sa, sw=sw, mo=mo
+            )
+        else:
+            raw = oz_ragged_dot_row_raw_ref(
+                a_sl, tuple(w_stack), gs, sa=sa, sw=sw, mo=mo
+            )
+        return g_acc + raw
+
+    g0 = jnp.zeros((mo + 1, r_dim, n_dim), dtype=jnp.int32)
+    return lax.fori_loop(jnp.int32(0), n_chunks, body, g0)
+
+
+def mxfp4_fb_epilogue_jax(
+    g_cat: jax.Array,
+    mx_a: jax.Array,
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+) -> jax.Array:
+    """P87-exact Ozaki (3, 3, 2) FP32 epilogue (matches `ozaki_gemm_v7x`)."""
+    acc = None
+    for t in range(g_cat.shape[0]):
+        gt_f = g_cat[t].astype(jnp.float32)
+        term = (
+            lax.optimization_barrier(gt_f * jnp.float32(2.0 ** (-7 * t)))
+            if t > 0
+            else gt_f
+        )
+        acc = term if acc is None else (acc + term)
+    pea = OZ.pow2_f32(_row_exponent_from_amax(mx_a) - jnp.int32(7))
+    pew_en = OZ.pow2_f32(_row_exponent_from_amax(w_fb_mx) - jnp.int32(7))
+    return lax.optimization_barrier(acc * pea[:, None]) * pew_en[sorted_eids]
+
+
+def _mxfp4_finish(
+    y: jax.Array,
+    valid: jax.Array,
+    sorted_eids: jax.Array,
+    *,
+    out_bf16: bool,
+    bias_en: jax.Array | None,
+) -> jax.Array:
+    y = OZ.ftz_f32(y)
+    if bias_en is not None:
+        y = OZ.ftz_f32(y + OZ.ftz_f32(bias_en.astype(jnp.float32))[sorted_eids])
+    y = jnp.where(valid[:, None], y, jnp.float32(0.0))
+    return OZ.ftz_bf16(y.astype(jnp.bfloat16)) if out_bf16 else y
+
+
+def certisum_mxfp4_gmm_jax(
+    a_bf16: jax.Array,
+    w_main: tuple[jax.Array, ...],
+    exp_desc: jax.Array,
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+    group_sizes: jax.Array,
+    n_valid: jax.Array,
+    *,
+    n_dim: int,
+    packed: bool,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    use_pallas: bool = True,
+    out_bf16: bool = False,
+    bias_en: jax.Array | None = None,
+) -> jax.Array:
+    """Full-K grouped CertiSum MXFP4 GEMM (TP=1, EP, or column-parallel shards)."""
+    r_dim = a_bf16.shape[0]
+    _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(
+        a_bf16,
+        scale_mode=scale_mode,
+        use_fwht32=use_fwht32,
+        exp_shift=(-2 if use_fwht32 else 0),
+    )
+    valid = jnp.arange(r_dim, dtype=jnp.int32) < n_valid
+    row_pass = certisum_row_pass_jax(a_blk, exp_desc, sorted_eids)
+    fail = valid & (~row_pass)
+    y_fast = mxfp4_fast_gmm_jax(
+        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
+    )
+    mx_a = jnp.max(jnp.abs(OZ.ftz_f32(a_f32)), axis=-1)
+
+    def _with_fb(_):
+        g = mxfp4_fb_raw_jax(
+            a_f32, mx_a, w_main, w_fb_mx, sorted_eids, group_sizes, fail,
+            packed=packed, n_dim=n_dim, use_pallas=use_pallas,
+        )
+        y_fb = mxfp4_fb_epilogue_jax(g, mx_a, w_fb_mx, sorted_eids)
+        return jnp.where(fail[:, None], y_fb, y_fast)
+
+    y = lax.cond(jnp.any(fail), _with_fb, lambda _: y_fast, None)
+    return _mxfp4_finish(
+        y, valid, sorted_eids, out_bf16=out_bf16, bias_en=bias_en
+    )
+
+
+# ---------------- K-sharded (row-parallel) w2 stages for TP_moe > 1 -----------
+
+
+def certisum_mxfp4_rowpar_stage_a_jax(
+    a_bf16_loc: jax.Array,
+    w_main: tuple[jax.Array, ...],
+    group_sizes: jax.Array,
+    *,
+    n_dim: int,
+    packed: bool,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    use_pallas: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Local K-shard: fast partial `[R, N]` f32, block desc `[4, R, nb_loc]`, amax `[R]`.
+
+    Caller: AllGather(blk, dim=-1), AllReduce(MAX, amax), AllReduce(SUM, y_fast)
+    over `moe_tp`. Certified partials are exact, so their FP32 sum is exact.
+    """
+    _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(
+        a_bf16_loc,
+        scale_mode=scale_mode,
+        use_fwht32=use_fwht32,
+        exp_shift=(-2 if use_fwht32 else 0),
+    )
+    y_fast = mxfp4_fast_gmm_jax(
+        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
+    )
+    mx_a = jnp.max(jnp.abs(OZ.ftz_f32(a_f32)), axis=-1)
+    return y_fast, a_blk, mx_a
+
+
+def certisum_mxfp4_rowpar_stage_b_jax(
+    a_bf16_loc: jax.Array,
+    a_blk_full: jax.Array,
+    mx_a_global: jax.Array,
+    w_main: tuple[jax.Array, ...],
+    exp_desc: jax.Array,
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+    group_sizes: jax.Array,
+    n_valid: jax.Array,
+    *,
+    n_dim: int,
+    packed: bool,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    use_pallas: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Global certificate + local raw int32 fallback partials.
+
+    Returns fail `[R]` int32 (identical on all `moe_tp` ranks) and
+    `[3, R, N]` int32 partials (zeros when no row fails). Caller AllReduces the
+    partials with SUM unconditionally (consistent collectives across ranks).
+    """
+    r_dim = a_bf16_loc.shape[0]
+    _, _, a_f32, _, _ = mxfp4_quantize_blocks_jax(
+        a_bf16_loc,
+        scale_mode=scale_mode,
+        use_fwht32=use_fwht32,
+        exp_shift=(-2 if use_fwht32 else 0),
+    )
+    valid = jnp.arange(r_dim, dtype=jnp.int32) < n_valid
+    row_pass = certisum_row_pass_jax(a_blk_full, exp_desc, sorted_eids)
+    fail = valid & (~row_pass)
+    zeros = jnp.zeros((MXFP4_FB_CFG[2] + 1, r_dim, n_dim), dtype=jnp.int32)
+    g = lax.cond(
+        jnp.any(fail),
+        lambda _: mxfp4_fb_raw_jax(
+            a_f32, mx_a_global, w_main, w_fb_mx, sorted_eids, group_sizes, fail,
+            packed=packed, n_dim=n_dim, use_pallas=use_pallas,
+        ),
+        lambda _: zeros,
+        None,
+    )
+    return fail.astype(jnp.int32), g
+
+
+def certisum_mxfp4_rowpar_epilogue_jax(
+    y_fast_global: jax.Array,
+    fail_i32: jax.Array,
+    g_fb_global: jax.Array,
+    mx_a_global: jax.Array,
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+    n_valid: jax.Array,
+    *,
+    out_bf16: bool = False,
+    bias_en: jax.Array | None = None,
+) -> jax.Array:
+    r_dim = y_fast_global.shape[0]
+    valid = jnp.arange(r_dim, dtype=jnp.int32) < n_valid
+    fail = fail_i32 != jnp.int32(0)
+    y_fb = mxfp4_fb_epilogue_jax(g_fb_global, mx_a_global, w_fb_mx, sorted_eids)
+    y = jnp.where(fail[:, None], y_fb, y_fast_global)
+    return _mxfp4_finish(
+        y, valid, sorted_eids, out_bf16=out_bf16, bias_en=bias_en
+    )
+
+
+# ---------------- Hybrid MoE forward building blocks --------------------------
+
+
+def _hybrid_sort_local(
+    topk_ids_i32: jax.Array, experts_start_i32: jax.Array, e_loc: int
+) -> tuple[jax.Array, ...]:
+    topk = topk_ids_i32.shape[1]
+    flat_e = topk_ids_i32.reshape(-1)
+    local_e = flat_e - experts_start_i32
+    is_local = (local_e >= jnp.int32(0)) & (local_e < jnp.int32(e_loc))
+    bucket_e = jnp.where(is_local, local_e, jnp.int32(e_loc))
+    order = jnp.argsort(bucket_e, stable=True).astype(jnp.int32)
+    sorted_bucket = bucket_e[order]
+    counts = jnp.bincount(sorted_bucket, length=e_loc + 1).astype(jnp.int32)
+    group_sizes = counts[:e_loc]
+    n_local = jnp.sum(group_sizes).astype(jnp.int32)
+    sorted_local_e = jnp.minimum(sorted_bucket, jnp.int32(e_loc - 1))
+    tok_idx = (order // jnp.int32(topk)).astype(jnp.int32)
+    return order, sorted_local_e, group_sizes, n_local, tok_idx, is_local
+
+
+def hybrid_moe_w13_act_jax(
+    x_bf16: jax.Array,
+    topk_ids_i32: jax.Array,
+    experts_start_i32: jax.Array,
+    w13_main: tuple[jax.Array, ...],
+    w13_desc: jax.Array,
+    w13_fb_mx: jax.Array,
+    *,
+    n13: int,
+    packed: bool,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    use_pallas: bool = True,
+    w13_bias: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
+    """Local experts: CertiSum w13 -> canonical SwiGLU.
+
+    Returns (act_sorted bf16 `[R, I_loc]` with invalid rows zeroed, order,
+    sorted_local_e, group_sizes, n_local, is_local int32 `[R]`).
+    """
+    e_loc = w13_desc.shape[1]
+    order, sorted_e, group_sizes, n_local, tok_idx, is_local = _hybrid_sort_local(
+        topk_ids_i32, experts_start_i32, e_loc
+    )
+    a_sorted = OZ.ftz_bf16(x_bf16)[tok_idx]
+    gu = certisum_mxfp4_gmm_jax(
+        a_sorted, w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
+        n_dim=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
+        use_pallas=use_pallas, out_bf16=True, bias_en=w13_bias,
+    )
+    act = OZ.silu_mul_sw(gu)
+    valid = jnp.arange(act.shape[0], dtype=jnp.int32) < n_local
+    act = jnp.where(valid[:, None], act, jnp.zeros_like(act))
+    return act, order, sorted_e, group_sizes, n_local, is_local.astype(jnp.int32)
+
+
+def hybrid_scatter_slots_i32(
+    ye_sorted_f32: jax.Array,
+    order: jax.Array,
+    is_local_i32: jax.Array,
+    *,
+    num_tokens: int,
+    topk: int,
+) -> jax.Array:
+    """Scatter sorted expert rows to disjoint bitcast int32 `[M, topk, H]` slots."""
+    h_dim = ye_sorted_f32.shape[-1]
+    ye_slots = (
+        jnp.zeros((num_tokens * topk, h_dim), dtype=jnp.float32)
+        .at[order]
+        .set(OZ.ftz_f32(ye_sorted_f32))
+        .reshape(num_tokens, topk, h_dim)
+    )
+    mask = is_local_i32.reshape(num_tokens, topk, 1) != jnp.int32(0)
+    ye_i32 = lax.bitcast_convert_type(OZ.ftz_f32(ye_slots), jnp.int32)
+    return jnp.where(mask, ye_i32, jnp.int32(0))
+
+
+def hybrid_moe_forward_local_jax(
+    x_bf16: jax.Array,
+    topk_ids_i32: jax.Array,
+    experts_start_i32: jax.Array,
+    w13_main: tuple[jax.Array, ...],
+    w13_desc: jax.Array,
+    w13_fb_mx: jax.Array,
+    w2_main: tuple[jax.Array, ...],
+    w2_desc: jax.Array,
+    w2_fb_mx: jax.Array,
+    *,
+    n13: int,
+    h_dim: int,
+    packed: bool,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    use_pallas: bool = True,
+    w13_bias: jax.Array | None = None,
+    w2_bias: jax.Array | None = None,
+) -> jax.Array:
+    """Full-K local-expert Hybrid MoE (TP=1 or EP) -> disjoint int32 `[M, topk, H]`.
+
+    For TP=1 (`experts_start=0`, all experts local) callers bitcast and combine
+    directly; for EP they AllReduce(SUM, int32) across EP first.
+    """
+    m = x_bf16.shape[0]
+    topk = topk_ids_i32.shape[1]
+    act, order, sorted_e, group_sizes, n_local, is_local = hybrid_moe_w13_act_jax(
+        x_bf16, topk_ids_i32, experts_start_i32, w13_main, w13_desc, w13_fb_mx,
+        n13=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
+        use_pallas=use_pallas, w13_bias=w13_bias,
+    )
+    ye = certisum_mxfp4_gmm_jax(
+        act, w2_main, w2_desc, w2_fb_mx, sorted_e, group_sizes, n_local,
+        n_dim=h_dim, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
+        use_pallas=use_pallas, out_bf16=False, bias_en=w2_bias,
+    )
+    return hybrid_scatter_slots_i32(ye, order, is_local, num_tokens=m, topk=topk)
+
+
+def hybrid_moe_forward_tp1_jax(
+    x_bf16: jax.Array,
+    topk_weights_f32: jax.Array,
+    topk_ids_i32: jax.Array,
+    w13_main: tuple[jax.Array, ...],
+    w13_desc: jax.Array,
+    w13_fb_mx: jax.Array,
+    w2_main: tuple[jax.Array, ...],
+    w2_desc: jax.Array,
+    w2_fb_mx: jax.Array,
+    **kwargs,
+) -> jax.Array:
+    """TP=1 non-EP Hybrid Zero-TIM 2.0 MoE -> `[M, H]` float32 (P87 contract)."""
+    ye_i32 = hybrid_moe_forward_local_jax(
+        x_bf16, topk_ids_i32, jnp.int32(0), w13_main, w13_desc, w13_fb_mx,
+        w2_main, w2_desc, w2_fb_mx, **kwargs,
+    )
+    return ozaki_moe_ep_combine_f32(ye_i32, topk_weights_f32)
