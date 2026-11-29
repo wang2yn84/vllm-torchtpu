@@ -468,30 +468,65 @@ def test_p29_trainer_canon_dispatch_and_logsm():
     np.testing.assert_allclose(np.asarray(lgs[:, 0], np.float64), want, rtol=0, atol=3e-6)
 
 
+def test_sw_exp_handles_neginf_and_preserves_finite_and_nan():
+    """sw_exp(-inf) must return +0.0 without NaN while preserving finite & NaN bits."""
+    xs = jnp.asarray([-np.inf, -200.0, -88.0, -10.0, 0.0, 1.5, 87.0, 200.0, np.nan], jnp.float32)
+    ys = np.asarray(ozaki_ops.sw_exp(xs), np.float32)
+    assert ys[0] == 0.0 and not np.signbit(ys[0])  # +0.0, no NaN
+    assert np.all(np.isfinite(ys[1:8]))
+    assert ys[1] == 0.0 and ys[2] == 0.0
+    np.testing.assert_allclose(ys[3:6], np.exp(np.array([-10.0, 0.0, 1.5])), rtol=1e-6, atol=1e-7)
+    assert np.isnan(ys[8])
+
+
 def test_vocab_log_normalizers_handle_neginf_masked_logits():
-    """-inf masked logits (top-k/top-p under processed_logprobs) must not NaN/corrupt sw_log."""
+    """-inf masked logits (top-k/top-p, empty blocks, all-masked rows) must never NaN."""
     rng = np.random.default_rng(6903)
-    full = rng.standard_normal((2, 151936)).astype(np.float32) * 3.0
-    masked = np.full((2, 151936), -np.inf, dtype=np.float32)
+    full = rng.standard_normal((4, 151936)).astype(np.float32) * 3.0
+    masked = np.full((4, 151936), -np.inf, dtype=np.float32)
     # Row 0: top-20 concentrated in block 0 (blocks 1..7 are all -inf).
     masked[0, :20] = np.linspace(1.0, 5.0, 20, dtype=np.float32)
     # Row 1: unmasked finite logits (must stay bit-identical to unmasked reference).
     masked[1, :] = full[1, :]
+    # Row 2: top-p style sparse mask across blocks 2 and 7 only (other blocks all -inf).
+    top_p_idx = np.array([40000, 40005, 40100, 145000, 151935], dtype=np.int32)
+    top_p_vals = np.array([2.5, 1.0, -0.5, 3.25, 0.75], dtype=np.float32)
+    masked[2, top_p_idx] = top_p_vals
+    # Row 3: all-masked row (every vocab entry is -inf).
     lg = jnp.asarray(masked)
     want_r0 = float(np.log(np.exp(masked[0, :20].astype(np.float64) - 5.0).sum()))
     want_r1 = float(
         np.log(np.exp(full[1].astype(np.float64) - full[1].max().astype(np.float64)).sum())
     )
+    want_r2 = float(np.log(np.exp(top_p_vals.astype(np.float64) - 3.25).sum()))
+    token_ids = jnp.asarray([[19], [100], [145000], [0]], dtype=jnp.int32)
+
     for fn in (ozaki_ops.p29_vocab_log_normalizer, ozaki_ops.ozaki_vocab_log_normalizer):
         gm, lgs = fn(lg)
         gm_np, lgs_np = np.asarray(gm[:, 0], np.float64), np.asarray(lgs[:, 0], np.float64)
-        assert np.all(np.isfinite(lgs_np))
-        np.testing.assert_allclose(gm_np, [5.0, float(full[1].max())], rtol=0, atol=0)
+        assert np.all(np.isfinite(gm_np)), f"{fn.__name__}: non-finite gm={gm_np}"
+        assert np.all(np.isfinite(lgs_np)), f"{fn.__name__}: non-finite lgs={lgs_np}"
+        np.testing.assert_allclose(gm_np[:3], [5.0, float(full[1].max()), 3.25], rtol=0, atol=0)
         np.testing.assert_allclose(lgs_np[0], want_r0, rtol=0, atol=3e-6)
         np.testing.assert_allclose(lgs_np[1], want_r1, rtol=0, atol=3e-6)
+        np.testing.assert_allclose(lgs_np[2], want_r2, rtol=0, atol=3e-6)
+        # All-masked row: (picked - gm) - lgs must be -inf, never NaN.
+        picked = jnp.take_along_axis(lg, token_ids, axis=-1)
+        lp = np.asarray((picked - gm) - lgs, np.float32)[:, 0]
+        assert not np.any(np.isnan(lp)), f"{fn.__name__}: NaN in gathered logprobs {lp}"
+        assert np.all(np.isfinite(lp[:3]))
+        assert np.isneginf(lp[3])
         # Bit-identical on the unmasked finite row vs running alone.
         gm_u, lgs_u = fn(jnp.asarray(full[1:2]))
         np.testing.assert_array_equal(
             np.asarray(lgs[1:2], np.float32).view(np.int32),
             np.asarray(lgs_u, np.float32).view(np.int32),
         )
+
+    # ozaki_vocab_log_softmax_gather delegates to ozaki_vocab_log_normalizer (0-ULP).
+    gathered = np.asarray(ozaki_ops.ozaki_vocab_log_softmax_gather(lg, token_ids), np.float32)
+    gm_oz, lgs_oz = ozaki_ops.ozaki_vocab_log_normalizer(lg)
+    expected = np.asarray((jnp.take_along_axis(lg, token_ids, axis=-1) - gm_oz) - lgs_oz, np.float32)
+    assert not np.any(np.isnan(gathered))
+    assert np.isneginf(gathered[3, 0])
+    np.testing.assert_array_equal(gathered.view(np.int32), expected.view(np.int32))

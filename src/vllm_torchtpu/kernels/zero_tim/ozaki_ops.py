@@ -86,12 +86,23 @@ def pow2_f32(n: jax.Array) -> jax.Array:
 
 
 def sw_exp(x: jax.Array) -> jax.Array:
-    """Canonical IEEE-754 float32 exp matching [A23] xz_l2_tpu._sw_exp."""
+    """Canonical IEEE-754 float32 exp matching [A23] xz_l2_tpu._sw_exp.
+
+    Handles ``-inf`` without NaN (``sw_exp(-inf) == +0.0``) while keeping every
+    finite input and ``NaN`` bit-identical to the unmodified polynomial path.
+    """
+    is_neginf = jnp.isneginf(x)
     xc = jnp.where(
         x > jnp.float32(87.0), jnp.float32(87.0) + x * jnp.float32(0.0), x
     )
     xc = jnp.where(
-        xc < jnp.float32(-87.0), jnp.float32(-87.0) + x * jnp.float32(0.0), xc
+        xc < jnp.float32(-87.0),
+        jnp.where(
+            is_neginf,
+            jnp.float32(-87.0),
+            jnp.float32(-87.0) + x * jnp.float32(0.0),
+        ),
+        xc,
     )
     n = jnp.round(xc * jnp.float32(LOG2E))
     r = (xc - lax.optimization_barrier(n * jnp.float32(LN2_HI))) - lax.optimization_barrier(
@@ -101,7 +112,11 @@ def sw_exp(x: jax.Array) -> jax.Array:
     for cf in reversed(EXP_P[:-1]):
         p = lax.optimization_barrier(p * r) + jnp.float32(cf)
     y = p * pow2_f32(n)
-    return jnp.where(x < jnp.float32(-87.0), x * jnp.float32(0.0), y)
+    return jnp.where(
+        x < jnp.float32(-87.0),
+        jnp.where(is_neginf, jnp.float32(0.0), x * jnp.float32(0.0)),
+        y,
+    )
 
 
 def sw_recip(b: jax.Array) -> jax.Array:
@@ -650,6 +665,15 @@ def ozaki_vocab_log_softmax_gather(
     token_ids:  [M, 1] int64/int32 target token indices
     Returns:    [M, 1] float32 exact [A23] target logprobs.
     """
+    _, v_real = logits_f32.shape
+    gm, log_gs = ozaki_vocab_log_normalizer(logits_f32)
+    idx = jnp.clip(token_ids.astype(jnp.int32), 0, v_real - 1)
+    picked = jnp.take_along_axis(logits_f32.astype(jnp.float32), idx, axis=-1)
+    return (picked - gm) - log_gs
+
+
+def ozaki_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return canonical (gm [M, 1], log_gs [M, 1]) for gather_logprobs."""
     m, v_real = logits_f32.shape
     # Match [A23] canonical 8-block partition: V_blk = ceil(V_real / 8 / 64) * 64
     # For Qwen3 V_real=151,936 -> V_blk=19,008, V_pad=152,064, pow2=32,768 (15 lvls)
@@ -672,56 +696,8 @@ def ozaki_vocab_log_softmax_gather(
     s_list = []
     for c in range(8):
         lg_c = lg_8[:, c, :]
-        # Exclude -inf (top-k/top-p masked logits in processed_logprobs): sw_exp
-        # produces (-inf) * 0.0 = NaN, which sw_log would bitcast to +89.13.
-        val_c = valid_all[c][None, :] & (~jnp.isneginf(lg_c))
-        lg_m = jnp.where(val_c, lg_c, jnp.float32(-1.0e30))
-        mc = jnp.max(lg_m, axis=-1, keepdims=True)
-        ec = jnp.where(val_c, sw_exp(lg_m - mc), jnp.float32(0.0))
-        if blk_pow2 > v_blk:
-            ec = jnp.concatenate(
-                [ec, jnp.zeros((m, blk_pow2 - v_blk), dtype=jnp.float32)], axis=-1
-            )
-        sc = tree_sum_pow2(ec, blk_levels)[:, 0]
-        m_list.append(mc[:, 0])
-        s_list.append(sc)
-
-    m8 = jnp.stack(m_list, axis=0)  # [8, M]
-    s8 = jnp.stack(s_list, axis=0)  # [8, M]
-    gm = jnp.max(m8, axis=0, keepdims=True)  # [1, M]
-    s8_rescaled = lax.optimization_barrier(s8 * sw_exp(m8 - gm))
-    gs = tree8_sum(s8_rescaled)  # [M]
-    log_gs = sw_log(gs)  # [M]
-
-    idx = jnp.clip(token_ids.astype(jnp.int32), 0, v_real - 1)
-    picked = jnp.take_along_axis(logits_f32.astype(jnp.float32), idx, axis=-1)
-    return (picked - gm[0, :, None]) - log_gs[:, None]
-
-
-def ozaki_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Return canonical (gm [M, 1], log_gs [M, 1]) for gather_logprobs."""
-    m, v_real = logits_f32.shape
-    v_blk = ((v_real + 7) // 8 + 63) // 64 * 64
-    v_pad = 8 * v_blk
-    blk_levels = (v_blk - 1).bit_length()
-    blk_pow2 = 1 << blk_levels
-
-    if v_pad > v_real:
-        pad = jnp.full((m, v_pad - v_real), jnp.float32(-1.0e30), dtype=jnp.float32)
-        lg_all = jnp.concatenate([logits_f32.astype(jnp.float32), pad], axis=-1)
-    else:
-        lg_all = logits_f32.astype(jnp.float32)
-
-    cols = jnp.arange(v_pad, dtype=jnp.int32)
-    valid_all = (cols < jnp.int32(v_real)).reshape(8, v_blk)
-    lg_8 = lg_all.reshape(m, 8, v_blk)
-
-    m_list = []
-    s_list = []
-    for c in range(8):
-        lg_c = lg_8[:, c, :]
-        # Exclude -inf (top-k/top-p masked logits in processed_logprobs): sw_exp
-        # produces (-inf) * 0.0 = NaN, which sw_log would bitcast to +89.13.
+        # Exclude -inf (top-k/top-p masked logits in processed_logprobs) so empty
+        # blocks contribute 0.0 and all-masked rows stay finite without NaN.
         val_c = valid_all[c][None, :] & (~jnp.isneginf(lg_c))
         lg_m = jnp.where(val_c, lg_c, jnp.float32(-1.0e30))
         mc = jnp.max(lg_m, axis=-1, keepdims=True)
@@ -739,7 +715,7 @@ def ozaki_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Ar
     gm = jnp.max(m8, axis=0, keepdims=True)
     s8_rescaled = lax.optimization_barrier(s8 * sw_exp(m8 - gm))
     gs = tree8_sum(s8_rescaled)
-    log_gs = sw_log(gs)
+    log_gs = jnp.where(gs == jnp.float32(0.0), jnp.float32(0.0), sw_log(gs))
     return gm[0, :, None], log_gs[:, None]
 
 
@@ -755,10 +731,12 @@ def p29_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Arra
     assert v_real <= 262144, f"V_real={v_real} exceeds the 262144 fold width"
     lg = logits_f32.astype(jnp.float32)
     neg_inf = jnp.isneginf(lg)
-    gm = jnp.max(lg, axis=-1, keepdims=True)
-    # Exclude -inf (top-k/top-p masked logits in processed_logprobs): sw_exp
-    # computes (-inf) * 0.0 = NaN, which sw_log bitcasts to +89.1283. Finite
-    # rows take the unmodified sw_exp(lg - gm) branch.
+    all_masked = jnp.all(neg_inf, axis=-1, keepdims=True)
+    lg_for_max = jnp.where(all_masked, jnp.float32(-1.0e30), lg)
+    gm = jnp.max(lg_for_max, axis=-1, keepdims=True)
+    # Exclude -inf (top-k/top-p masked logits in processed_logprobs) and guard
+    # all-masked rows (where gm would otherwise be -inf -> (-inf)-(-inf)=NaN).
+    # Finite rows take the unmodified sw_exp(lg - gm) branch.
     lg_safe = jnp.where(neg_inf, gm, lg)
     e = jnp.where(neg_inf, jnp.float32(0.0), sw_exp(lg_safe - gm))
     if v_real < 262144:
@@ -772,4 +750,6 @@ def p29_vocab_log_normalizer(logits_f32: jax.Array) -> tuple[jax.Array, jax.Arra
     x = x[:, 0]
     for h in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
         x = x[:, :h] + x[:, h:]
-    return gm, sw_log(x[:, 0])[:, None]
+    gs = x[:, 0]
+    log_gs = jnp.where(gs == jnp.float32(0.0), jnp.float32(0.0), sw_log(gs))
+    return gm, log_gs[:, None]
