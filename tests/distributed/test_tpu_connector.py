@@ -225,6 +225,14 @@ def test_select_committed_mamba_blocks(num_speculative_blocks, expected):
     ) == [expected]
 
 
+def test_select_committed_mamba_blocks_use_first_block():
+    assert _select_committed_mamba_blocks(
+        [[10, 11, 12], [20, 21]],
+        0,
+        use_first_block=True,
+    ) == [10, 20]
+
+
 def _make_vllm_config(
     *,
     is_producer: bool = True,
