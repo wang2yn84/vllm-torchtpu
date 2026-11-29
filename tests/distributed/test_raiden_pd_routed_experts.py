@@ -1214,3 +1214,24 @@ def test_midblock_routed_experts_buffer_capture_straddling_spec_decode():
     assert np.array_equal(completed2[0][1][2:], rows2)
     buf.release_block(completed2[0][1])
     buf.discard("req-spec")
+
+
+def test_oob_routed_experts_roundtrip_and_handle_size(monkeypatch):
+    from vllm_torchtpu.core.raiden_pd_routed_experts import (
+        decode_pd_routed_experts,
+        encode_pd_routed_experts_oob,
+    )
+
+    monkeypatch.setenv("TPU_RAIDEN_ADVERTISE_HOST", "127.0.0.1")
+    rng = np.random.default_rng(7)
+    rows = rng.integers(0, 128, size=(129, 48, 8), dtype=np.uint8)
+    handle = encode_pd_routed_experts_oob(16, rows)
+    assert handle.startswith("v2oob:127.0.0.1:")
+    assert len(handle) < 128
+    decoded = decode_pd_routed_experts(handle)
+    assert decoded is not None
+    assert decoded.token_start == 16
+    assert decoded.token_end == 16 + 129
+    assert np.array_equal(decoded.resolve(), rows)
+    # Single-fetch pop semantics: second fetch fails closed (returns None).
+    assert decode_pd_routed_experts(handle) is None

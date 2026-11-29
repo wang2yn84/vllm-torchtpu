@@ -42,10 +42,16 @@ This module bridges the producer and consumer cleanly at the engine boundary:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import dataclasses
 import math
+import socket
+import struct
+import threading
 import time
+import uuid
 import zlib
+from collections import OrderedDict
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
 from functools import wraps
@@ -67,16 +73,238 @@ logger = init_logger(__name__)
 # `vllm-router` forward it verbatim without nested-object handling.
 PD_ROUTED_EXPERTS_PARAM = "_tpu_pd_routed_experts"
 _WIRE_VERSION = "v1"
+_OOB_WIRE_VERSION = "v2oob"
 _ALLOWED_DTYPES = frozenset({"uint8", "uint16", "int16", "int32"})
+_OOB_HEADER_FMT = "!BQ"
+_OOB_HEADER_SIZE = struct.calcsize(_OOB_HEADER_FMT)
+_OOB_TTL_S = 180.0
+_OOB_MAX_BYTES = 2 * (1 << 30)  # 2 GiB cap per producer process
 
 
 @dataclass(frozen=True, slots=True)
 class PrefillRoutedExperts:
-    """Decoded prefill routed-experts slice covering [token_start, token_end)."""
+    """Decoded (or in-flight OOB) prefill routed-experts slice [token_start, token_end)."""
 
     token_start: int
     token_end: int
-    rows: np.ndarray
+    rows: np.ndarray | None = None
+    _oob_future: concurrent.futures.Future[np.ndarray] | None = None
+
+    def resolve(self, timeout_s: float | None = None) -> np.ndarray:
+        if self.rows is not None:
+            return self.rows
+        if self._oob_future is None:
+            raise RuntimeError("PrefillRoutedExperts has neither rows nor oob_future")
+        timeout = (
+            float(tpu_envs.TPU_PD_R3_OOB_TIMEOUT_S)
+            if timeout_s is None
+            else float(timeout_s)
+        )
+        return self._oob_future.result(timeout=timeout)
+
+
+def _recv_exact_into(sock: socket.socket, buf: memoryview) -> None:
+    pos = 0
+    total = len(buf)
+    while pos < total:
+        n = sock.recv_into(buf[pos:])
+        if n <= 0:
+            raise ConnectionError(f"OOB R3 peer closed after {pos}/{total} bytes")
+        pos += n
+
+
+class _OobR3SideServer:
+    """Lightweight raw-TCP side buffer serving prefill routed_experts bytes."""
+
+    def __init__(self, advertise_host: str) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[float, np.ndarray]] = OrderedDict()
+        self._total_bytes = 0
+        self._advertise_host = advertise_host
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("0.0.0.0", 0))
+        self._sock.listen(128)
+        self.port = int(self._sock.getsockname()[1])
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=16, thread_name_prefix="pdr3-oob-srv"
+        )
+        self._thread = threading.Thread(
+            target=self._accept_loop, name="pdr3-oob-accept", daemon=True
+        )
+        self._thread.start()
+        logger.info(
+            "Started OOB P/D routed-experts side server on %s:%d",
+            self._advertise_host,
+            self.port,
+        )
+
+    @property
+    def host(self) -> str:
+        return self._advertise_host
+
+    def put(self, rows: np.ndarray) -> str:
+        arr = np.ascontiguousarray(rows)
+        key = uuid.uuid4().hex
+        now = time.monotonic()
+        with self._lock:
+            self._evict_locked(now)
+            self._entries[key] = (now, arr)
+            self._total_bytes += arr.nbytes
+            self._evict_locked(now)
+        return key
+
+    def _evict_locked(self, now: float) -> None:
+        while self._entries:
+            k, (ts, arr) = next(iter(self._entries.items()))
+            if now - ts > _OOB_TTL_S or self._total_bytes > _OOB_MAX_BYTES:
+                self._entries.popitem(last=False)
+                self._total_bytes -= arr.nbytes
+            else:
+                break
+
+    def _accept_loop(self) -> None:
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                break
+            self._pool.submit(self._handle, conn)
+
+    def _handle(self, conn: socket.socket) -> None:
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(30.0)
+            chunks = bytearray()
+            while b"\n" not in chunks and len(chunks) < 128:
+                data = conn.recv(128)
+                if not data:
+                    return
+                chunks.extend(data)
+            key = chunks.split(b"\n", 1)[0].decode("ascii", errors="strict").strip()
+            with self._lock:
+                entry = self._entries.pop(key, None)
+                if entry is not None:
+                    self._total_bytes -= entry[1].nbytes
+            if entry is None:
+                conn.sendall(struct.pack(_OOB_HEADER_FMT, 1, 0))
+                return
+            arr = entry[1]
+            conn.sendall(struct.pack(_OOB_HEADER_FMT, 0, arr.nbytes))
+            conn.sendall(memoryview(arr).cast("B"))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("OOB R3 side server connection error: %s", exc)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+_OOB_SERVER_LOCK = threading.Lock()
+_OOB_SERVER: _OobR3SideServer | None = None
+_OOB_FETCH_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="pdr3-oob-cli"
+)
+
+
+def _get_oob_server() -> _OobR3SideServer:
+    global _OOB_SERVER
+    if _OOB_SERVER is not None:
+        return _OOB_SERVER
+    with _OOB_SERVER_LOCK:
+        if _OOB_SERVER is None:
+            raw_host = str(tpu_envs.TPU_RAIDEN_ADVERTISE_HOST).strip()
+            host = raw_host.split(",")[0].strip() if raw_host else "127.0.0.1"
+            _OOB_SERVER = _OobR3SideServer(host)
+    return _OOB_SERVER
+
+
+def encode_pd_routed_experts_oob(token_start: int, rows: np.ndarray) -> str:
+    """Register prefill routed-experts rows in local OOB side buffer and return handle."""
+    arr = np.ascontiguousarray(rows)
+    dtype_name = arr.dtype.name
+    if dtype_name not in _ALLOWED_DTYPES:
+        raise ValueError(f"Unsupported routed_experts dtype: {dtype_name!r}")
+    if token_start < 0:
+        raise ValueError(f"token_start must be non-negative, got {token_start}")
+    if arr.ndim < 1:
+        raise ValueError(f"routed_experts must have at least 1 dim, got {arr.shape}")
+    srv = _get_oob_server()
+    key = srv.put(arr)
+    token_end = token_start + int(arr.shape[0])
+    shape_csv = ",".join(str(int(d)) for d in arr.shape)
+    return (
+        f"{_OOB_WIRE_VERSION}:{srv.host}:{srv.port}:{key}:"
+        f"{token_start}:{token_end}:{dtype_name}:{shape_csv}"
+    )
+
+
+def _parse_oob_handle(
+    raw: str,
+) -> tuple[str, int, str, int, int, str, tuple[int, ...]] | None:
+    parts = raw.split(":")
+    if len(parts) != 8 or parts[0] != _OOB_WIRE_VERSION:
+        return None
+    _, host, port_s, key, start_s, end_s, dtype_name, shape_csv = parts
+    if dtype_name not in _ALLOWED_DTYPES or not host or not key:
+        return None
+    try:
+        port = int(port_s)
+        token_start = int(start_s)
+        token_end = int(end_s)
+        shape = tuple(int(d) for d in shape_csv.split(",") if d != "")
+        if (
+            port <= 0
+            or port > 65535
+            or token_start < 0
+            or token_end < token_start
+            or not shape
+            or any(d < 0 for d in shape)
+            or shape[0] != token_end - token_start
+        ):
+            return None
+    except ValueError:
+        return None
+    return host, port, key, token_start, token_end, dtype_name, shape
+
+
+def _fetch_oob_r3(
+    host: str,
+    port: int,
+    key: str,
+    dtype_name: str,
+    shape: tuple[int, ...],
+    timeout_s: float,
+) -> np.ndarray:
+    t0 = time.perf_counter()
+    dtype = np.dtype(dtype_name)
+    expected_nbytes = math.prod(shape) * dtype.itemsize
+    with socket.create_connection((host, port), timeout=timeout_s) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(timeout_s)
+        sock.sendall(f"{key}\n".encode("ascii"))
+        hdr = bytearray(_OOB_HEADER_SIZE)
+        _recv_exact_into(sock, memoryview(hdr))
+        status, nbytes = struct.unpack(_OOB_HEADER_FMT, hdr)
+        if status != 0:
+            raise KeyError(f"OOB R3 key not found on {host}:{port}: {key}")
+        if nbytes != expected_nbytes:
+            raise ValueError(
+                f"OOB R3 byte length mismatch: got {nbytes}, expected {expected_nbytes}"
+            )
+        buf = bytearray(nbytes)
+        _recv_exact_into(sock, memoryview(buf))
+    arr = np.frombuffer(buf, dtype=dtype).reshape(shape)
+    if tpu_envs.TPU_PD_R3_TIMING_LOG:
+        logger.info(
+            "[pd-r3-timing] oob_fetch host=%s:%d raw_bytes=%d ms=%.3f",
+            host,
+            port,
+            expected_nbytes,
+            (time.perf_counter() - t0) * 1000.0,
+        )
+    return arr
 
 
 def encode_pd_routed_experts(token_start: int, rows: np.ndarray) -> str:
@@ -103,6 +331,27 @@ def decode_pd_routed_experts(raw: Any) -> PrefillRoutedExperts | None:
     """
     if not isinstance(raw, str):
         return None
+    if raw.startswith(f"{_OOB_WIRE_VERSION}:"):
+        parsed = _parse_oob_handle(raw)
+        if parsed is None:
+            logger.warning("Ignoring malformed %s OOB handle", PD_ROUTED_EXPERTS_PARAM)
+            return None
+        host, port, key, token_start, token_end, dtype_name, shape = parsed
+        try:
+            rows = _fetch_oob_r3(
+                host,
+                port,
+                key,
+                dtype_name,
+                shape,
+                float(tpu_envs.TPU_PD_R3_OOB_TIMEOUT_S),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed OOB fetch for %s: %s", PD_ROUTED_EXPERTS_PARAM, exc)
+            return None
+        return PrefillRoutedExperts(
+            token_start=token_start, token_end=token_end, rows=rows
+        )
     parts = raw.split(":", 5)
     if len(parts) != 6 or parts[0] != _WIRE_VERSION:
         logger.warning("Ignoring malformed %s payload (bad header)", PD_ROUTED_EXPERTS_PARAM)
@@ -224,13 +473,25 @@ class _PdRoutedExpertsProducer:
                             f"num_tokens={num_tokens}, captured_rows={len(full_rows)}"
                         )
                     t_enc = time.perf_counter()
-                    params[PD_ROUTED_EXPERTS_PARAM] = encode_pd_routed_experts(
-                        first_start, full_rows[:needed]
-                    )
+                    use_oob = tpu_envs.TPU_PD_R3_TRANSPORT == "oob"
+                    if use_oob:
+                        params[PD_ROUTED_EXPERTS_PARAM] = encode_pd_routed_experts_oob(
+                            first_start, full_rows[:needed]
+                        )
+                        # Drop duplicate choice.routed_experts on producer HTTP body
+                        # only for P->D handoffs (do_remote_prefill=True in response
+                        # params), preserving colocated completion responses.
+                        if params.get("do_remote_prefill"):
+                            output.routed_experts = None
+                    else:
+                        params[PD_ROUTED_EXPERTS_PARAM] = encode_pd_routed_experts(
+                            first_start, full_rows[:needed]
+                        )
                     if tpu_envs.TPU_PD_R3_TIMING_LOG:
                         logger.info(
-                            "[pd-r3-timing] encode req_id=%s rows=%d raw_bytes=%d "
+                            "[pd-r3-timing] encode mode=%s req_id=%s rows=%d raw_bytes=%d "
                             "wire_bytes=%d chunks=%d ms=%.3f",
+                            "oob" if use_oob else "inline",
                             req_id,
                             needed,
                             int(full_rows[:needed].nbytes),
@@ -366,14 +627,49 @@ def _patch_aux_output_scheduler_connector() -> None:
 
         params = getattr(request, "kv_transfer_params", None)
         if isinstance(params, dict) and PD_ROUTED_EXPERTS_PARAM in params:
+            existing = _pd_prefill_r3(self).get(request.request_id)
+            if (
+                existing is not None
+                and existing.token_start <= req_start
+                and existing.token_end >= num_hit
+            ):
+                _mark_external_rowless(self, request, num_local, num_hit)
+                return num_external
             t_dec = time.perf_counter()
-            pd_r3 = decode_pd_routed_experts(params.get(PD_ROUTED_EXPERTS_PARAM))
+            raw_param = params.get(PD_ROUTED_EXPERTS_PARAM)
+            pd_r3: PrefillRoutedExperts | None = None
+            mode = "inline"
+            if isinstance(raw_param, str) and raw_param.startswith(
+                f"{_OOB_WIRE_VERSION}:"
+            ):
+                mode = "oob_async"
+                parsed = _parse_oob_handle(raw_param)
+                if parsed is not None:
+                    host, port, key, t_start, t_end, dtype_name, shape = parsed
+                    if t_start <= req_start and t_end >= num_hit:
+                        fut = _OOB_FETCH_POOL.submit(
+                            _fetch_oob_r3,
+                            host,
+                            port,
+                            key,
+                            dtype_name,
+                            shape,
+                            float(tpu_envs.TPU_PD_R3_OOB_TIMEOUT_S),
+                        )
+                        pd_r3 = PrefillRoutedExperts(
+                            token_start=t_start,
+                            token_end=t_end,
+                            rows=None,
+                            _oob_future=fut,
+                        )
+            else:
+                pd_r3 = decode_pd_routed_experts(raw_param)
             if tpu_envs.TPU_PD_R3_TIMING_LOG:
                 calls = self.__dict__.setdefault("_tpu_pd_r3_decode_calls", {})
                 calls[request.request_id] = calls.get(request.request_id, 0) + 1
-                raw_param = params.get(PD_ROUTED_EXPERTS_PARAM)
                 logger.info(
-                    "[pd-r3-timing] decode req_id=%s call=%d wire_bytes=%d ms=%.3f",
+                    "[pd-r3-timing] decode mode=%s req_id=%s call=%d wire_bytes=%d ms=%.3f",
+                    mode,
                     request.request_id,
                     calls[request.request_id],
                     len(raw_param) if isinstance(raw_param, str) else -1,
@@ -463,9 +759,17 @@ def _patch_aux_output_scheduler_connector() -> None:
             # Remote KV load fell back to local prefill (or caller omitted the
             # transferred prefix): Decode already produced [req_start, ...).
             return rows
+        t_join = time.perf_counter()
+        pd_rows = pd_r3.resolve()
+        if tpu_envs.TPU_PD_R3_TIMING_LOG and pd_r3._oob_future is not None:
+            logger.info(
+                "[pd-r3-timing] oob_join req_id=%s wait_ms=%.3f",
+                request_id,
+                (time.perf_counter() - t_join) * 1000.0,
+            )
         lo = req_start - pd_r3.token_start
         hi = cf - pd_r3.token_start
-        prefix = pd_r3.rows[lo:hi]
+        prefix = pd_rows[lo:hi]
         if len(prefix) != cf - req_start:
             raise RuntimeError(
                 "Prefill routed_experts slice mismatch: "
