@@ -254,8 +254,14 @@ class TpuLogitsProcessor(LogitsProcessor):
         if (
             envs.TPU_ZERO_TIM_MODE != "off"
             and hidden_states.device.type == "tpu"
-            and hasattr(lm_head, "_ozaki_lm_w0")
         ):
+            if not hasattr(lm_head, "_ozaki_lm_w0"):
+                raise RuntimeError(
+                    f"TPU_ZERO_TIM_MODE={envs.TPU_ZERO_TIM_MODE!r} requires "
+                    "pre-sliced Ozaki lm_head buffers (_ozaki_lm_w0 missing on "
+                    f"{type(lm_head).__name__}); ensure prepare_zero_tim_model "
+                    "discovered this lm_head (KI-40)."
+                )
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 ozaki_col_mm,
             )

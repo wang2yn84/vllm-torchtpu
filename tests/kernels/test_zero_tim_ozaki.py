@@ -1375,3 +1375,152 @@ def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, force_fallback):
     for r in range(2):
         ye_2d = ye_2d + _tp_group(r * e_loc, (r + 1) * e_loc, jnp.int32(r * e_loc))
     np.testing.assert_array_equal(_bits(PMX.ozaki_moe_ep_combine_f32(ye_2d, tw)), _bits(y_ref))
+
+
+def test_prepare_zero_tim_model_discovers_nested_and_tied_lm_head(monkeypatch):
+    """KI-40 regression: prepare_zero_tim_model must pre-slice _ozaki_lm_w0 on
+    both top-level model.lm_head and nested VLM model.language_model.lm_head
+    (e.g. Qwen3_5MoeForConditionalGeneration), including tied embed_tokens and
+    force_reslice=True RL reloads.
+    """
+    import importlib.util
+    import sys
+    import types
+
+    torch = pytest.importorskip("torch")
+
+    # Provide lightweight stub classes so this test runs cleanly on CPU without vllm.
+    class _StubVocabParallelEmbedding(torch.nn.Module):
+        def __init__(self, v: int, h: int):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.randn(v, h, dtype=torch.bfloat16) * 0.1
+            )
+
+    class _StubParallelLMHead(_StubVocabParallelEmbedding):
+        pass
+
+    class _StubGateLinear(torch.nn.Module):
+        pass
+
+    stub_vpe = types.ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
+    stub_vpe.ParallelLMHead = _StubParallelLMHead
+    stub_vpe.VocabParallelEmbedding = _StubVocabParallelEmbedding
+    stub_gl = types.ModuleType("vllm.model_executor.layers.fused_moe.router.gate_linear")
+    stub_gl.GateLinear = _StubGateLinear
+    stub_lc = types.ModuleType("vllm_torchtpu.layers.adapter.linear_common")
+    stub_lc.WEIGHT_FLIPPED_ATTR = "_vllm_torchtpu_weight_flipped"
+    stub_utils = types.ModuleType("vllm_torchtpu.utils")
+    stub_utils.synchronize_tensors = lambda _ts: None
+    stub_pallas = types.ModuleType("torch_tpu._internal.pallas")
+
+    for mod_name, mod_obj in (
+        ("torch_tpu", types.ModuleType("torch_tpu")),
+        ("torch_tpu._internal", types.ModuleType("torch_tpu._internal")),
+        ("torch_tpu._internal.pallas", stub_pallas),
+        ("vllm", types.ModuleType("vllm")),
+        ("vllm.model_executor", types.ModuleType("vllm.model_executor")),
+        ("vllm.model_executor.layers", types.ModuleType("vllm.model_executor.layers")),
+        (
+            "vllm.model_executor.layers.fused_moe",
+            types.ModuleType("vllm.model_executor.layers.fused_moe"),
+        ),
+        (
+            "vllm.model_executor.layers.fused_moe.router",
+            types.ModuleType("vllm.model_executor.layers.fused_moe.router"),
+        ),
+        ("vllm_torchtpu.layers", types.ModuleType("vllm_torchtpu.layers")),
+        ("vllm_torchtpu.layers.adapter", types.ModuleType("vllm_torchtpu.layers.adapter")),
+    ):
+        if mod_name not in sys.modules:
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.layers.vocab_parallel_embedding", stub_vpe
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.layers.fused_moe.router.gate_linear", stub_gl
+    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.layers.adapter.linear_common", stub_lc)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", stub_utils)
+
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "w8_oz2")
+    monkeypatch.setenv("TPU_ZERO_TIM_FREE_BF16", "1")
+    zops_path = (
+        Path(mode_spec.__file__).resolve().parents[2]
+        / "layers"
+        / "adapter"
+        / "custom_ops"
+        / "zero_tim_ops.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_zops_ki40", zops_path)
+    assert spec is not None and spec.loader is not None
+    zops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(zops)
+    monkeypatch.setattr(zops, "prebuild_zero_tim_ops", lambda: None)
+
+    # 1. Top-level CausalLM (e.g. OLMoE / Qwen3Moe)
+    class _TopLevelLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = _StubVocabParallelEmbedding(160, 128)
+            self.lm_head = _StubParallelLMHead(160, 128)
+
+    # 2. Nested VLM wrapper (e.g. Qwen3_5MoeForConditionalGeneration)
+    class _InnerLM(torch.nn.Module):
+        def __init__(self, tied: bool = False):
+            super().__init__()
+            self.embed_tokens = _StubVocabParallelEmbedding(160, 128)
+            self.lm_head = (
+                self.embed_tokens if tied else _StubParallelLMHead(160, 128)
+            )
+
+    class _NestedVLM(torch.nn.Module):
+        def __init__(self, tied: bool = False):
+            super().__init__()
+            self.language_model = _InnerLM(tied=tied)
+
+    dev = torch.device("cpu")
+    for name, mdl, tied in (
+        ("top_level", _TopLevelLM(), False),
+        ("nested_untied", _NestedVLM(tied=False), False),
+        ("nested_tied", _NestedVLM(tied=True), True),
+    ):
+        zops.prepare_zero_tim_model(mdl, dev)
+        lm = mdl.lm_head if hasattr(mdl, "lm_head") else mdl.language_model.lm_head
+        emb = (
+            mdl.embed_tokens
+            if hasattr(mdl, "embed_tokens")
+            else mdl.language_model.embed_tokens
+        )
+        assert hasattr(lm, "_ozaki_lm_w0"), f"{name}: missing _ozaki_lm_w0"
+        assert hasattr(lm, "_ozaki_lm_w1"), f"{name}: missing _ozaki_lm_w1 (lm_sw=2)"
+        assert hasattr(lm, "_ozaki_lm_pew"), f"{name}: missing _ozaki_lm_pew"
+        assert lm._ozaki_lm_w0.shape == (128, 1024), f"{name}: bad pad shape"
+        assert lm._ozaki_lm_n_orig == 160
+        # embed_tokens must NEVER be freed even under TPU_ZERO_TIM_FREE_BF16=1
+        assert emb.weight.numel() == 160 * 128, f"{name}: embed_tokens freed!"
+        if not tied:
+            assert lm.weight.numel() == 0, f"{name}: untied lm_head not freed"
+
+    # 3. Verify force_reslice=True updates _ozaki_lm_w0 after RL weight mutation
+    monkeypatch.setenv("TPU_ZERO_TIM_FREE_BF16", "0")
+    vlm = _NestedVLM(tied=False)
+    zops.prepare_zero_tim_model(vlm, dev)
+    before = vlm.language_model.lm_head._ozaki_lm_w0.clone()
+    with torch.no_grad():
+        vlm.language_model.lm_head.weight.mul_(-1.0).add_(0.25)
+    zops.prepare_zero_tim_model(vlm, dev, force_reslice=True)
+    after = vlm.language_model.lm_head._ozaki_lm_w0
+    assert not torch.equal(before, after), "force_reslice=True failed to update _ozaki_lm_w0"
+
+    # 4. Verify dp_vocab_parallel._apply_head fails closed (no silent BF16 fallback)
+    dp_src = (
+        Path(mode_spec.__file__).resolve().parents[2]
+        / "layers"
+        / "adapter"
+        / "dp_vocab_parallel.py"
+    ).read_text(encoding="utf-8")
+    assert 'if not hasattr(lm_head, "_ozaki_lm_w0"):' in dp_src
+    assert "raise RuntimeError" in dp_src
+
+

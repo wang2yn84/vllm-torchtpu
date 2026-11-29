@@ -926,17 +926,39 @@ def prepare_zero_tim_model(
                 to_sync.extend(preslice_weight_kn(module, w_nk, mx, is_gate=True))
                 _maybe_free_bf16_param(module, "weight", protected_ids=protected_ids)
 
-    # Pre-slice lm_head (including tied embed_tokens) into separate [K, N_pad] buffers.
-    lm_head = getattr(model, "lm_head", None)
-    if isinstance(lm_head, (ParallelLMHead, VocabParallelEmbedding)):
-        w = lm_head.weight.data
-        if w.dim() == 2 and w.numel() > 0:
-            w_nk = w.contiguous()
-            mx = ozaki_row_amax_ftz(w_nk)
-            to_sync.extend(
-                preslice_weight_kn(lm_head, w_nk, mx, is_lm_head=True)
-            )
-            _maybe_free_bf16_param(lm_head, "weight", protected_ids=protected_ids)
+    # Pre-slice all lm_head modules (top-level or nested under e.g.
+    # model.language_model.lm_head on VLM wrappers like
+    # Qwen3_5MoeForConditionalGeneration, including tied embed_tokens) into
+    # separate [K, N_pad] buffers.
+    lm_head_modules: list[torch.nn.Module] = []
+    seen_lm_ids: set[int] = set()
+    for module in model.modules():
+        if (
+            isinstance(module, ParallelLMHead)
+            and id(module) not in seen_lm_ids
+        ):
+            lm_head_modules.append(module)
+            seen_lm_ids.add(id(module))
+        cand = getattr(module, "lm_head", None)
+        if (
+            isinstance(cand, (ParallelLMHead, VocabParallelEmbedding))
+            and id(cand) not in seen_lm_ids
+        ):
+            lm_head_modules.append(cand)
+            seen_lm_ids.add(id(cand))
+
+    for lm_head in lm_head_modules:
+        if force_reslice or not hasattr(lm_head, "_ozaki_lm_w0"):
+            w = lm_head.weight.data
+            if w.dim() == 2 and w.numel() > 0:
+                w_nk = w.contiguous()
+                mx = ozaki_row_amax_ftz(w_nk)
+                to_sync.extend(
+                    preslice_weight_kn(lm_head, w_nk, mx, is_lm_head=True)
+                )
+                _maybe_free_bf16_param(
+                    lm_head, "weight", protected_ids=protected_ids
+                )
 
     if to_sync and device.type == "tpu":
         synchronize_tensors(to_sync)
