@@ -824,3 +824,311 @@ def test_ozaki_tiny_exponent_e_minus_122_to_minus_126_no_overflow():
     )
     assert np.all(np.isfinite(y_moe)), f"Non-finite MoE GMM output: {y_moe}"
     np.testing.assert_array_equal(y_moe.view(np.int32), y_col.view(np.int32))
+
+
+# ==================== P90 Qwen3.5-35B-A3B Commit 1 Tests =====================
+
+
+def test_gemma_rmsnorm_and_rms_norm_gated_and_sigmoid_gate_0ulp():
+    """Verify FP32-weight GemmaRMSNorm, GDN RMSNormGated, and canonical sigmoid gate."""
+    rng = np.random.default_rng(901)
+    x = jnp.asarray(rng.standard_normal((8, 128)).astype(np.float32), dtype=jnp.bfloat16)
+    z = jnp.asarray(rng.standard_normal((8, 128)).astype(np.float32), dtype=jnp.bfloat16)
+    w_bf16 = jnp.asarray(rng.standard_normal((128,)).astype(np.float32) * 0.2, dtype=jnp.bfloat16)
+    w_zc_f32 = w_bf16.astype(jnp.float32) + jnp.float32(1.0)
+
+    # 1. GemmaRMSNorm (FP32 1+w) matches P16 single-round FP32 contract 0-ULP
+    y_zc = ozaki_ops.rms_norm_sw(x, w_zc_f32, eps=1e-6)
+    xf = ozaki_ops.ftz_bf16(x).astype(jnp.float32)
+    v = ozaki_ops.tree_sum_pow2(xf * xf, 7) * jnp.float32(1.0 / 128.0)
+    ref_zc = ozaki_ops.ftz_bf16_from_f32(
+        xf * ozaki_ops.sw_rsqrt(v + jnp.float32(1e-6)) * ozaki_ops.ftz_f32(w_zc_f32)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(y_zc, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(ref_zc, jnp.uint16)),
+    )
+
+    # 2. RMSNormGated (norm_before_gate=True, SiLU gate) matches P16 0-ULP
+    y_g = ozaki_ops.rms_norm_gated_sw(x, z, w_bf16, eps=1e-6)
+    zf = ozaki_ops.ftz_bf16(z).astype(jnp.float32)
+    wf = ozaki_ops.ftz_bf16(w_bf16).astype(jnp.float32)
+    yn = ozaki_ops.ftz_f32(xf * ozaki_ops.sw_rsqrt(v + jnp.float32(1e-6)))
+    ref_g = ozaki_ops.ftz_bf16_from_f32(
+        ozaki_ops.ftz_f32(yn * wf) * ozaki_ops.ftz_f32(zf * ozaki_ops.sw_sigmoid(zf))
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(y_g, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(ref_g, jnp.uint16)),
+    )
+
+    # 3. sigmoid_gate_mul_sw works for both BF16 attention gate and FP32 [M,H]*[M,1] shared gate
+    y_attn_g = ozaki_ops.sigmoid_gate_mul_sw(x, z)
+    assert y_attn_g.dtype == jnp.bfloat16
+    x_f32 = jnp.asarray(rng.standard_normal((8, 128)).astype(np.float32))
+    g_scalar = jnp.asarray(rng.standard_normal((8, 1)).astype(np.float32))
+    y_sh_g = ozaki_ops.sigmoid_gate_mul_sw(x_f32, g_scalar)
+    assert y_sh_g.dtype == jnp.float32 and y_sh_g.shape == (8, 128)
+    ref_sh_g = ozaki_ops.ftz_f32(ozaki_ops.ftz_f32(x_f32) * ozaki_ops.sw_sigmoid(ozaki_ops.ftz_f32(g_scalar)))
+    np.testing.assert_array_equal(
+        np.asarray(y_sh_g).view(np.int32), np.asarray(ref_sh_g).view(np.int32)
+    )
+
+
+def test_partial_rope_neox_64_of_256_0ulp():
+    """Partial NeoX RoPE (rotary_dim=64, head_dim=256) rotates [:64] and preserves [64:]."""
+    rng = np.random.default_rng(902)
+    x = jnp.asarray(rng.standard_normal((6, 4, 256)).astype(np.float32), dtype=jnp.bfloat16)
+    cos_t, sin_t = ozaki_ops.rope_tables_sw_np(32, 64, 1e7)
+    pos = np.array([0, 3, 7, 15, 22, 31], dtype=np.int32)
+    c = jnp.asarray(cos_t[pos], dtype=jnp.bfloat16)
+    s = jnp.asarray(sin_t[pos], dtype=jnp.bfloat16)
+
+    y_full = ozaki_ops.rope_neox_sw(x, c, s)
+    y_rot_only = ozaki_ops.rope_neox_sw(x[..., :64], c, s)
+    assert y_full.shape == x.shape
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(y_full[..., :64], jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(y_rot_only, jnp.uint16)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(y_full[..., 64:], jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(x[..., 64:], jnp.uint16)),
+    )
+
+
+def test_gdn_conv1d_and_rec_f32_prefill_equals_decode_0ulp():
+    """Canonical GDN conv1d(k=4) + rec_f32 prefill (W=12) == step-by-step decode 0-ULP."""
+    rng = np.random.default_rng(903)
+    b_sz, w_len, c_dim = 2, 12, 256
+    qkv = jnp.asarray(rng.standard_normal((b_sz, w_len, c_dim)).astype(np.float32), dtype=jnp.bfloat16)
+    c_state0 = jnp.asarray(rng.standard_normal((b_sz, 3, c_dim)).astype(np.float32), dtype=jnp.bfloat16)
+    c_w = jnp.asarray(rng.standard_normal((c_dim, 4)).astype(np.float32) * 0.25, dtype=jnp.bfloat16)
+
+    y_pf, cs_pf = ozaki_ops.gdn_conv1d_silu_sw(qkv, c_state0, c_w)
+    cs_cur = c_state0
+    y_dec_steps = []
+    for t in range(w_len):
+        yt, cs_cur = ozaki_ops.gdn_conv1d_silu_sw(qkv[:, t : t + 1, :], cs_cur, c_w)
+        y_dec_steps.append(yt)
+    y_dec = jnp.concatenate(y_dec_steps, axis=1)
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(y_pf, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(y_dec, jnp.uint16)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(cs_pf, dtype=np.float32).view(np.int32),
+        np.asarray(cs_cur, dtype=np.float32).view(np.int32),
+    )
+
+    # Pure-FP32 tree-sum GDN recurrence: prefill == decode to 0-ULP
+    bh, d = 4, 128
+    q = jnp.asarray(rng.standard_normal((bh, w_len, d)).astype(np.float32) * 0.1)
+    k = jnp.asarray(rng.standard_normal((bh, w_len, d)).astype(np.float32) * 0.1)
+    v = jnp.asarray(rng.standard_normal((bh, w_len, d)).astype(np.float32) * 0.5)
+    g = jnp.asarray(-np.abs(rng.standard_normal((bh, w_len)).astype(np.float32)) * 0.5)
+    beta = jnp.asarray(rng.uniform(0.05, 0.95, size=(bh, w_len)).astype(np.float32))
+    s0 = jnp.asarray(rng.standard_normal((bh, d, d)).astype(np.float32) * 0.1)
+
+    o_pf, s_pf = ozaki_ops.gdn_rec_f32_sw(q, k, v, g, beta, s0)
+    s_cur = s0
+    o_steps = []
+    for t in range(w_len):
+        ot, s_cur = ozaki_ops.gdn_rec_f32_sw(
+            q[:, t : t + 1, :],
+            k[:, t : t + 1, :],
+            v[:, t : t + 1, :],
+            g[:, t : t + 1],
+            beta[:, t : t + 1],
+            s_cur,
+        )
+        o_steps.append(ot)
+    o_dec = jnp.concatenate(o_steps, axis=1)
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(o_pf, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(o_dec, jnp.uint16)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(s_pf, dtype=np.float32).view(np.int32),
+        np.asarray(s_cur, dtype=np.float32).view(np.int32),
+    )
+
+
+def test_mosaic_roll_tree_sum_128_equivalence_0ulp():
+    """Cyclic-roll 7-stage tree sum produces identical FP32 bits in all 128 lanes == tree_sum_pow2."""
+    rng = np.random.default_rng(904)
+    x = jnp.asarray(rng.standard_normal((6, 128)).astype(np.float32) * 10.0)
+    ref = ozaki_ops.tree_sum_pow2(x, 7)[:, 0]
+
+    # Exact roll algorithm used by pallas_ozaki._mosaic_tree_sum_128_lanes
+    y = x
+    for half in (64, 32, 16, 8, 4, 2, 1):
+        y = y + jnp.roll(y, 128 - half, axis=-1)
+    ref_bcast = np.broadcast_to(np.asarray(ref)[:, None], (6, 128))
+    np.testing.assert_array_equal(
+        np.asarray(y).view(np.int32), ref_bcast.view(np.int32)
+    )
+
+    # Exact row algorithm used by pallas_ozaki._mosaic_tree_sum_128_rows
+    mat = jnp.asarray(rng.standard_normal((2, 128, 128)).astype(np.float32) * 10.0)
+    ref_rows = ozaki_ops.ftz_f32(
+        ozaki_ops.tree_sum_pow2(jnp.transpose(mat, (0, 2, 1)), 7)[:, :, 0]
+    )
+    r = mat
+    for half in (64, 32, 16, 8):
+        r = r[:, :half, :] + r[:, half:, :]
+    for k in (4, 6, 7):
+        r = r + jnp.roll(r, k, axis=1)
+    r_out = ozaki_ops.ftz_f32(r[:, 0, :])
+    np.testing.assert_array_equal(
+        np.asarray(r_out).view(np.int32), np.asarray(ref_rows).view(np.int32)
+    )
+
+
+def test_presliced_kv_head_dim_256_seal_xla():
+    """Pre-sliced KV page layout and seal_pages_xla work cleanly for head_dim=256 (35B FullAttn)."""
+    rng = np.random.default_rng(905)
+    num_blocks, n_kv, d = 3, 2, 256
+    sw_k, sw_v = 2, 2
+    lay = pallas_ozaki_kv.PreslicedKVLayout(h_kv=n_kv, sk=sw_k, sv=sw_v)
+    kv_cache = jnp.zeros((num_blocks, lay.n_slots, 1, 128, d), dtype=jnp.bfloat16)
+    k_in = jnp.asarray(rng.standard_normal((128, n_kv, d)).astype(np.float32), dtype=jnp.bfloat16)
+    v_in = jnp.asarray(rng.standard_normal((128, n_kv, d)).astype(np.float32), dtype=jnp.bfloat16)
+    valid = jnp.ones((128,), dtype=jnp.bool_)
+    blk_id = jnp.ones((128,), dtype=jnp.int32)
+    p_off = jnp.arange(128, dtype=jnp.int32)
+    kv_cache = pallas_ozaki_kv.write_tokens(kv_cache, k_in, v_in, valid, blk_id, p_off, lay)
+
+    sealed = pallas_ozaki_kv.seal_pages_xla(
+        kv_cache,
+        jnp.asarray([1, -1], dtype=jnp.int32),
+        lay,
+    )
+    assert sealed.shape == kv_cache.shape
+    # Check K slice 0 stored non-transposed [128, 256] matches slice_along(k, axis=1)
+    k_sl0, _ = pallas_ozaki_kv.slice_along(
+        k_in[:, 0, :].astype(jnp.float32), sw_k, axis=1
+    )
+    got_k0 = sealed[1, lay.slices0, 0].astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(got_k0), np.asarray(k_sl0[0]))
+
+
+def test_biased_router_and_biased_experts_and_2d_ep_tp_0ulp():
+    """Verify biased routing, biased experts, and 2D TP_moe=2 x EP=2 == TP=1, EP=1 0-ULP (incl K_loc=64)."""
+    rng = np.random.default_rng(906)
+    m, h, inter, e_tot, topk = 6, 128, 128, 8, 2  # inter/2 = 64 -> tests K_loc=64 < 128!
+    lin_cfg = (2, 1, 1)
+    down_cfg = (2, 1, 1)
+
+    # 1. Biased routing picks using probs + bias, gathers weights from unbiased probs
+    logits = jnp.asarray(rng.standard_normal((m, e_tot)).astype(np.float32))
+    r_bias = jnp.asarray(rng.standard_normal((e_tot,)).astype(np.float32) * 0.5)
+    tw_b, ti_b = pallas_ozaki_moe.ozaki_bitkey_router_topk_jax(
+        logits, topk=topk, renormalize=True, scoring_func="sigmoid", e_score_correction_bias=r_bias
+    )
+    probs = ozaki_ops.sw_sigmoid(ozaki_ops.ftz_f32(logits))
+    scores_choice = ozaki_ops.ftz_f32(probs + ozaki_ops.ftz_f32(r_bias)[None, :])
+    for row in range(m):
+        expected_ids = np.argsort(-np.asarray(scores_choice[row]), kind="stable")[:topk]
+        np.testing.assert_array_equal(np.asarray(ti_b[row]), expected_ids)
+        raw_w = np.asarray(probs[row])[expected_ids]
+        np.testing.assert_allclose(np.asarray(tw_b[row]), raw_w / raw_w.sum(), rtol=1e-6, atol=1e-6)
+
+    # 2. Full TP=1, EP=1 reference with expert biases
+    x = jnp.asarray(rng.standard_normal((m, h)).astype(np.float32), dtype=jnp.bfloat16)
+    w13 = jnp.asarray(rng.standard_normal((e_tot, h, 2 * inter)).astype(np.float32) * 0.1, dtype=jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((e_tot, inter, h)).astype(np.float32) * 0.1, dtype=jnp.bfloat16)
+    b13 = jnp.asarray(rng.standard_normal((e_tot, 2 * inter)).astype(np.float32) * 0.05)
+    b2 = jnp.asarray(rng.standard_normal((e_tot, h)).astype(np.float32) * 0.05)
+
+    w13_sl, w13_pew = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w13, sw=lin_cfg[1])
+    w2_sl, w2_pew = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w2, sw=down_cfg[1])
+
+    y_ref = pallas_ozaki_moe.ozaki_moe_forward_tp1(
+        x, tw_b, ti_b, w13_sl, w13_pew, w2_sl, w2_pew,
+        lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+        w13_bias=b13, w2_bias=b2,
+    )
+
+    # 3. 2D TP_moe=2 x EP=2 simulation (K_loc = inter // 2 = 64!)
+    ep_size, tp_size = 2, 2
+    e_loc = e_tot // ep_size
+    i_loc = inter // tp_size
+    ye_i32_sum = jnp.zeros((m, topk, h), dtype=jnp.int32)
+
+    for ep_r in range(ep_size):
+        e0, e1 = ep_r * e_loc, (ep_r + 1) * e_loc
+        # Pre-slice w2 using global-over-moe_tp amax (identical to unquantized.py)
+        w2_ep = w2[e0:e1]
+        mx_w2_ep = jnp.max(
+            jnp.abs(ozaki_ops.ftz_bf16(w2_ep).astype(jnp.float32)), axis=1
+        )
+        act_shards, mx_shards = [], []
+        meta = None
+        w2_shards = []
+        for tp_r in range(tp_size):
+            c0, c1 = tp_r * i_loc, (tp_r + 1) * i_loc
+            w13_s = jnp.concatenate(
+                [w13[e0:e1, :, c0:c1], w13[e0:e1, :, inter + c0 : inter + c1]], axis=2
+            )
+            b13_s = jnp.concatenate(
+                [b13[e0:e1, c0:c1], b13[e0:e1, inter + c0 : inter + c1]], axis=1
+            )
+            w2_s = w2_ep[:, c0:c1, :]
+            w13_s_sl, w13_s_pew = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(w13_s, sw=lin_cfg[1])
+            w2_s_sl, w2_s_pew = pallas_ozaki_moe.slice_moe_w_oz_ekn_jax(
+                w2_s, sw=down_cfg[1], mx_global=mx_w2_ep
+            )
+            w2_shards.append((w2_s_sl, w2_s_pew))
+            act_loc, mx_loc, order, sorted_le, gs, n_loc, is_loc = (
+                pallas_ozaki_moe.ozaki_moe_w13_act_ep_tp(
+                    x, ti_b, jnp.int32(e0), w13_s_sl, w13_s_pew,
+                    lin_cfg=lin_cfg, use_pallas=False, w13_bias=b13_s,
+                )
+            )
+            act_shards.append(act_loc)
+            mx_shards.append(mx_loc)
+            meta = (order, sorted_le, gs, n_loc, is_loc)
+
+        mx_glob = jnp.maximum(mx_shards[0], mx_shards[1])
+        order, sorted_le, gs, n_loc, is_loc = meta
+        g_cat_sum = None
+        eh_dn_ref = None
+        for tp_r in range(tp_size):
+            g_loc, eh_dn = pallas_ozaki_moe.ozaki_moe_w2_raw_tp(
+                act_shards[tp_r], mx_glob, w2_shards[tp_r][0], gs,
+                down_cfg=down_cfg, use_pallas=False,
+            )
+            g_cat_sum = g_loc if g_cat_sum is None else (g_cat_sum + g_loc)
+            eh_dn_ref = eh_dn
+
+        # Only moe_tp_rank == 0 emits non-zero bitcast int32 before EP AllReduce(SUM)
+        for tp_r in range(tp_size):
+            ye_r = pallas_ozaki_moe.ozaki_moe_epilogue_ep_tp(
+                g_cat_sum, eh_dn_ref, w2_shards[tp_r][1], sorted_le, order, n_loc, is_loc,
+                num_tokens=m, topk=topk, w2_bias=b2[e0:e1],
+            )
+            if tp_r != 0:
+                ye_r = jnp.zeros_like(ye_r)
+            ye_i32_sum = ye_i32_sum + ye_r
+
+    y_2d = pallas_ozaki_moe.ozaki_moe_ep_combine_f32(ye_i32_sum, tw_b)
+    np.testing.assert_array_equal(
+        np.asarray(y_2d, dtype=np.float32).view(np.int32),
+        np.asarray(y_ref, dtype=np.float32).view(np.int32),
+    )
+
+
+def test_gdn_pool_layout_disabled_under_zero_tim(monkeypatch):
+    """Non-pooled GDN layout is selected by default when TPU_ZERO_TIM_MODE != 'off'."""
+    from vllm_torchtpu import gdn_pool_layout
+
+    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "w8_oz2")
+    assert not gdn_pool_layout.unified_kv_layout_enabled_for_architecture(
+        "Qwen3_5MoeForConditionalGeneration"
+    )
+    monkeypatch.setenv("TPU_ZERO_TIM_MODE", "off")
+    assert gdn_pool_layout.unified_kv_layout_enabled_for_architecture(
+        "Qwen3_5MoeForConditionalGeneration"
+    )

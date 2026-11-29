@@ -105,6 +105,11 @@ def unified_kv_layout_enabled_for_architecture(architecture: str | None) -> bool
     override = tpu_envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL
     if override is not None:
         return override
+    if tpu_envs.TPU_ZERO_TIM_MODE != "off":
+        # Zero-TIM FullAttn requires the 5D HEAD_ALONG_SUBLANE / pre-sliced KV
+        # cache; keep hybrid GDN models on per-layer (conv_state, recurrent_state)
+        # + 5D FullAttn KV caches unless the user explicitly overrides.
+        return False
     return architecture in POOLED_GDN_ARCHITECTURES
 
 

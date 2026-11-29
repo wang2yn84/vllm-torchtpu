@@ -983,6 +983,32 @@ class TPUWorker(WorkerBase):
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
+    def reload_zero_tim_weights(self) -> None:
+        """Re-slice all Zero-TIM Ozaki/hybrid weight buffers after RL weight reload."""
+        if envs.TPU_ZERO_TIM_MODE == "off" or self.model_runner is None:
+            return
+        from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+            finalize_reload_zero_tim,
+        )
+
+        finalize_reload_zero_tim(self.model_runner.model, self.model_runner.device)
+
+    def reload_weights(self, *args, **kwargs):
+        """Reload model weights with Zero-TIM buffer realloc + re-slicing."""
+        if envs.TPU_ZERO_TIM_MODE != "off" and self.model_runner is not None:
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                finalize_reload_zero_tim,
+                prepare_for_reload_zero_tim,
+            )
+
+            prepare_for_reload_zero_tim(self.model_runner.model)
+            result = super().reload_weights(*args, **kwargs)
+            finalize_reload_zero_tim(
+                self.model_runner.model, self.model_runner.device
+            )
+            return result
+        return super().reload_weights(*args, **kwargs)
+
     def sync_weights(
         self,
         updated_weights,
@@ -990,12 +1016,24 @@ class TPUWorker(WorkerBase):
         transpose_keys: dict[str, tuple[int]],
         reshard_fn=None,
     ) -> None:
-        return self.model_runner._sync_weights(
+        if envs.TPU_ZERO_TIM_MODE != "off":
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                finalize_reload_zero_tim,
+                prepare_for_reload_zero_tim,
+            )
+
+            prepare_for_reload_zero_tim(self.model_runner.model)
+        res = self.model_runner._sync_weights(
             updated_weights=updated_weights,
             mappings=mappings,
             transpose_keys=transpose_keys,
             reshard_fn=reshard_fn,
         )
+        if envs.TPU_ZERO_TIM_MODE != "off":
+            finalize_reload_zero_tim(
+                self.model_runner.model, self.model_runner.device
+            )
+        return res
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():

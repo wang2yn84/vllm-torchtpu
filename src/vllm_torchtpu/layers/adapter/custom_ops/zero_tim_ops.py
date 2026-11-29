@@ -309,6 +309,7 @@ def prebuild_zero_tim_ops(eps_values: tuple[float, ...] = (1e-6, 1e-5)) -> None:
     """Build and cache all Zero-TIM pallas.jax_op wrappers outside tracing."""
     spec = _active_spec()
     _ensure_gemm_ops(*spec.lin_cfg, use_pallas=spec.use_pallas, out_fp32=False)
+    _ensure_gemm_ops(*spec.lin_cfg, use_pallas=spec.use_pallas, out_fp32=True)
     _ensure_gemm_ops(*spec.lm_cfg, use_pallas=spec.use_pallas, out_fp32=True)
     _ensure_gemm_ops(
         *spec.effective_gate_cfg, use_pallas=spec.use_pallas, out_fp32=True
@@ -343,6 +344,35 @@ def prebuild_zero_tim_ops(eps_values: tuple[float, ...] = (1e-6, 1e-5)) -> None:
             )
         )
         _ops["epilogue_bf16"] = op_epi
+
+    if "epilogue_f32" not in _ops:
+        op_epi_f32 = pallas.jax_op(
+            "pallas::ozaki_epilogue_f32_pew", PO.oz_epilogue_f32
+        )
+        op_epi_f32.register_fake(
+            lambda g_cat, eh, pew: torch.empty(
+                (g_cat.shape[1], g_cat.shape[2]),
+                device=g_cat.device,
+                dtype=torch.float32,
+            )
+        )
+        _ops["epilogue_f32"] = op_epi_f32
+
+    if "sigmoid_gate_mul_bf16" not in _ops:
+        op_sgm_bf = pallas.jax_op(
+            "pallas::ozaki_sigmoid_gate_mul_bf16", OZ.sigmoid_gate_mul_sw
+        )
+        op_sgm_bf.register_fake(lambda x, g: torch.empty_like(x))
+        _ops["sigmoid_gate_mul_bf16"] = op_sgm_bf
+
+    if "sigmoid_gate_mul_f32" not in _ops:
+        op_sgm_f32 = pallas.jax_op(
+            "pallas::ozaki_sigmoid_gate_mul_f32", OZ.sigmoid_gate_mul_sw
+        )
+        op_sgm_f32.register_fake(
+            lambda x, g: torch.empty(x.shape, device=x.device, dtype=torch.float32)
+        )
+        _ops["sigmoid_gate_mul_f32"] = op_sgm_f32
 
     if "ftz_bf16" not in _ops:
         op_ftz = pallas.jax_op("pallas::ozaki_ftz_bf16", OZ.ftz_bf16)
@@ -417,6 +447,25 @@ def _ensure_rmsnorm_ops(eps: float) -> None:
             lambda x, res, w: (torch.empty_like(res), torch.empty_like(res))
         )
         _ops[key_add] = op_add
+
+    key_gated = ("rmsnorm_gated", eps)
+    if key_gated not in _ops:
+        eps_tag = f"{eps:.1e}".replace("-", "m").replace(".", "p")
+
+        def _rms_gated_fn(
+            x: jax.Array, z: jax.Array, w: jax.Array
+        ) -> jax.Array:
+            return OZ.rms_norm_gated_sw(x, z, w, eps=eps)
+
+        op_gated = pallas.jax_op(
+            f"pallas::ozaki_rmsnorm_gated_{eps_tag}", _rms_gated_fn
+        )
+        op_gated.register_fake(
+            lambda x, z, w: torch.empty(
+                x.shape, device=x.device, dtype=torch.bfloat16
+            )
+        )
+        _ops[key_gated] = op_gated
 
 
 def build_ozaki_rpa_op(sm_scale: float) -> Any:
@@ -519,6 +568,23 @@ def ozaki_row_amax_ftz(x: torch.Tensor) -> torch.Tensor:
     return _ops["row_amax_ftz"](x)
 
 
+def _set_or_copy_buffer(
+    module: torch.nn.Module, name: str, tensor: torch.Tensor
+) -> torch.Tensor:
+    """Update an existing Zero-TIM buffer in-place so torch.compile keeps live weights."""
+    existing = module._buffers.get(name)
+    if (
+        existing is not None
+        and existing.shape == tensor.shape
+        and existing.dtype == tensor.dtype
+        and existing.device == tensor.device
+    ):
+        existing.copy_(tensor)
+        return existing
+    module.register_buffer(name, tensor, persistent=False)
+    return tensor
+
+
 def preslice_weight_kn(
     module: torch.nn.Module,
     w_nk: torch.Tensor,
@@ -577,10 +643,8 @@ def preslice_weight_kn(
 
     bufs: list[torch.Tensor] = []
     for idx, ws in enumerate(w_slices):
-        module.register_buffer(f"{prefix}w{idx}", ws, persistent=False)
-        bufs.append(ws)
-    module.register_buffer(f"{prefix}pew", pew, persistent=False)
-    bufs.append(pew)
+        bufs.append(_set_or_copy_buffer(module, f"{prefix}w{idx}", ws))
+    bufs.append(_set_or_copy_buffer(module, f"{prefix}pew", pew))
     setattr(module, f"{prefix}n_orig", n_orig)
     setattr(module, f"{prefix}sw", sw)
     return bufs
@@ -640,6 +704,75 @@ def ozaki_epilogue_bf16(
     return _ops["epilogue_bf16"](g_cat, eh, pew)
 
 
+def ozaki_epilogue_f32(
+    g_cat: torch.Tensor, eh: torch.Tensor, pew: torch.Tensor
+) -> torch.Tensor:
+    return _ops["epilogue_f32"](g_cat, eh, pew)
+
+
+def ozaki_sigmoid_gate_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    key = (
+        "sigmoid_gate_mul_f32"
+        if x.dtype == torch.float32
+        else "sigmoid_gate_mul_bf16"
+    )
+    return _ops[key](x, gate)
+
+
+def ozaki_rms_norm_gated(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    key = ("rmsnorm_gated", float(eps))
+    if key not in _ops:
+        _ensure_rmsnorm_ops(float(eps))
+    return _ops[key](x, z, weight)
+
+
+def ozaki_shared_expert_forward_f32(
+    x: torch.Tensor,
+    shared_experts: torch.nn.Module,
+    *,
+    extra_gate: torch.nn.Module | None = None,
+) -> torch.Tensor:
+    """Canonical Zero-TIM shared expert + optional gate returning exact reduced FP32.
+
+    Used inside VllmMoERunner so Qwen3MoeMLP.forward stays BF16 for dense layers
+    while MoE layers avoid lossy BF16 TP all-reduce on shared_output.
+    """
+    from torch.distributed import _functional_collectives as funcol
+    from vllm.distributed import get_tp_group
+
+    gate_up = ozaki_col_mm(x, shared_experts.gate_up_proj, out_fp32=False)
+    act = ozaki_silu_mul(gate_up)
+    down = shared_experts.down_proj
+    tp_size = int(getattr(down, "tp_size", 1))
+    if tp_size > 1:
+        orig_shape = act.shape[:-1]
+        mx_loc = ozaki_row_amax_ftz(act)
+        tp_dev_group = get_tp_group().device_group
+        mx_global = funcol.all_reduce(mx_loc, "max", tp_dev_group)
+        if isinstance(mx_global, funcol.AsyncCollectiveTensor):
+            mx_global = funcol.wait_tensor(mx_global)
+        g_cat_loc, eh = ozaki_row_gemm_raw(act, mx_global, down)
+        g_cat_global = funcol.all_reduce(g_cat_loc, "sum", tp_dev_group)
+        if isinstance(g_cat_global, funcol.AsyncCollectiveTensor):
+            g_cat_global = funcol.wait_tensor(g_cat_global)
+        pew = getattr(down, "_ozaki_pew")
+        n_orig = int(getattr(down, "_ozaki_n_orig", pew.shape[0]))
+        out_f32 = ozaki_epilogue_f32(g_cat_global, eh, pew)
+        if out_f32.shape[-1] != n_orig:
+            out_f32 = out_f32[:, :n_orig]
+        out_f32 = out_f32.reshape(*orig_shape, n_orig)
+    else:
+        out_f32 = ozaki_col_mm(act, down, out_fp32=True)
+
+    expert_gate = getattr(shared_experts, "expert_gate", None) or extra_gate
+    if expert_gate is not None:
+        gate_logits = ozaki_col_mm(x, expert_gate, out_fp32=True, is_gate=True)
+        out_f32 = ozaki_sigmoid_gate_mul(out_f32, gate_logits)
+    return out_f32
+
+
 def ozaki_rmsnorm(
     x: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> torch.Tensor:
@@ -672,13 +805,45 @@ def ozaki_vocab_log_norm(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return _ops["vocab_log_norm"](logits)
 
 
-def prepare_zero_tim_model(model: torch.nn.Module, device: torch.device) -> None:
+def _maybe_free_bf16_param(
+    module: torch.nn.Module, param_name: str, *, protected_ids: set[int]
+) -> None:
+    """Release dead BF16 weight storage when TPU_ZERO_TIM_FREE_BF16=1 (reload-safe)."""
+    if not envs.TPU_ZERO_TIM_FREE_BF16:
+        return
+    param = getattr(module, param_name, None)
+    if not isinstance(param, torch.nn.Parameter) or param.numel() == 0:
+        return
+    if id(param) in protected_ids:
+        return
+    meta = getattr(module, "_ozaki_orig_weight_meta", None)
+    if meta is None:
+        meta = {}
+        setattr(module, "_ozaki_orig_weight_meta", meta)
+    meta[param_name] = (tuple(param.shape), param.dtype, param.device)
+    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+
+
+def prepare_for_reload_zero_tim(model: torch.nn.Module) -> None:
+    """Restore empty BF16 parameters freed by TPU_ZERO_TIM_FREE_BF16 before load_weights."""
+    for module in model.modules():
+        meta = getattr(module, "_ozaki_orig_weight_meta", None)
+        if not meta:
+            continue
+        for param_name, (shape, dtype, device) in meta.items():
+            param = getattr(module, param_name, None)
+            if isinstance(param, torch.nn.Parameter) and param.numel() == 0:
+                param.data = torch.empty(shape, dtype=dtype, device=device)
+
+
+def prepare_zero_tim_model(
+    model: torch.nn.Module, device: torch.device, *, force_reslice: bool = False
+) -> None:
     """Prebuild all Zero-TIM pallas.jax_ops and static buffers outside tracing.
 
-    Called at the end of TPUModelRunner.load_model() (and safe to re-call after
-    weight reloads) so Dynamo never sees buffer creation or NumPy table init.
+    Called at the end of TPUModelRunner.load_model() and after weight reloads
+    (`force_reslice=True`) so Dynamo never sees buffer creation or NumPy table init.
     """
-    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,
@@ -689,32 +854,69 @@ def prepare_zero_tim_model(model: torch.nn.Module, device: torch.device) -> None
     prebuild_zero_tim_ops()
     to_sync: list[torch.Tensor] = []
 
+    # Never free embed_tokens weights even if lm_head ties to them.
+    protected_ids: set[int] = set()
     for module in model.modules():
-        if isinstance(module, RotaryEmbedding) and getattr(
-            module, "is_neox_style", False
+        if isinstance(module, VocabParallelEmbedding) and not isinstance(
+            module, ParallelLMHead
         ):
-            base = float(getattr(module, "base", 1000000.0))
-            max_pos = int(module.cos_sin_cache.shape[0])
-            c_np, s_np = rope_tables_sw_np(max_pos, module.rotary_dim, base)
-            c_t = torch.from_numpy(c_np).to(dtype=torch.bfloat16, device=device)
-            s_t = torch.from_numpy(s_np).to(dtype=torch.bfloat16, device=device)
-            module.register_buffer("_ozaki_cos_full", c_t, persistent=False)
-            module.register_buffer("_ozaki_sin_full", s_t, persistent=False)
-            to_sync.extend([c_t, s_t])
+            w = getattr(module, "weight", None)
+            if w is not None:
+                protected_ids.add(id(w))
+
+    for module in model.modules():
+        if (
+            hasattr(module, "cos_sin_cache")
+            and hasattr(module, "rotary_dim")
+            and getattr(module, "is_neox_style", False)
+        ):
+            if not hasattr(module, "_ozaki_cos_full"):
+                base = float(getattr(module, "base", 1000000.0))
+                max_pos = max(
+                    int(module.cos_sin_cache.shape[0]),
+                    int(getattr(module, "max_position_embeddings", 0)),
+                )
+                if max_pos > 0:
+                    c_np, s_np = rope_tables_sw_np(max_pos, module.rotary_dim, base)
+                    c_t = torch.from_numpy(c_np).to(
+                        dtype=torch.bfloat16, device=device
+                    )
+                    s_t = torch.from_numpy(s_np).to(
+                        dtype=torch.bfloat16, device=device
+                    )
+                    module.register_buffer("_ozaki_cos_full", c_t, persistent=False)
+                    module.register_buffer("_ozaki_sin_full", s_t, persistent=False)
+                    to_sync.extend([c_t, s_t])
 
         impl = getattr(module, "impl", None)
         if impl is not None and hasattr(impl, "scale") and hasattr(impl, "_kernel_registry"):
             build_ozaki_rpa_op(float(impl.scale))
 
-    # Pre-slice GateLinear modules that bypassed VllmUnquantizedLinearMethod
-    # (e.g. OlmoeMoE constructs GateLinear with quant_config=None).
+    # Pre-slice GateLinear and shared_expert_gate modules that bypassed
+    # VllmUnquantizedLinearMethod (e.g. quant_config=None).
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
     from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 
+    gate_modules: list[torch.nn.Module] = []
+    seen_gate_ids: set[int] = set()
     for module in model.modules():
-        if isinstance(module, GateLinear) and not hasattr(module, "_ozaki_gate_w0"):
+        if isinstance(module, GateLinear) and id(module) not in seen_gate_ids:
+            gate_modules.append(module)
+            seen_gate_ids.add(id(module))
+        for attr in ("shared_expert_gate", "expert_gate"):
+            g = getattr(module, attr, None)
+            if (
+                g is not None
+                and hasattr(g, "weight")
+                and id(g) not in seen_gate_ids
+            ):
+                gate_modules.append(g)
+                seen_gate_ids.add(id(g))
+
+    for module in gate_modules:
+        if force_reslice or not hasattr(module, "_ozaki_gate_w0"):
             w = module.weight.data
-            if w.dim() == 2:
+            if w.dim() == 2 and w.numel() > 0:
                 w_nk = (
                     w.transpose(0, 1).contiguous()
                     if getattr(module, WEIGHT_FLIPPED_ATTR, False)
@@ -722,18 +924,38 @@ def prepare_zero_tim_model(model: torch.nn.Module, device: torch.device) -> None
                 )
                 mx = ozaki_row_amax_ftz(w_nk)
                 to_sync.extend(preslice_weight_kn(module, w_nk, mx, is_gate=True))
+                _maybe_free_bf16_param(module, "weight", protected_ids=protected_ids)
 
     # Pre-slice lm_head (including tied embed_tokens) into separate [K, N_pad] buffers.
     lm_head = getattr(model, "lm_head", None)
     if isinstance(lm_head, (ParallelLMHead, VocabParallelEmbedding)):
-        w_nk = lm_head.weight.data.contiguous()
-        mx = ozaki_row_amax_ftz(w_nk)
-        to_sync.extend(
-            preslice_weight_kn(lm_head, w_nk, mx, is_lm_head=True)
-        )
+        w = lm_head.weight.data
+        if w.dim() == 2 and w.numel() > 0:
+            w_nk = w.contiguous()
+            mx = ozaki_row_amax_ftz(w_nk)
+            to_sync.extend(
+                preslice_weight_kn(lm_head, w_nk, mx, is_lm_head=True)
+            )
+            _maybe_free_bf16_param(lm_head, "weight", protected_ids=protected_ids)
 
     if to_sync and device.type == "tpu":
         synchronize_tensors(to_sync)
+
+
+def finalize_reload_zero_tim(model: torch.nn.Module, device: torch.device) -> None:
+    """Re-slice ALL Zero-TIM linear, MoE, gate, and lm_head buffers after RL weight reload."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedFusedMoEMethod,
+        VllmUnquantizedLinearMethod,
+    )
+
+    for module in model.modules():
+        qm = getattr(module, "quant_method", None)
+        if isinstance(
+            qm, (VllmUnquantizedLinearMethod, VllmUnquantizedFusedMoEMethod)
+        ):
+            qm.process_weights_after_loading(module)
+    prepare_zero_tim_model(model, device, force_reslice=True)
 
 
 # ============================ MoE Zero-TIM Ops ===============================
@@ -781,32 +1003,56 @@ def _ensure_slice_moe_w_op(sw: int) -> Any:
 
 
 def _ensure_moe_router_op(
-    topk: int, renormalize: bool, scoring_func: str
+    topk: int, renormalize: bool, scoring_func: str, *, has_bias: bool = False
 ) -> Any:
-    key = ("moe_router", int(topk), bool(renormalize), str(scoring_func))
+    key = ("moe_router", int(topk), bool(renormalize), str(scoring_func), bool(has_bias))
     if key in _ops:
         return _ops[key]
 
-    def _route(router_logits: jax.Array) -> tuple[jax.Array, jax.Array]:
-        return PM.ozaki_bitkey_router_topk_jax(
-            router_logits,
-            topk=int(topk),
-            renormalize=bool(renormalize),
-            scoring_func=str(scoring_func),
-        )
+    tag = f"k{topk}_r{int(renormalize)}_{scoring_func}{'_b' if has_bias else ''}"
+    if has_bias:
+        def _route_b(
+            router_logits: jax.Array, e_score_correction_bias: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return PM.ozaki_bitkey_router_topk_jax(
+                router_logits,
+                topk=int(topk),
+                renormalize=bool(renormalize),
+                scoring_func=str(scoring_func),
+                e_score_correction_bias=e_score_correction_bias,
+            )
 
-    tag = f"k{topk}_r{int(renormalize)}_{scoring_func}"
-    op = pallas.jax_op(f"pallas::ozaki_moe_router_{tag}", _route)
-    op.register_fake(
-        lambda lg: (
-            torch.empty(
-                (lg.shape[0], int(topk)), device=lg.device, dtype=torch.float32
-            ),
-            torch.empty(
-                (lg.shape[0], int(topk)), device=lg.device, dtype=torch.int32
-            ),
+        op = pallas.jax_op(f"pallas::ozaki_moe_router_{tag}", _route_b)
+        op.register_fake(
+            lambda lg, bias: (
+                torch.empty(
+                    (lg.shape[0], int(topk)), device=lg.device, dtype=torch.float32
+                ),
+                torch.empty(
+                    (lg.shape[0], int(topk)), device=lg.device, dtype=torch.int32
+                ),
+            )
         )
-    )
+    else:
+        def _route(router_logits: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return PM.ozaki_bitkey_router_topk_jax(
+                router_logits,
+                topk=int(topk),
+                renormalize=bool(renormalize),
+                scoring_func=str(scoring_func),
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_router_{tag}", _route)
+        op.register_fake(
+            lambda lg: (
+                torch.empty(
+                    (lg.shape[0], int(topk)), device=lg.device, dtype=torch.float32
+                ),
+                torch.empty(
+                    (lg.shape[0], int(topk)), device=lg.device, dtype=torch.int32
+                ),
+            )
+        )
     _ops[key] = op
     return op
 
@@ -815,8 +1061,10 @@ def _ensure_moe_tp1_op(
     lin_cfg: tuple[int, int, int],
     down_cfg: tuple[int, int, int],
     use_pallas: bool,
+    *,
+    has_bias: bool = False,
 ) -> Any:
-    key = ("moe_tp1", lin_cfg, down_cfg, use_pallas)
+    key = ("moe_tp1", lin_cfg, down_cfg, use_pallas, bool(has_bias))
     if key in _ops:
         return _ops[key]
 
@@ -825,69 +1073,88 @@ def _ensure_moe_tp1_op(
     tag = (
         f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_"
         f"d{down_cfg[0]}x{sw_dn}m{down_cfg[2]}_"
-        f"{'pal' if use_pallas else 'xla'}"
+        f"{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
     )
 
-    def _fn(
-        x: jax.Array,
-        topw: jax.Array,
-        topi: jax.Array,
-        w13_sl: jax.Array,
-        w13_pew: jax.Array,
-        w2_sl: jax.Array,
-        w2_pew: jax.Array,
-    ) -> jax.Array:
-        return PM.ozaki_moe_forward_tp1(
-            x,
-            topw,
-            topi,
-            tuple(w13_sl[i] for i in range(sw_lin)),
-            w13_pew,
-            tuple(w2_sl[i] for i in range(sw_dn)),
-            w2_pew,
-            lin_cfg=lin_cfg,
-            down_cfg=down_cfg,
-            use_pallas=use_pallas,
-        )
+    if has_bias:
+        def _fn_b(
+            x: jax.Array,
+            topw: jax.Array,
+            topi: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+            w2_sl: jax.Array,
+            w2_pew: jax.Array,
+            w13_bias: jax.Array,
+            w2_bias: jax.Array,
+        ) -> jax.Array:
+            return PM.ozaki_moe_forward_tp1(
+                x,
+                topw,
+                topi,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                tuple(w2_sl[i] for i in range(sw_dn)),
+                w2_pew,
+                lin_cfg=lin_cfg,
+                down_cfg=down_cfg,
+                use_pallas=use_pallas,
+                w13_bias=w13_bias,
+                w2_bias=w2_bias,
+            )
 
-    op = pallas.jax_op(f"pallas::ozaki_moe_tp1_{tag}", _fn)
-    op.register_fake(
-        lambda x, topw, topi, w13_sl, w13_pew, w2_sl, w2_pew: torch.empty(
-            (x.shape[0], x.shape[1]), device=x.device, dtype=torch.float32
+        op = pallas.jax_op(f"pallas::ozaki_moe_tp1_{tag}", _fn_b)
+        op.register_fake(
+            lambda x, topw, topi, w13_sl, w13_pew, w2_sl, w2_pew, b13, b2: torch.empty(
+                (x.shape[0], x.shape[1]), device=x.device, dtype=torch.float32
+            )
         )
-    )
+    else:
+        def _fn(
+            x: jax.Array,
+            topw: jax.Array,
+            topi: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+            w2_sl: jax.Array,
+            w2_pew: jax.Array,
+        ) -> jax.Array:
+            return PM.ozaki_moe_forward_tp1(
+                x,
+                topw,
+                topi,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                tuple(w2_sl[i] for i in range(sw_dn)),
+                w2_pew,
+                lin_cfg=lin_cfg,
+                down_cfg=down_cfg,
+                use_pallas=use_pallas,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_tp1_{tag}", _fn)
+        op.register_fake(
+            lambda x, topw, topi, w13_sl, w13_pew, w2_sl, w2_pew: torch.empty(
+                (x.shape[0], x.shape[1]), device=x.device, dtype=torch.float32
+            )
+        )
     _ops[key] = op
     return op
 
 
 def _ensure_moe_w13_act_tp_op(
-    lin_cfg: tuple[int, int, int], use_pallas: bool
+    lin_cfg: tuple[int, int, int], use_pallas: bool, *, has_bias: bool = False
 ) -> Any:
-    key = ("moe_w13_act_tp", lin_cfg, use_pallas)
+    key = ("moe_w13_act_tp", lin_cfg, use_pallas, bool(has_bias))
     if key in _ops:
         return _ops[key]
 
     sw_lin = lin_cfg[1]
-    tag = f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_{'pal' if use_pallas else 'xla'}"
+    tag = f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
 
-    def _fn(
-        x: jax.Array,
-        topi: jax.Array,
-        w13_sl: jax.Array,
-        w13_pew: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        return PM.ozaki_moe_w13_act_tp(
-            x,
-            topi,
-            tuple(w13_sl[i] for i in range(sw_lin)),
-            w13_pew,
-            lin_cfg=lin_cfg,
-            use_pallas=use_pallas,
-        )
-
-    op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_tp_{tag}", _fn)
-    op.register_fake(
-        lambda x, topi, w13_sl, w13_pew: (
+    def _fake(x, topi, w13_sl, w13_pew, *extra):
+        del w13_pew, extra
+        return (
             torch.empty(
                 (x.shape[0] * topi.shape[1], w13_sl.shape[3] // 2),
                 device=x.device,
@@ -912,7 +1179,44 @@ def _ensure_moe_w13_act_tp_op(
                 (w13_sl.shape[1],), device=x.device, dtype=torch.int32
             ),
         )
-    )
+
+    if has_bias:
+        def _fn_b(
+            x: jax.Array,
+            topi: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+            w13_bias: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+            return PM.ozaki_moe_w13_act_tp(
+                x,
+                topi,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                lin_cfg=lin_cfg,
+                use_pallas=use_pallas,
+                w13_bias=w13_bias,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_tp_{tag}", _fn_b)
+    else:
+        def _fn(
+            x: jax.Array,
+            topi: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+            return PM.ozaki_moe_w13_act_tp(
+                x,
+                topi,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                lin_cfg=lin_cfg,
+                use_pallas=use_pallas,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_tp_{tag}", _fn)
+    op.register_fake(_fake)
     _ops[key] = op
     return op
 
@@ -960,19 +1264,52 @@ def _ensure_moe_w2_raw_tp_op(
     return op
 
 
-def _ensure_moe_epi_combine_tp_op() -> Any:
-    key = "moe_epi_combine_tp"
+def _ensure_moe_epi_combine_tp_op(*, has_bias: bool = False) -> Any:
+    key = ("moe_epi_combine_tp", bool(has_bias))
     if key not in _ops:
-        op = pallas.jax_op(
-            "pallas::ozaki_moe_epi_combine_tp", PM.ozaki_moe_epilogue_combine_tp
-        )
-        op.register_fake(
-            lambda g_cat, eh, pew, sorted_e, order, topw: torch.empty(
-                (topw.shape[0], g_cat.shape[2]),
-                device=g_cat.device,
-                dtype=torch.float32,
+        if has_bias:
+            def _epi_b(
+                g_cat: jax.Array,
+                eh: jax.Array,
+                pew: jax.Array,
+                sorted_e: jax.Array,
+                order: jax.Array,
+                topw: jax.Array,
+                w2_bias: jax.Array,
+            ) -> jax.Array:
+                return PM.ozaki_moe_epilogue_combine_tp(
+                    g_cat, eh, pew, sorted_e, order, topw, w2_bias=w2_bias
+                )
+
+            op = pallas.jax_op("pallas::ozaki_moe_epi_combine_tp_b", _epi_b)
+            op.register_fake(
+                lambda g_cat, eh, pew, sorted_e, order, topw, w2_bias: torch.empty(
+                    (topw.shape[0], g_cat.shape[2]),
+                    device=g_cat.device,
+                    dtype=torch.float32,
+                )
             )
-        )
+        else:
+            def _epi(
+                g_cat: jax.Array,
+                eh: jax.Array,
+                pew: jax.Array,
+                sorted_e: jax.Array,
+                order: jax.Array,
+                topw: jax.Array,
+            ) -> jax.Array:
+                return PM.ozaki_moe_epilogue_combine_tp(
+                    g_cat, eh, pew, sorted_e, order, topw
+                )
+
+            op = pallas.jax_op("pallas::ozaki_moe_epi_combine_tp", _epi)
+            op.register_fake(
+                lambda g_cat, eh, pew, sorted_e, order, topw: torch.empty(
+                    (topw.shape[0], g_cat.shape[2]),
+                    device=g_cat.device,
+                    dtype=torch.float32,
+                )
+            )
         _ops[key] = op
     return _ops[key]
 
@@ -981,8 +1318,10 @@ def _ensure_moe_ep_local_op(
     lin_cfg: tuple[int, int, int],
     down_cfg: tuple[int, int, int],
     use_pallas: bool,
+    *,
+    has_bias: bool = False,
 ) -> Any:
-    key = ("moe_ep_local", lin_cfg, down_cfg, use_pallas)
+    key = ("moe_ep_local", lin_cfg, down_cfg, use_pallas, bool(has_bias))
     if key in _ops:
         return _ops[key]
 
@@ -991,41 +1330,233 @@ def _ensure_moe_ep_local_op(
     tag = (
         f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_"
         f"d{down_cfg[0]}x{sw_dn}m{down_cfg[2]}_"
-        f"{'pal' if use_pallas else 'xla'}"
+        f"{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
     )
 
-    def _fn(
-        x: jax.Array,
-        topi: jax.Array,
-        experts_start: jax.Array,
-        w13_sl: jax.Array,
-        w13_pew: jax.Array,
-        w2_sl: jax.Array,
-        w2_pew: jax.Array,
-    ) -> jax.Array:
-        return PM.ozaki_moe_forward_ep_local(
-            x,
-            topi,
-            experts_start,
-            tuple(w13_sl[i] for i in range(sw_lin)),
-            w13_pew,
-            tuple(w2_sl[i] for i in range(sw_dn)),
-            w2_pew,
-            lin_cfg=lin_cfg,
-            down_cfg=down_cfg,
-            use_pallas=use_pallas,
-        )
+    if has_bias:
+        def _fn_b(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+            w2_sl: jax.Array,
+            w2_pew: jax.Array,
+            w13_bias: jax.Array,
+            w2_bias: jax.Array,
+        ) -> jax.Array:
+            return PM.ozaki_moe_forward_ep_local(
+                x,
+                topi,
+                experts_start,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                tuple(w2_sl[i] for i in range(sw_dn)),
+                w2_pew,
+                lin_cfg=lin_cfg,
+                down_cfg=down_cfg,
+                use_pallas=use_pallas,
+                w13_bias=w13_bias,
+                w2_bias=w2_bias,
+            )
 
-    op = pallas.jax_op(f"pallas::ozaki_moe_ep_local_{tag}", _fn)
-    op.register_fake(
-        lambda x, topi, experts_start, w13_sl, w13_pew, w2_sl, w2_pew: torch.empty(
-            (x.shape[0], topi.shape[1], x.shape[1]),
-            device=x.device,
-            dtype=torch.int32,
+        op = pallas.jax_op(f"pallas::ozaki_moe_ep_local_{tag}", _fn_b)
+        op.register_fake(
+            lambda x, topi, experts_start, w13_sl, w13_pew, w2_sl, w2_pew, b13, b2: torch.empty(
+                (x.shape[0], topi.shape[1], x.shape[1]),
+                device=x.device,
+                dtype=torch.int32,
+            )
         )
-    )
+    else:
+        def _fn(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+            w2_sl: jax.Array,
+            w2_pew: jax.Array,
+        ) -> jax.Array:
+            return PM.ozaki_moe_forward_ep_local(
+                x,
+                topi,
+                experts_start,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                tuple(w2_sl[i] for i in range(sw_dn)),
+                w2_pew,
+                lin_cfg=lin_cfg,
+                down_cfg=down_cfg,
+                use_pallas=use_pallas,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_ep_local_{tag}", _fn)
+        op.register_fake(
+            lambda x, topi, experts_start, w13_sl, w13_pew, w2_sl, w2_pew: torch.empty(
+                (x.shape[0], topi.shape[1], x.shape[1]),
+                device=x.device,
+                dtype=torch.int32,
+            )
+        )
     _ops[key] = op
     return op
+
+
+def _ensure_moe_w13_act_ep_tp_op(
+    lin_cfg: tuple[int, int, int], use_pallas: bool, *, has_bias: bool = False
+) -> Any:
+    key = ("moe_w13_act_ep_tp", lin_cfg, use_pallas, bool(has_bias))
+    if key in _ops:
+        return _ops[key]
+
+    sw_lin = lin_cfg[1]
+    tag = f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
+
+    def _fake(x, topi, experts_start, w13_sl, w13_pew, *extra):
+        del experts_start, w13_pew, extra
+        mk = x.shape[0] * topi.shape[1]
+        return (
+            torch.empty(
+                (mk, w13_sl.shape[3] // 2), device=x.device, dtype=torch.bfloat16
+            ),
+            torch.empty((mk,), device=x.device, dtype=torch.float32),
+            torch.empty((mk,), device=x.device, dtype=torch.int32),
+            torch.empty((mk,), device=x.device, dtype=torch.int32),
+            torch.empty((w13_sl.shape[1],), device=x.device, dtype=torch.int32),
+            torch.empty((), device=x.device, dtype=torch.int32),
+            torch.empty((mk,), device=x.device, dtype=torch.int32),
+        )
+
+    if has_bias:
+        def _fn_b(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+            w13_bias: jax.Array,
+        ) -> tuple[
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+        ]:
+            return PM.ozaki_moe_w13_act_ep_tp(
+                x,
+                topi,
+                experts_start,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                lin_cfg=lin_cfg,
+                use_pallas=use_pallas,
+                w13_bias=w13_bias,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_ep_tp_{tag}", _fn_b)
+    else:
+        def _fn(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_sl: jax.Array,
+            w13_pew: jax.Array,
+        ) -> tuple[
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+        ]:
+            return PM.ozaki_moe_w13_act_ep_tp(
+                x,
+                topi,
+                experts_start,
+                tuple(w13_sl[i] for i in range(sw_lin)),
+                w13_pew,
+                lin_cfg=lin_cfg,
+                use_pallas=use_pallas,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_ep_tp_{tag}", _fn)
+    op.register_fake(_fake)
+    _ops[key] = op
+    return op
+
+
+def _ensure_moe_epi_ep_tp_op(topk: int, *, has_bias: bool = False) -> Any:
+    key = ("moe_epi_ep_tp", int(topk), bool(has_bias))
+    if key not in _ops:
+        tag = f"k{topk}{'_b' if has_bias else ''}"
+        if has_bias:
+            def _fn_b(
+                g_cat: jax.Array,
+                eh: jax.Array,
+                pew: jax.Array,
+                sorted_e: jax.Array,
+                order: jax.Array,
+                n_local: jax.Array,
+                is_local: jax.Array,
+                w2_bias: jax.Array,
+            ) -> jax.Array:
+                return PM.ozaki_moe_epilogue_ep_tp(
+                    g_cat,
+                    eh,
+                    pew,
+                    sorted_e,
+                    order,
+                    n_local,
+                    is_local,
+                    num_tokens=g_cat.shape[1] // int(topk),
+                    topk=int(topk),
+                    w2_bias=w2_bias,
+                )
+
+            op = pallas.jax_op(f"pallas::ozaki_moe_epi_ep_tp_{tag}", _fn_b)
+            op.register_fake(
+                lambda g_cat, eh, pew, sorted_e, order, n_local, is_local, w2_bias: torch.empty(
+                    (g_cat.shape[1] // int(topk), int(topk), g_cat.shape[2]),
+                    device=g_cat.device,
+                    dtype=torch.int32,
+                )
+            )
+        else:
+            def _fn(
+                g_cat: jax.Array,
+                eh: jax.Array,
+                pew: jax.Array,
+                sorted_e: jax.Array,
+                order: jax.Array,
+                n_local: jax.Array,
+                is_local: jax.Array,
+            ) -> jax.Array:
+                return PM.ozaki_moe_epilogue_ep_tp(
+                    g_cat,
+                    eh,
+                    pew,
+                    sorted_e,
+                    order,
+                    n_local,
+                    is_local,
+                    num_tokens=g_cat.shape[1] // int(topk),
+                    topk=int(topk),
+                )
+
+            op = pallas.jax_op(f"pallas::ozaki_moe_epi_ep_tp_{tag}", _fn)
+            op.register_fake(
+                lambda g_cat, eh, pew, sorted_e, order, n_local, is_local: torch.empty(
+                    (g_cat.shape[1] // int(topk), int(topk), g_cat.shape[2]),
+                    device=g_cat.device,
+                    dtype=torch.int32,
+                )
+            )
+        _ops[key] = op
+    return _ops[key]
 
 
 def _ensure_moe_ep_combine_op() -> Any:
@@ -1046,7 +1577,12 @@ def _ensure_moe_ep_combine_op() -> Any:
 
 
 def prebuild_zero_tim_moe_ops(
-    *, topk: int, renormalize: bool, scoring_func: str
+    *,
+    topk: int,
+    renormalize: bool,
+    scoring_func: str,
+    has_router_bias: bool = False,
+    has_expert_bias: bool = False,
 ) -> None:
     """Prebuild all MoE Zero-TIM custom ops outside torch.compile tracing."""
     spec = _active_spec()
@@ -1054,14 +1590,30 @@ def prebuild_zero_tim_moe_ops(
     _ensure_moe_w2_amax_op()
     _ensure_slice_moe_w_op(spec.lin_sw)
     _ensure_slice_moe_w_op(spec.down_sw)
-    _ensure_moe_router_op(topk, renormalize, scoring_func)
-    _ensure_moe_tp1_op(spec.lin_cfg, spec.effective_down_cfg, spec.use_pallas)
-    _ensure_moe_w13_act_tp_op(spec.lin_cfg, spec.use_pallas)
-    _ensure_moe_w2_raw_tp_op(spec.effective_down_cfg, spec.use_pallas)
-    _ensure_moe_epi_combine_tp_op()
-    _ensure_moe_ep_local_op(
-        spec.lin_cfg, spec.effective_down_cfg, spec.use_pallas
+    _ensure_moe_router_op(
+        topk, renormalize, scoring_func, has_bias=has_router_bias
     )
+    _ensure_moe_tp1_op(
+        spec.lin_cfg,
+        spec.effective_down_cfg,
+        spec.use_pallas,
+        has_bias=has_expert_bias,
+    )
+    _ensure_moe_w13_act_tp_op(
+        spec.lin_cfg, spec.use_pallas, has_bias=has_expert_bias
+    )
+    _ensure_moe_w2_raw_tp_op(spec.effective_down_cfg, spec.use_pallas)
+    _ensure_moe_epi_combine_tp_op(has_bias=has_expert_bias)
+    _ensure_moe_ep_local_op(
+        spec.lin_cfg,
+        spec.effective_down_cfg,
+        spec.use_pallas,
+        has_bias=has_expert_bias,
+    )
+    _ensure_moe_w13_act_ep_tp_op(
+        spec.lin_cfg, spec.use_pallas, has_bias=has_expert_bias
+    )
+    _ensure_moe_epi_ep_tp_op(topk, has_bias=has_expert_bias)
     _ensure_moe_ep_combine_op()
 
 
@@ -1095,9 +1647,8 @@ def preslice_moe_weights(
                 jax.device_get(jnp.stack(sl_j, axis=0)).copy()
             ).to(w_ekn.device)
             pew = torch.from_numpy(jax.device_get(pew_j).copy()).to(w_ekn.device)
-        layer.register_buffer(f"{prefix}sl", w_sl, persistent=False)
-        layer.register_buffer(f"{prefix}pew", pew, persistent=False)
-        bufs.extend([w_sl, pew])
+        bufs.append(_set_or_copy_buffer(layer, f"{prefix}sl", w_sl))
+        bufs.append(_set_or_copy_buffer(layer, f"{prefix}pew", pew))
         setattr(layer, f"{prefix}sw", sw)
 
     mx_w13 = ozaki_moe_w2_amax_ftz(w13_ekn)
@@ -1112,8 +1663,14 @@ def ozaki_bitkey_router_topk(
     topk: int,
     renormalize: bool = False,
     scoring_func: str = "softmax",
+    e_score_correction_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    op = _ensure_moe_router_op(topk, renormalize, scoring_func)
+    has_bias = e_score_correction_bias is not None
+    op = _ensure_moe_router_op(
+        topk, renormalize, scoring_func, has_bias=has_bias
+    )
+    if has_bias:
+        return op(router_logits, e_score_correction_bias)
     return op(router_logits)
 
 
@@ -1124,10 +1681,13 @@ def ozaki_moe_forward_tp1(
     layer: torch.nn.Module,
 ) -> torch.Tensor:
     spec = _active_spec()
+    w13_bias = getattr(layer, "w13_bias", None)
+    w2_bias = getattr(layer, "w2_bias", None)
+    has_bias = w13_bias is not None or w2_bias is not None
     op = _ensure_moe_tp1_op(
-        spec.lin_cfg, spec.effective_down_cfg, spec.use_pallas
+        spec.lin_cfg, spec.effective_down_cfg, spec.use_pallas, has_bias=has_bias
     )
-    return op(
+    args: list[Any] = [
         x,
         topk_weights,
         topk_ids,
@@ -1135,14 +1695,47 @@ def ozaki_moe_forward_tp1(
         getattr(layer, "_ozaki_w13_pew"),
         getattr(layer, "_ozaki_w2_sl"),
         getattr(layer, "_ozaki_w2_pew"),
-    )
+    ]
+    if has_bias:
+        b13 = (
+            w13_bias
+            if w13_bias is not None
+            else torch.zeros(
+                getattr(layer, "_ozaki_w13_pew").shape,
+                dtype=torch.float32,
+                device=x.device,
+            )
+        )
+        b2 = (
+            w2_bias
+            if w2_bias is not None
+            else torch.zeros(
+                getattr(layer, "_ozaki_w2_pew").shape,
+                dtype=torch.float32,
+                device=x.device,
+            )
+        )
+        args.extend([b13, b2])
+    return op(*args)
 
 
 def ozaki_moe_w13_act_tp(
     x: torch.Tensor, topk_ids: torch.Tensor, layer: torch.nn.Module
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     spec = _active_spec()
-    op = _ensure_moe_w13_act_tp_op(spec.lin_cfg, spec.use_pallas)
+    w13_bias = getattr(layer, "w13_bias", None)
+    has_bias = w13_bias is not None
+    op = _ensure_moe_w13_act_tp_op(
+        spec.lin_cfg, spec.use_pallas, has_bias=has_bias
+    )
+    if has_bias:
+        return op(
+            x,
+            topk_ids,
+            getattr(layer, "_ozaki_w13_sl"),
+            getattr(layer, "_ozaki_w13_pew"),
+            w13_bias,
+        )
     return op(
         x,
         topk_ids,
@@ -1176,7 +1769,11 @@ def ozaki_moe_epilogue_combine_tp(
     layer: torch.nn.Module,
 ) -> torch.Tensor:
     w2_pew = getattr(layer, "_ozaki_w2_pew")
-    op = _ensure_moe_epi_combine_tp_op()
+    w2_bias = getattr(layer, "w2_bias", None)
+    has_bias = w2_bias is not None
+    op = _ensure_moe_epi_combine_tp_op(has_bias=has_bias)
+    if has_bias:
+        return op(g_cat_global, eh_dn, w2_pew, sorted_e, order, topk_weights, w2_bias)
     return op(g_cat_global, eh_dn, w2_pew, sorted_e, order, topk_weights)
 
 
@@ -1187,10 +1784,13 @@ def ozaki_moe_forward_ep_local(
     layer: torch.nn.Module,
 ) -> torch.Tensor:
     spec = _active_spec()
+    w13_bias = getattr(layer, "w13_bias", None)
+    w2_bias = getattr(layer, "w2_bias", None)
+    has_bias = w13_bias is not None or w2_bias is not None
     op = _ensure_moe_ep_local_op(
-        spec.lin_cfg, spec.effective_down_cfg, spec.use_pallas
+        spec.lin_cfg, spec.effective_down_cfg, spec.use_pallas, has_bias=has_bias
     )
-    return op(
+    args: list[Any] = [
         x,
         topk_ids,
         experts_start,
@@ -1198,6 +1798,102 @@ def ozaki_moe_forward_ep_local(
         getattr(layer, "_ozaki_w13_pew"),
         getattr(layer, "_ozaki_w2_sl"),
         getattr(layer, "_ozaki_w2_pew"),
+    ]
+    if has_bias:
+        b13 = (
+            w13_bias
+            if w13_bias is not None
+            else torch.zeros(
+                getattr(layer, "_ozaki_w13_pew").shape,
+                dtype=torch.float32,
+                device=x.device,
+            )
+        )
+        b2 = (
+            w2_bias
+            if w2_bias is not None
+            else torch.zeros(
+                getattr(layer, "_ozaki_w2_pew").shape,
+                dtype=torch.float32,
+                device=x.device,
+            )
+        )
+        args.extend([b13, b2])
+    return op(*args)
+
+
+def ozaki_moe_w13_act_ep_tp(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    experts_start: torch.Tensor,
+    layer: torch.nn.Module,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    spec = _active_spec()
+    w13_bias = getattr(layer, "w13_bias", None)
+    has_bias = w13_bias is not None
+    op = _ensure_moe_w13_act_ep_tp_op(
+        spec.lin_cfg, spec.use_pallas, has_bias=has_bias
+    )
+    if has_bias:
+        return op(
+            x,
+            topk_ids,
+            experts_start,
+            getattr(layer, "_ozaki_w13_sl"),
+            getattr(layer, "_ozaki_w13_pew"),
+            w13_bias,
+        )
+    return op(
+        x,
+        topk_ids,
+        experts_start,
+        getattr(layer, "_ozaki_w13_sl"),
+        getattr(layer, "_ozaki_w13_pew"),
+    )
+
+
+def ozaki_moe_epilogue_ep_tp(
+    g_cat_tp_global: torch.Tensor,
+    eh_dn: torch.Tensor,
+    sorted_local_e: torch.Tensor,
+    order: torch.Tensor,
+    n_local: torch.Tensor,
+    is_local_i32: torch.Tensor,
+    *,
+    topk: int,
+    layer: torch.nn.Module,
+) -> torch.Tensor:
+    w2_pew = getattr(layer, "_ozaki_w2_pew")
+    w2_bias = getattr(layer, "w2_bias", None)
+    has_bias = w2_bias is not None
+    op = _ensure_moe_epi_ep_tp_op(topk, has_bias=has_bias)
+    if has_bias:
+        return op(
+            g_cat_tp_global,
+            eh_dn,
+            w2_pew,
+            sorted_local_e,
+            order,
+            n_local,
+            is_local_i32,
+            w2_bias,
+        )
+    return op(
+        g_cat_tp_global,
+        eh_dn,
+        w2_pew,
+        sorted_local_e,
+        order,
+        n_local,
+        is_local_i32,
     )
 
 

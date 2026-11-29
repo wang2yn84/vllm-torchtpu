@@ -656,10 +656,10 @@ class PallasAttentionBackend(AttentionBackend):
                     "TPU_ZERO_TIM_PRESLICED_KV requires a Pallas Zero-TIM mode, "
                     f"got {spec.name!r}."
                 )
-            if head_size != 128 or block_size not in (1, 128):
+            if head_size not in (128, 256) or block_size not in (1, 2, 128):
                 raise ValueError(
-                    "TPU_ZERO_TIM_PRESLICED_KV requires head_size=128 and "
-                    f"block_size=128 (got {head_size=}, {block_size=})."
+                    "TPU_ZERO_TIM_PRESLICED_KV requires head_size in (128, 256) "
+                    f"and block_size=128 (got {head_size=}, {block_size=})."
                 )
             vllm_config = get_current_vllm_config_or_none()
             n_slots = presliced_kv_n_slots(

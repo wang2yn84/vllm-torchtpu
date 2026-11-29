@@ -194,6 +194,87 @@ class VllmMoERunner(MoERunner):
             return hidden_states, router_logits
         return super()._maybe_dispatch(hidden_states, router_logits)
 
+    def _uses_zero_tim_shared_expert(self) -> bool:
+        """Whether Zero-TIM computes and FP32-reduces the shared expert directly."""
+        if (
+            envs.TPU_ZERO_TIM_MODE == "off"
+            or self._shared_experts is None
+            or getattr(self.moe_config, "skip_final_all_reduce", False)
+            or getattr(self.moe_config, "is_sequence_parallel", False)
+        ):
+            return False
+        from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+            VllmUnquantizedFusedMoEMethod,
+        )
+
+        if not isinstance(self._quant_method, VllmUnquantizedFusedMoEMethod):
+            return False
+        mlp = getattr(self._shared_experts, "_layer", self._shared_experts)
+        gate_up = getattr(mlp, "gate_up_proj", None)
+        down = getattr(mlp, "down_proj", None)
+        return (
+            gate_up is not None
+            and down is not None
+            and hasattr(gate_up, "_ozaki_w0")
+            and hasattr(down, "_ozaki_w0")
+        )
+
+    def _apply_quant_method(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_experts_input: torch.Tensor | None,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_overlapping: bool = False,
+    ):
+        if (
+            self._uses_zero_tim_shared_expert()
+            and shared_experts_input is not None
+            and shared_experts_input.device.type == "tpu"
+            and self.routed_experts.quant_method.is_monolithic
+            and not shared_experts_overlapping
+        ):
+            from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ozaki_shared_expert_forward_f32,
+            )
+
+            mlp = getattr(self._shared_experts, "_layer", self._shared_experts)
+            shared_out = ozaki_shared_expert_forward_f32(
+                shared_experts_input,
+                mlp,
+                extra_gate=getattr(self, "shared_expert_gate", None),
+            )
+            fused_out = self.routed_experts.forward_monolithic(
+                x=hidden_states,
+                router_logits=router_logits,
+                input_ids=input_ids,
+            )
+            return shared_out, fused_out
+        return super()._apply_quant_method(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            shared_experts_input=shared_experts_input,
+            input_ids=input_ids,
+            shared_experts_overlapping=shared_experts_overlapping,
+        )
+
+    def _maybe_reduce_shared_expert_output(
+        self,
+        shared_output: torch.Tensor | None,
+        fused_output_is_reduced: bool | None = None,
+    ) -> torch.Tensor | None:
+        if (
+            self._uses_zero_tim_shared_expert()
+            and shared_output is not None
+            and shared_output.device.type == "tpu"
+        ):
+            # Already TP-reduced in exact int32 + FP32 epilogue inside
+            # ozaki_shared_expert_forward_f32 before expert_gate sigmoid.
+            return shared_output
+        return super()._maybe_reduce_shared_expert_output(
+            shared_output, fused_output_is_reduced
+        )
+
     def _maybe_combine(self, shared_output, hidden_states):
         if self._fused_ep_owns_pcp_collectives():
             # The fused program has already pushed and summed routed rows

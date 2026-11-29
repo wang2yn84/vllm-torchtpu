@@ -37,19 +37,44 @@ def causal_conv1d(
 
     out_list = []
 
-    for c_idx in range(cfg.chunk_size):
-        out = jnp.zeros((cfg.seq_tile_size, 1, cfg.dim_size), jnp.float32)
+    if cfg.zero_tim:
+        from vllm_torchtpu.kernels.zero_tim import pallas_ozaki as PO
 
-        end_idx = c_idx + cfg.prev_kernel_size
-        start_idx = 1 + end_idx - cfg.kernel_size
-        for k in range(cfg.kernel_size):
-            lhs_curr = lhs[:, start_idx + k]
-            out += lhs_curr * conv_weight[k : k + 1]
+        for c_idx in range(cfg.chunk_size):
+            end_idx = c_idx + cfg.prev_kernel_size
+            start_idx = 1 + end_idx - cfg.kernel_size
+            if cfg.kernel_size == 4:
+                p0 = PO._mosaic_ftz_f32(lhs[:, start_idx + 0] * conv_weight[0:1])
+                p1 = PO._mosaic_ftz_f32(lhs[:, start_idx + 1] * conv_weight[1:2])
+                p2 = PO._mosaic_ftz_f32(lhs[:, start_idx + 2] * conv_weight[2:3])
+                p3 = PO._mosaic_ftz_f32(lhs[:, start_idx + 3] * conv_weight[3:4])
+                out = PO._mosaic_ftz_f32(
+                    PO._mosaic_ftz_f32(p0 + p1) + PO._mosaic_ftz_f32(p2 + p3)
+                )
+            else:
+                out = jnp.zeros((cfg.seq_tile_size, 1, cfg.dim_size), jnp.float32)
+                for k in range(cfg.kernel_size):
+                    prod = PO._mosaic_ftz_f32(
+                        lhs[:, start_idx + k] * conv_weight[k : k + 1]
+                    )
+                    out = PO._mosaic_ftz_f32(out + prod)
+            if conv_bias is not None:
+                out = PO._mosaic_ftz_f32(out + conv_bias.reshape(1, 1, -1))
+            out_list.append(out)
+    else:
+        for c_idx in range(cfg.chunk_size):
+            out = jnp.zeros((cfg.seq_tile_size, 1, cfg.dim_size), jnp.float32)
 
-        if conv_bias is not None:
-            out += conv_bias.reshape(1, 1, -1)
+            end_idx = c_idx + cfg.prev_kernel_size
+            start_idx = 1 + end_idx - cfg.kernel_size
+            for k in range(cfg.kernel_size):
+                lhs_curr = lhs[:, start_idx + k]
+                out += lhs_curr * conv_weight[k : k + 1]
 
-        out_list.append(out)
+            if conv_bias is not None:
+                out += conv_bias.reshape(1, 1, -1)
+
+            out_list.append(out)
 
     # Last prev_kernel_size elements needs to be returned as conv_state. However,
     # real_sizes may be smaller than chunk_size. Therefore, slicing last

@@ -88,6 +88,11 @@ def ftz_f32(x: jax.Array) -> jax.Array:
     )
 
 
+def ftz_bf16_from_f32(x: jax.Array) -> jax.Array:
+    """Cast float32 -> bfloat16 with FTZ on both ends (matches P16/B200)."""
+    return ftz_bf16(ftz_f32(x).astype(jnp.bfloat16))
+
+
 def pow2_f32(n: jax.Array) -> jax.Array:
     """Exact FTZ IEEE-754 2^n in float32 via clamped exponent bitcast.
 
@@ -221,6 +226,18 @@ def sw_sigmoid(x: jax.Array) -> jax.Array:
     e = sw_exp(-ax)
     inv = sw_recip(jnp.float32(1.0) + e)
     return jnp.where(x >= jnp.float32(0.0), inv, e * inv)
+
+
+def sw_softplus(u: jax.Array) -> jax.Array:
+    """Canonical IEEE-754 float32 softplus matching P16/P87 B200 & TPU 0-ULP."""
+    pos = jnp.where(u > jnp.float32(0.0), u, jnp.zeros_like(u))
+    return ftz_f32(pos + sw_log(jnp.float32(1.0) + sw_exp(-jnp.abs(u))))
+
+
+def sw_silu(x: jax.Array) -> jax.Array:
+    """Canonical IEEE-754 float32 SiLU (x * sw_sigmoid(x)) with FTZ."""
+    xf = ftz_f32(x.astype(jnp.float32))
+    return ftz_f32(xf * sw_sigmoid(xf))
 
 
 def sw_sincos_np(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -438,7 +455,14 @@ def oz3_epilogue_bf16(
 def rms_norm_sw(
     x: jax.Array, w: jax.Array, eps: float = 1e-6
 ) -> jax.Array:
-    """Canonical power-of-2 tree RMSNorm matching [A23] xz_l2_tpu._rms_sw_pow2."""
+    """Canonical power-of-2 tree RMSNorm.
+
+    When ``w`` is bfloat16 (standard ``RMSNorm``, [A23] Qwen3/OLMoE contract),
+    casts ``y`` to bf16 before multiplying ``w`` to match [A23] bit-for-bit.
+    When ``w`` is float32 (``GemmaRMSNorm`` passing ``self.weight.float() + 1.0``,
+    Qwen3.5/P16 contract), multiplies ``yn * ftz_f32(w)`` in FP32 and rounds
+    once via ``ftz_bf16_from_f32`` (0-ULP match to P16 ``canon_rms_zc_jax``).
+    """
     d = x.shape[-1]
     levels = (d - 1).bit_length()
     d_pad = 1 << levels
@@ -449,8 +473,43 @@ def rms_norm_sw(
         sq = jnp.concatenate([sq, jnp.zeros(pad_shape, dtype=jnp.float32)], axis=-1)
     inv_n = jnp.float32(1.0 / float(d))
     v = lax.optimization_barrier(tree_sum_pow2(sq, levels) * inv_n)
-    y = (xf * sw_rsqrt(v + jnp.float32(eps))).astype(jnp.bfloat16).astype(jnp.float32)
+    yn = xf * sw_rsqrt(v + jnp.float32(eps))
+    if w.dtype == jnp.float32:
+        return ftz_bf16_from_f32(yn * ftz_f32(w))
+    y = yn.astype(jnp.bfloat16).astype(jnp.float32)
     return (ftz_bf16(w).astype(jnp.float32) * y).astype(jnp.bfloat16)
+
+
+def rms_norm_gated_sw(
+    x: jax.Array, z: jax.Array, w: jax.Array, eps: float = 1e-6
+) -> jax.Array:
+    """Canonical GDN RMSNormGated (norm_before_gate=True, SiLU gate) matching P16."""
+    d = x.shape[-1]
+    levels = (d - 1).bit_length()
+    d_pad = 1 << levels
+    cf = ftz_bf16(x.astype(jnp.bfloat16)).astype(jnp.float32)
+    zf = ftz_bf16(z.astype(jnp.bfloat16)).astype(jnp.float32)
+    wf = (
+        ftz_f32(w)
+        if w.dtype == jnp.float32
+        else ftz_bf16(w.astype(jnp.bfloat16)).astype(jnp.float32)
+    )
+    sq = cf * cf
+    if d_pad != d:
+        pad_shape = (*sq.shape[:-1], d_pad - d)
+        sq = jnp.concatenate([sq, jnp.zeros(pad_shape, dtype=jnp.float32)], axis=-1)
+    v = lax.optimization_barrier(tree_sum_pow2(sq, levels) * jnp.float32(1.0 / float(d)))
+    yn = ftz_f32(cf * sw_rsqrt(v + jnp.float32(eps)))
+    silu_z = ftz_f32(zf * sw_sigmoid(zf))
+    return ftz_bf16_from_f32(ftz_f32(yn * wf) * silu_z)
+
+
+def sigmoid_gate_mul_sw(x: jax.Array, gate: jax.Array) -> jax.Array:
+    """Canonical output-gate multiply: ftz_bf16_from_f32(ftz(x) * sw_sigmoid(ftz(gate)))."""
+    xf = ftz_f32(x) if x.dtype == jnp.float32 else ftz_bf16(x).astype(jnp.float32)
+    gf = ftz_f32(gate) if gate.dtype == jnp.float32 else ftz_bf16(gate).astype(jnp.float32)
+    out = ftz_f32(xf * sw_sigmoid(gf))
+    return out if x.dtype == jnp.float32 else ftz_bf16_from_f32(out)
 
 
 def add_rms_norm_sw(
@@ -483,18 +542,117 @@ def silu_mul_sw(gate_up: jax.Array) -> jax.Array:
 def rope_neox_sw(
     x: jax.Array, cos_full: jax.Array, sin_full: jax.Array
 ) -> jax.Array:
-    """Canonical NeoX RoPE matching [A23] xz_l2_tpu._rope_bs.
+    """Canonical NeoX RoPE matching [A23] / P16 (supports partial rotary_dim <= head_dim).
 
-    x: [T, H, D] bf16; cos_full/sin_full: [T, D] bf16 (concatenated [half, half]).
+    x: [T, H, D] bf16; cos_full/sin_full: [T, R] bf16 (R <= D, concatenated [half, half]).
     """
-    half = x.shape[-1] // 2
-    xf = ftz_bf16(x).astype(jnp.float32)
+    rot_dim = cos_full.shape[-1]
+    head_dim = x.shape[-1]
+    x_rot = x[..., :rot_dim] if rot_dim < head_dim else x
+    half = rot_dim // 2
+    xf = ftz_bf16(x_rot).astype(jnp.float32)
     rx = jnp.concatenate([-xf[..., half:], xf[..., :half]], axis=-1)
     c = cos_full[:, None, :].astype(jnp.float32)
     s = sin_full[:, None, :].astype(jnp.float32)
-    t1 = (xf * c).astype(jnp.bfloat16).astype(jnp.float32)
-    t2 = (rx * s).astype(jnp.bfloat16).astype(jnp.float32)
-    return (t1 + t2).astype(jnp.bfloat16)
+    t1 = ftz_bf16((xf * c).astype(jnp.bfloat16)).astype(jnp.float32)
+    t2 = ftz_bf16((rx * s).astype(jnp.bfloat16)).astype(jnp.float32)
+    y_rot = ftz_bf16_from_f32(t1 + t2)
+    if rot_dim < head_dim:
+        return jnp.concatenate([y_rot, x[..., rot_dim:]], axis=-1)
+    return y_rot
+
+
+# ======================= Canonical GDN Reference Ops =========================
+
+
+def gdn_conv1d_silu_sw(
+    qkv_in: jax.Array,
+    conv_state_in: jax.Array,
+    conv_weight: jax.Array,
+    conv_bias: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Canonical causal conv1d (exact binary-tree 4-tap sum + sw_silu) matching P16.
+
+    Args:
+        qkv_in: `[B, W, C]` bf16/f32 incoming QKV stream.
+        conv_state_in: `[B, K-1, C]` bf16/f32 prior conv state.
+        conv_weight: `[C, K]` bf16/f32 depthwise conv weights.
+        conv_bias: Optional `[C]` bf16/f32 bias.
+
+    Returns:
+        (conv_out `[B, W, C]` bf16, new_conv_state `[B, K-1, C]` f32).
+    """
+    w_len = qkv_in.shape[1]
+    k_sz = conv_weight.shape[1]
+    prev_k = k_sz - 1
+    cat_f = jnp.concatenate(
+        [
+            ftz_bf16(conv_state_in.astype(jnp.bfloat16)).astype(jnp.float32),
+            ftz_bf16(qkv_in.astype(jnp.bfloat16)).astype(jnp.float32),
+        ],
+        axis=1,
+    )
+    wf = ftz_bf16(conv_weight.astype(jnp.bfloat16)).astype(jnp.float32)
+    if k_sz == 4:
+        p0 = ftz_f32(lax.optimization_barrier(cat_f[:, 0:w_len, :] * wf[:, 0][None, None, :]))
+        p1 = ftz_f32(lax.optimization_barrier(cat_f[:, 1 : w_len + 1, :] * wf[:, 1][None, None, :]))
+        p2 = ftz_f32(lax.optimization_barrier(cat_f[:, 2 : w_len + 2, :] * wf[:, 2][None, None, :]))
+        p3 = ftz_f32(lax.optimization_barrier(cat_f[:, 3 : w_len + 3, :] * wf[:, 3][None, None, :]))
+        s = ftz_f32(ftz_f32(p0 + p1) + ftz_f32(p2 + p3))
+    else:
+        s = jnp.zeros((qkv_in.shape[0], w_len, qkv_in.shape[2]), dtype=jnp.float32)
+        for k in range(k_sz):
+            prod = ftz_f32(
+                lax.optimization_barrier(cat_f[:, k : w_len + k, :] * wf[:, k][None, None, :])
+            )
+            s = ftz_f32(s + prod)
+    if conv_bias is not None:
+        bf = ftz_bf16(conv_bias.astype(jnp.bfloat16)).astype(jnp.float32)
+        s = ftz_f32(s + bf[None, None, :])
+    out_bf16 = ftz_bf16_from_f32(s * sw_sigmoid(s))
+    new_state = cat_f[:, w_len : w_len + prev_k, :]
+    return out_bf16, new_state
+
+
+def gdn_rec_f32_sw(
+    q_bhwd: jax.Array,
+    k_bhwd: jax.Array,
+    v_bhwd: jax.Array,
+    g_bhw: jax.Array,
+    beta_bhw: jax.Array,
+    s_in: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Canonical pure-FP32 tree-sum GDN recurrence matching P16/P87 B200 0-ULP.
+
+    Args:
+        q_bhwd, k_bhwd, v_bhwd: `[BH, W, D]` float32 (D power-of-2, e.g. 128).
+        g_bhw, beta_bhw: `[BH, W]` float32 log-decay and update step.
+        s_in: `[BH, D, D]` float32 initial recurrent state.
+
+    Returns:
+        (out_bhwd `[BH, W, D]` bf16, s_out `[BH, D, D]` float32).
+    """
+    _, w_len, d = q_bhwd.shape
+    levels = (d - 1).bit_length()
+    assert (1 << levels) == d, f"gdn_rec_f32_sw requires power-of-2 D, got {d}"
+    s_cur = ftz_f32(s_in.astype(jnp.float32))
+    outs = []
+    for t in range(w_len):
+        q_t = ftz_f32(q_bhwd[:, t, :])
+        k_t = ftz_f32(k_bhwd[:, t, :])
+        v_t = ftz_f32(v_bhwd[:, t, :])
+        g_t = ftz_f32(g_bhw[:, t])
+        b_t = ftz_f32(beta_bhw[:, t])
+        gamma = sw_exp(g_t)[:, None, None]
+        s_dec = ftz_f32(s_cur * gamma)
+        prod_ks = jnp.transpose(ftz_f32(k_t[:, :, None] * s_dec), (0, 2, 1))
+        v_pred = ftz_f32(tree_sum_pow2(prod_ks, levels)[:, :, 0])
+        delta = ftz_f32(ftz_f32(v_t - v_pred) * b_t[:, None])
+        s_cur = ftz_f32(s_dec + ftz_f32(k_t[:, :, None] * delta[:, None, :]))
+        prod_qs = jnp.transpose(ftz_f32(q_t[:, :, None] * s_cur), (0, 2, 1))
+        y_t = ftz_f32(tree_sum_pow2(prod_qs, levels)[:, :, 0])
+        outs.append(ftz_bf16_from_f32(y_t))
+    return jnp.stack(outs, axis=1), s_cur
 
 
 # =============== Canonical 5D-Packed Ragged Paged Attention ==================

@@ -1256,13 +1256,49 @@ class TpuPlatform(Platform):
             and transfer_config.kv_connector == "DecodeBenchConnector"
         )
         if is_hybrid and cache_config.enable_prefix_caching and not is_decode_bench:
-            if cache_config.mamba_cache_mode != "align":
+            if (
+                envs.TPU_ZERO_TIM_MODE != "off"
+                and not unified_kv_layout_enabled(vllm_config)
+            ):
+                if vllm_config.aux_output_config.enabled:
+                    # AuxOutputConnector (enable_return_routed_experts / R3 RL)
+                    # requires enable_prefix_caching=True for block-hash
+                    # bookkeeping, while non-pooled Zero-TIM GDN uses compact
+                    # per-request state slots without pooled seed copies. Keep
+                    # prefix caching structurally enabled for AuxOutputConnector
+                    # and suppress scheduler prefix-cache hits in BlockPool so
+                    # every request runs full GDN prefill from fresh slot state.
+                    if cache_config.mamba_cache_mode != "align":
+                        raise NotImplementedError(
+                            "AuxOutputConnector on hybrid Zero-TIM models requires "
+                            "mamba_cache_mode='align' (got "
+                            f"{cache_config.mamba_cache_mode!r})."
+                        )
+                    import vllm_torchtpu as _vtpu
+
+                    _vtpu._SUPPRESS_ZERO_TIM_HYBRID_PREFIX_HITS = True
+                    os.environ["_TPU_SUPPRESS_ZTIM_HYBRID_PREFIX_HITS"] = "1"
+                    logger.warning(
+                        "Keeping enable_prefix_caching=True for AuxOutputConnector "
+                        "under TPU_ZERO_TIM_MODE=%s on non-pooled hybrid model "
+                        "(scheduler prefix-cache hits suppressed for GDN exactness).",
+                        envs.TPU_ZERO_TIM_MODE,
+                    )
+                else:
+                    logger.warning(
+                        "Disabling enable_prefix_caching for hybrid model under "
+                        "TPU_ZERO_TIM_MODE=%s (Zero-TIM uses non-pooled 5D FullAttn "
+                        "+ per-layer GDN states).",
+                        envs.TPU_ZERO_TIM_MODE,
+                    )
+                    cache_config.enable_prefix_caching = False
+            elif cache_config.mamba_cache_mode != "align":
                 raise NotImplementedError(
                     "Prefix caching on hybrid Mamba models requires "
                     "mamba_cache_mode='align' (got "
                     f"{cache_config.mamba_cache_mode!r})."
                 )
-            if not unified_kv_layout_enabled(vllm_config):
+            elif not unified_kv_layout_enabled(vllm_config):
                 # Seed copies live on the pooled path only, so the per-layer
                 # layout restores no Mamba state on a prefix-cache hit and
                 # would silently generate from an unrelated slot.
@@ -1547,11 +1583,20 @@ class TpuPlatform(Platform):
                 )
             else:
                 is_hybrid = vllm_config.model_config.is_hybrid
-                if not is_hybrid and not cache_config.user_specified_block_size:
+                use_unified = unified_kv_layout_enabled(vllm_config)
+                if (
+                    not is_hybrid or not use_unified
+                ) and not cache_config.user_specified_block_size:
                     default = backend_cls.get_page_size(vllm_config)
                     cache_config.block_size = (  # type: ignore[assignment]
                         backend_cls.get_preferred_block_size(default)
                     )
+                if (
+                    envs.TPU_ZERO_TIM_MODE != "off"
+                    and not cache_config.user_specified_block_size
+                ):
+                    # Zero-TIM 5D / pre-sliced attention requires block_size=128.
+                    cache_config.block_size = 128  # type: ignore[assignment]
             if unified_kv_layout_enabled(vllm_config):
                 update_tpu_block_size_and_slot_config(vllm_config, backend_cls)
 

@@ -109,6 +109,95 @@ def _mosaic_sw_recip(b: jax.Array) -> jax.Array:
     return y
 
 
+def _mosaic_ftz_bf16_from_f32(xf: jax.Array) -> jax.Array:
+    """Cast float32 -> bfloat16 with FTZ inside Mosaic Pallas."""
+    return _mosaic_ftz_f32(_mosaic_ftz_f32(xf).astype(jnp.bfloat16).astype(jnp.float32)).astype(
+        jnp.bfloat16
+    )
+
+
+def _mosaic_sw_rsqrt(x: jax.Array) -> jax.Array:
+    """Canonical IEEE-754 float32 rsqrt (magic + 4 Newton steps) inside Mosaic."""
+    y = lax.bitcast_convert_type(
+        jnp.int32(0x5F3759DF)
+        - jnp.right_shift(lax.bitcast_convert_type(x, jnp.int32), jnp.int32(1)),
+        jnp.float32,
+    )
+    for _ in range(4):
+        t = x * y
+        t = t * y
+        t = jnp.float32(1.5) - (jnp.float32(0.5) * t)
+        y = y * t
+    return y
+
+
+def _mosaic_sw_log(x: jax.Array) -> jax.Array:
+    """Canonical IEEE-754 float32 natural log inside Mosaic Pallas."""
+    bits = lax.bitcast_convert_type(x, jnp.int32)
+    e = (
+        jnp.bitwise_and(jnp.right_shift(bits, jnp.int32(23)), jnp.int32(0xFF))
+        - jnp.int32(126)
+    )
+    m = lax.bitcast_convert_type(
+        jnp.bitwise_or(
+            jnp.bitwise_and(bits, jnp.int32(0x007FFFFF)),
+            jnp.int32(126 << 23),
+        ),
+        jnp.float32,
+    )
+    small = m < jnp.float32(OZ.SQRT_HALF)
+    m = jnp.where(small, m * jnp.float32(2.0), m)
+    ef = e.astype(jnp.float32) - jnp.where(
+        small, jnp.float32(1.0), jnp.float32(0.0)
+    )
+    f = m - jnp.float32(1.0)
+    s = f * _mosaic_sw_recip(f + jnp.float32(2.0))
+    z = s * s
+    p = jnp.float32(2.0 / 11.0)
+    for cf in (2.0 / 9.0, 2.0 / 7.0, 2.0 / 5.0, 2.0 / 3.0, 2.0):
+        p = (p * z) + jnp.float32(cf)
+    return (ef * jnp.float32(_LN2_HI)) + ((s * p) + (ef * jnp.float32(_LN2_LO)))
+
+
+def _mosaic_sw_sigmoid(x: jax.Array) -> jax.Array:
+    """Sign-stable canonical sigmoid inside Mosaic Pallas."""
+    ax = jnp.abs(x)
+    e = _mosaic_sw_exp(-ax)
+    inv = _mosaic_sw_recip(jnp.float32(1.0) + e)
+    return jnp.where(x >= jnp.float32(0.0), inv, e * inv)
+
+
+def _mosaic_sw_softplus(u: jax.Array) -> jax.Array:
+    """Canonical IEEE-754 float32 softplus inside Mosaic Pallas."""
+    pos = jnp.where(u > jnp.float32(0.0), u, jnp.zeros_like(u))
+    return _mosaic_ftz_f32(
+        pos + _mosaic_sw_log(jnp.float32(1.0) + _mosaic_sw_exp(-jnp.abs(u)))
+    )
+
+
+def _mosaic_tree_sum_128_lanes(x: jax.Array) -> jax.Array:
+    """Exact 7-level pairwise tree sum over last axis of size 128, broadcast.
+
+    Because FP32 addition is commutative, after all 7 cyclic-shift butterfly
+    stages every lane 0..127 holds the bit-identical outer-halves-first binary
+    tree sum, avoiding any sub-128 lane slicing inside Mosaic.
+    """
+    ax = x.ndim - 1
+    for half in (64, 32, 16, 8, 4, 2, 1):
+        x = x + pltpu.roll(x, 128 - half, ax)
+    return x
+
+
+def _mosaic_tree_sum_128_rows(x: jax.Array) -> jax.Array:
+    """Exact 7-level pairwise tree sum over axis -2 of size 128 -> [..., 1, N]."""
+    for half in (64, 32, 16, 8):
+        x = x[..., :half, :] + x[..., half:, :]
+    ax = x.ndim - 2
+    for k in (4, 6, 7):
+        x = x + pltpu.roll(x, k, ax)
+    return _mosaic_ftz_f32(x[..., 0:1, :])
+
+
 def _mosaic_tree_sum_128_cols(x: jax.Array) -> jax.Array:
     """Exact 7-level pairwise binary tree sum over last axis of size 128 -> [M, 1]."""
     s = x[:, :64] + x[:, 64:]
@@ -281,17 +370,18 @@ def pallas_oz_gemm(
     Supports non-128-multiple N (e.g. lm_head at TP=2/4) via caller N-padding or
     auto-padding.
     """
-    m_orig, k = x_bf16.shape
+    m_orig, k_orig = x_bf16.shape
     _, n_orig = w_sl_kn[0].shape
     assert len(w_sl_kn) >= sw
-    bk = _pick_bk(k)
-    n_k = k // bk
+    k_pad = ((k_orig + 127) // 128) * 128
+    bk = _pick_bk(k_pad)
+    n_k = k_pad // bk
 
-    # Pad M to multiple of 8 (or bm_override)
+    # Pad M to multiple of 8 (or bm_override) and K to multiple of 128 (e.g. TP=8 K=64).
     bm = bm_override if bm_override is not None else _pick_bm(max(8, ((m_orig + 7) // 8) * 8))
     m_pad = ((m_orig + bm - 1) // bm) * bm
-    if m_pad != m_orig:
-        x_in = jnp.pad(x_bf16, ((0, m_pad - m_orig), (0, 0)))
+    if m_pad != m_orig or k_pad != k_orig:
+        x_in = jnp.pad(x_bf16, ((0, m_pad - m_orig), (0, k_pad - k_orig)))
     else:
         x_in = x_bf16
 
@@ -299,11 +389,14 @@ def pallas_oz_gemm(
     # bn=1024 instead of bn=128 (8x fewer grid iterations); otherwise 128.
     n_align = 1024 if n_orig > 4096 else 128
     n_pad = ((n_orig + n_align - 1) // n_align) * n_align
-    if n_pad != n_orig:
+    if n_pad != n_orig or k_pad != k_orig:
         w_in = tuple(
-            jnp.pad(w, ((0, 0), (0, n_pad - n_orig))) for w in w_sl_kn[:sw]
+            jnp.pad(w, ((0, k_pad - k_orig), (0, n_pad - n_orig)))
+            for w in w_sl_kn[:sw]
         )
-        pew_in = jnp.pad(pew_n, (0, n_pad - n_orig))
+        pew_in = (
+            jnp.pad(pew_n, (0, n_pad - n_orig)) if n_pad != n_orig else pew_n
+        )
     else:
         w_in = w_sl_kn[:sw]
         pew_in = pew_n
@@ -351,12 +444,12 @@ def pallas_oz_gemm(
             )
 
         in_specs = [
-            pl.BlockSpec((bm, k), lambda i, j: (i, 0)),
-            *[pl.BlockSpec((k, bn), lambda i, j: (0, j)) for _ in range(sw)],
+            pl.BlockSpec((bm, k_pad), lambda i, j: (i, 0)),
+            *[pl.BlockSpec((k_pad, bn), lambda i, j: (0, j)) for _ in range(sw)],
             pl.BlockSpec((8, bn), lambda i, j: (0, j)),
         ]
         scratch_shapes = [
-            *[pltpu.VMEM((bm, k), jnp.int8) for _ in range(sa)],
+            *[pltpu.VMEM((bm, k_pad), jnp.int8) for _ in range(sa)],
             pltpu.VMEM((bm, 128), jnp.float32),
             pltpu.VMEM((bm, bn), jnp.int32),
         ]
@@ -469,18 +562,19 @@ def pallas_oz_row_raw(
     Caller AllReduces mx_global (MAX) before this op, and AllReduces g_cat (SUM, int32)
     after this op before calling oz_epilogue_bf16.
     """
-    m_orig, k = x_loc.shape
+    m_orig, k_orig = x_loc.shape
     _, n_orig = w_sl_kn[0].shape
-    bk = _pick_bk(k)
-    n_k = k // bk
+    k_pad = ((k_orig + 127) // 128) * 128
+    bk = _pick_bk(k_pad)
+    n_k = k_pad // bk
     bm = bm_override if bm_override is not None else _pick_bm(max(8, ((m_orig + 7) // 8) * 8))
     m_pad = ((m_orig + bm - 1) // bm) * bm
     n_pad = ((n_orig + 127) // 128) * 128
     bn = _pick_bn(n_pad)
 
     x_in = (
-        jnp.pad(x_loc, ((0, m_pad - m_orig), (0, 0)))
-        if m_pad != m_orig
+        jnp.pad(x_loc, ((0, m_pad - m_orig), (0, k_pad - k_orig)))
+        if (m_pad != m_orig or k_pad != k_orig)
         else x_loc
     )
     mx_in = (
@@ -490,8 +584,11 @@ def pallas_oz_row_raw(
     )
     mx_m128 = jnp.broadcast_to(mx_in[:, None], (m_pad, 128))
     w_in = (
-        tuple(jnp.pad(w, ((0, 0), (0, n_pad - n_orig))) for w in w_sl_kn[:sw])
-        if n_pad != n_orig
+        tuple(
+            jnp.pad(w, ((0, k_pad - k_orig), (0, n_pad - n_orig)))
+            for w in w_sl_kn[:sw]
+        )
+        if (n_pad != n_orig or k_pad != k_orig)
         else w_sl_kn[:sw]
     )
 
@@ -571,6 +668,20 @@ def pallas_oz_row_raw(
 
     g_cat = jnp.stack([g[:m_orig, :n_orig] for g in g_list], axis=0)
     return g_cat, eh
+
+
+def oz_epilogue_f32(
+    g_cat: jax.Array, eh: jax.Array, pew_n: jax.Array
+) -> jax.Array:
+    """Reconstruct exact fp32 from int32 [n_terms, M, N] partials (FTZ fp32)."""
+    n_terms = g_cat.shape[0]
+    acc = g_cat[0].astype(jnp.float32)
+    for t in range(1, n_terms):
+        acc = acc + lax.optimization_barrier(
+            g_cat[t].astype(jnp.float32) * jnp.float32(2.0 ** (-7 * t))
+        )
+    acc = OZ.ftz_f32(acc * OZ.pow2_f32(eh - jnp.int32(7))[:, None])
+    return OZ.ftz_f32(acc * pew_n[None, :])
 
 
 def oz_epilogue_bf16(
@@ -686,7 +797,7 @@ def pallas_ozaki_rpa_5d(
     """
     num_blocks, page_size, kv_groups, kv_pack, d = kv_cache.shape
     assert page_size == 128, f"Zero-TIM requires block_size=128, got {page_size}"
-    assert d == 128, f"Fused Mosaic RPA currently assumes head_dim=128, got {d}"
+    assert d in (128, 256), f"Fused Mosaic RPA supports head_dim in (128, 256), got {d}"
     t_pad, h_q, d_q = query.shape
     h_kv = key.shape[1]
     assert d_q == d
@@ -790,7 +901,7 @@ def pallas_ozaki_rpa_5d(
             row_iota = lax.broadcasted_iota(jnp.int32, (bm_q_aligned, 128), 0)
             tok_in_blk = row_iota // gqa_pad
             col_iota = lax.broadcasted_iota(jnp.int32, (bm_q_aligned, 128), 1)
-            k_slot_iota = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
+            k_slot_iota = lax.broadcasted_iota(jnp.int32, (128, d), 0)
 
             def _q_blk_body(qb, _):
                 q_off = qb * bq_tok
@@ -816,7 +927,7 @@ def pallas_ozaki_rpa_5d(
                 for h in range(h_kv):
                     m_ref[h] = jnp.full((bm_q_aligned, 128), jnp.float32(-1.0e30))
                     l_ref[h] = jnp.zeros((bm_q_aligned, 128), jnp.float32)
-                    acc_ref[h] = jnp.zeros((bm_q_aligned, 128), jnp.float32)
+                    acc_ref[h] = jnp.zeros((bm_q_aligned, d), jnp.float32)
 
                 cp_q.wait()
 
@@ -931,7 +1042,7 @@ def pallas_ozaki_rpa_5d(
                                 pv_rows = []
                                 vtf_full = vf.T
                                 k_col_iota = lax.broadcasted_iota(
-                                    jnp.int32, (128, 128), 1
+                                    jnp.int32, (d, 128), 1
                                 )
                                 for ti in range(bq_tok):
                                     t_pos = pos0 + q_off + ti
@@ -962,14 +1073,24 @@ def pallas_ozaki_rpa_5d(
 
                             pv = lax.cond(is_sealed, _sealed_pv, _open_p7_pv)
 
-                        acc_ref[h] = (acc_ref[h] * alpha) + pv
+                        alpha_d = (
+                            alpha
+                            if d == 128
+                            else jnp.broadcast_to(alpha[:, 0:1], (bm_q_aligned, d))
+                        )
+                        acc_ref[h] = (acc_ref[h] * alpha_d) + pv
 
                     return None
 
                 lax.fori_loop(0, num_kv_blks, _kv_blk_body, None)
 
                 for h in range(h_kv):
-                    inv_l = _mosaic_sw_recip(l_ref[h])
+                    l_d = (
+                        l_ref[h]
+                        if d == 128
+                        else jnp.broadcast_to(l_ref[h][:, 0:1], (bm_q_aligned, d))
+                    )
+                    inv_l = _mosaic_sw_recip(l_d)
                     o_vmem_ref[h] = (acc_ref[h] * inv_l).astype(jnp.bfloat16)
 
                 # Write exact q_tok_cnt * gqa_pad rows (always multiple of 8, never clobbers next req!)
