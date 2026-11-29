@@ -451,13 +451,17 @@ def _parse_tpu_zero_tim_mode() -> str:
         "w8_oz2_all",
         "moe_d3x2t",
         "l2x2f",
+        "hybrid_mxfp4_a",
+        "hybrid_mxfp4_b",
+        "hybrid_mxfp4_b_had32",
         "d3x2t_xla",
     ):
         return raw
     raise ValueError(
         f"Invalid TPU_ZERO_TIM_MODE={raw!r}. "
         "Expected one of: 'off', 'd3x2t' (aliases: 'a23', 'oz3_tri'), "
-        "'d3x2t_p7', 'w8_oz2', 'w8_oz2_all', 'moe_d3x2t', 'l2x2f', 'd3x2t_xla'."
+        "'d3x2t_p7', 'w8_oz2', 'w8_oz2_all', 'moe_d3x2t', 'l2x2f', "
+        "'hybrid_mxfp4_a', 'hybrid_mxfp4_b', 'hybrid_mxfp4_b_had32', 'd3x2t_xla'."
     )
 
 

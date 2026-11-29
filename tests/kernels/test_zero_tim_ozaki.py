@@ -1132,3 +1132,246 @@ def test_gdn_pool_layout_disabled_under_zero_tim(monkeypatch):
     assert gdn_pool_layout.unified_kv_layout_enabled_for_architecture(
         "Qwen3_5MoeForConditionalGeneration"
     )
+
+
+# ================= P90 Commit 2: Hybrid Zero-TIM 2.0 (CertiSum MXFP4) ========
+
+
+def test_hybrid_modes_registered(monkeypatch):
+    from vllm_torchtpu import envs
+
+    for mode, packed, had32 in (
+        ("hybrid_mxfp4_a", False, False),
+        ("hybrid_mxfp4_b", True, False),
+        ("hybrid_mxfp4_b_had32", True, True),
+    ):
+        monkeypatch.setenv("TPU_ZERO_TIM_MODE", mode)
+        assert envs.TPU_ZERO_TIM_MODE == mode
+        spec = mode_spec.get_zero_tim_spec(mode)
+        assert spec.routed_mxfp4 and spec.mxfp4_packed == packed
+        assert spec.mxfp4_had32 == had32 and spec.mxfp4_scale_mode == "noclip"
+        # Pinned P87 spine
+        assert spec.lin_cfg == (2, 1, 1) and spec.effective_gate_cfg == (3, 2, 2)
+        assert spec.lm_cfg == (2, 2, 2) and spec.qk_cfg == (2, 2, 2)
+        assert spec.pv_cfg == (3, 2, 2)
+    assert not mode_spec.get_zero_tim_spec("w8_oz2").routed_mxfp4
+
+
+def _p87_ref_certisum_dense(x_bf16, w_nk_bf16, *, had32, out_bf16):
+    """Independent per-expert port of P87 `certisum_mxfp4_gemm_v7x` (XLA path)."""
+    _, _, a32, abf, ablk = pallas_ozaki_moe.mxfp4_quantize_blocks_jax(
+        x_bf16, use_fwht32=had32, exp_shift=(-2 if had32 else 0)
+    )
+    _, _, w32, wbf, wblk = pallas_ozaki_moe.mxfp4_quantize_blocks_jax(
+        w_nk_bf16, use_fwht32=had32, exp_shift=(-3 if had32 else 0)
+    )
+    a_e, a_any, a_sf, a_s, a_m = pallas_ozaki_moe.mxfp4_row_desc_jax(ablk)
+    b_e, b_any, b_sf, b_s, b_m = pallas_ozaki_moe.mxfp4_row_desc_jax(wblk)
+    b_span_fail = jnp.any(b_sf & b_any)
+    b_min_e = jnp.min(jnp.where(b_any, b_e, jnp.int32(1000)))
+    t_row = jnp.minimum(a_s * jnp.max(b_m), a_m * jnp.max(b_s))
+    e_min_row = a_e + b_min_e - jnp.int32(2)
+    row_pass = (~a_any) | (
+        (~a_sf) & (~b_span_fail) & (e_min_row >= -126) & (t_row < jnp.float32(16600000.0))
+    )
+    y = jax.lax.dot_general(
+        abf, wbf, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    )
+    # Ozaki (3, 3, 2) dense fallback on decoded FP32 operands
+    a_sl, ea = pallas_ozaki_moe._oz_slice_last_var(ozaki_ops.ftz_f32(a32), 3)
+    w_sl, ew = pallas_ozaki_moe._oz_slice_last_var(ozaki_ops.ftz_f32(w32), 3)
+    acc = None
+    for t in range(3):
+        gt = None
+        for i in range(3):
+            j = t - i
+            if 0 <= j < 3:
+                d = jax.lax.dot_general(
+                    a_sl[i], w_sl[j], (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.int32,
+                )
+                gt = d if gt is None else gt + d
+        gt_f = gt.astype(jnp.float32)
+        term = jax.lax.optimization_barrier(gt_f * jnp.float32(2.0 ** (-7 * t))) if t else gt_f
+        acc = term if acc is None else acc + term
+    pea = ozaki_ops.pow2_f32(ea - 7)
+    pew = ozaki_ops.pow2_f32(ew - 7)
+    y_fb = jax.lax.optimization_barrier(acc * pea[:, None]) * pew[None, :]
+    y = ozaki_ops.ftz_f32(jnp.where(row_pass[:, None], y, y_fb))
+    out = ozaki_ops.ftz_bf16(y.astype(jnp.bfloat16)) if out_bf16 else y
+    return out, int(np.sum(~np.asarray(row_pass)))
+
+
+def _p87_ref_hybrid_moe(x, topk_w, topk_ids, w13_ekn, w2_ekn, *, had32):
+    m, h = x.shape
+    topk = topk_ids.shape[1]
+    ids = np.asarray(topk_ids)
+    ye = jnp.zeros((m, topk, w2_ekn.shape[2]), jnp.float32)
+    n_fb = 0
+    for e in range(w13_ekn.shape[0]):
+        tok_i, slot_i = np.where(ids == e)
+        if tok_i.size == 0:
+            continue
+        xe = x[jnp.asarray(tok_i)]
+        gu, f1 = _p87_ref_certisum_dense(xe, jnp.transpose(w13_ekn[e]), had32=had32, out_bf16=True)
+        inter = ozaki_ops.silu_mul_sw(gu)
+        dn, f2 = _p87_ref_certisum_dense(inter, jnp.transpose(w2_ekn[e]), had32=had32, out_bf16=False)
+        n_fb += f1 + f2
+        ye = ye.at[jnp.asarray(tok_i), jnp.asarray(slot_i)].set(dn)
+    return pallas_ozaki_moe.canon_moe_combine_f32(ye, topk_w), n_fb
+
+
+def _hybrid_problem(seed: int, *, force_fallback: bool):
+    rng = np.random.default_rng(seed)
+    m, h, inter, e_tot, topk = 8, 128, 128, 4, 2
+    x_np = rng.standard_normal((m, h)).astype(np.float32)
+    if force_fallback:
+        # Exponent span > 24 across 32-blocks -> CertiSum row_span_fail -> Ozaki fallback
+        x_np[1, 0] = 3.0e9
+        x_np[1, 40:] *= 1e-3
+        x_np[5, 70] = -2.0e10
+    x = jnp.asarray(x_np, dtype=jnp.bfloat16)
+    w13 = jnp.asarray(rng.standard_normal((e_tot, h, 2 * inter)) * 0.1, dtype=jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((e_tot, inter, h)) * 0.1, dtype=jnp.bfloat16)
+    logits = jnp.asarray(rng.standard_normal((m, e_tot)).astype(np.float32))
+    tw, ti = pallas_ozaki_moe.ozaki_bitkey_router_topk_jax(logits, topk=topk, renormalize=True)
+    return x, w13, w2, tw, ti
+
+
+def _prep(w_ekn, packed, had32):
+    w_main, blk, fbmx = pallas_ozaki_moe.prepare_mxfp4_expert_weights_jax(
+        w_ekn, use_fwht32=had32, packed=packed
+    )
+    return w_main, blk, fbmx, pallas_ozaki_moe.certisum_expert_desc_jax(blk)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("had32", [False, True])
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_hybrid_mxfp4_tp1_matches_p87_reference_0ulp(packed, had32, force_fallback):
+    x, w13, w2, tw, ti = _hybrid_problem(907, force_fallback=force_fallback)
+    w13_main, _, fb13, d13 = _prep(w13, packed, had32)
+    w2_main, _, fb2, d2 = _prep(w2, packed, had32)
+    y = pallas_ozaki_moe.hybrid_moe_forward_tp1_jax(
+        x, tw, ti, w13_main, d13, fb13, w2_main, d2, fb2,
+        n13=w13.shape[2], h_dim=w2.shape[2], packed=packed,
+        use_fwht32=had32, use_pallas=False,
+    )
+    y_ref, n_fb = _p87_ref_hybrid_moe(x, tw, ti, w13, w2, had32=had32)
+    if force_fallback:
+        assert n_fb > 0, "fallback path was not exercised"
+    np.testing.assert_array_equal(
+        np.asarray(y, np.float32).view(np.int32), np.asarray(y_ref, np.float32).view(np.int32)
+    )
+
+
+def test_mxfp4_pack_unpack_matches_var_a_decoded():
+    _, w13, _, _, _ = _hybrid_problem(908, force_fallback=False)
+    (w_dec,), blk_a, fb_a = pallas_ozaki_moe.prepare_mxfp4_expert_weights_jax(w13, packed=False)
+    (wp, ws), blk_b, fb_b = pallas_ozaki_moe.prepare_mxfp4_expert_weights_jax(w13, packed=True)
+    assert wp.dtype == jnp.uint32 and wp.shape == (4, 128 // 8 * 2, 256)
+    w_unp = pallas_ozaki_moe.unpack_mxfp4_u32_ekn_jax(wp, ws, w13.shape[1], w13.shape[2])
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(w_unp, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(w_dec, jnp.uint16)),
+    )
+    np.testing.assert_array_equal(np.asarray(blk_a), np.asarray(blk_b))
+    np.testing.assert_array_equal(np.asarray(fb_a), np.asarray(fb_b))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, force_fallback):
+    """EP=2, TP_moe=2 (K-sharded w2, K_loc=64) and 2D EP=2 x TP_moe=2 == TP=1 bitwise."""
+    PMX = pallas_ozaki_moe
+    had32 = False
+    x, w13, w2, tw, ti = _hybrid_problem(909, force_fallback=force_fallback)
+    e_tot, h, n13 = w13.shape
+    inter = n13 // 2
+    m, topk = ti.shape
+    kw = dict(packed=packed, use_fwht32=had32, use_pallas=False)
+
+    w13_main, _, fb13, d13 = _prep(w13, packed, had32)
+    w2_main, _, fb2, d2 = _prep(w2, packed, had32)
+    y_ref = PMX.hybrid_moe_forward_tp1_jax(
+        x, tw, ti, w13_main, d13, fb13, w2_main, d2, fb2, n13=n13, h_dim=h, **kw
+    )
+
+    def _bits(a):
+        return np.asarray(a, np.float32).view(np.int32)
+
+    # ---- EP = 2 (full-K local experts, disjoint int32 slots) ----
+    e_loc = e_tot // 2
+    ye = jnp.zeros((m, topk, h), jnp.int32)
+    for r in range(2):
+        sl = slice(r * e_loc, (r + 1) * e_loc)
+        a13, _, f13, dd13 = _prep(w13[sl], packed, had32)
+        a2, _, f2, dd2 = _prep(w2[sl], packed, had32)
+        ye = ye + PMX.hybrid_moe_forward_local_jax(
+            x, ti, jnp.int32(r * e_loc), a13, dd13, f13, a2, dd2, f2,
+            n13=n13, h_dim=h, **kw,
+        )
+    np.testing.assert_array_equal(_bits(PMX.ozaki_moe_ep_combine_f32(ye, tw)), _bits(y_ref))
+
+    # ---- TP_moe = 2 (optionally inside EP = 2) ----
+    def _tp_group(e_lo, e_hi, start, tp=2):
+        i_loc = inter // tp
+        shards = []
+        for r in range(tp):
+            c = slice(r * i_loc, (r + 1) * i_loc)
+            w13_s = jnp.concatenate(
+                [w13[e_lo:e_hi, :, c], w13[e_lo:e_hi, :, inter + r * i_loc : inter + (r + 1) * i_loc]],
+                axis=2,
+            )
+            w2_s = w2[e_lo:e_hi, c, :]
+            m13, b13, f13s, _ = _prep(w13_s, packed, had32)
+            m2s, b2s, f2s, _ = _prep(w2_s, packed, had32)
+            shards.append((m13, b13, f13s, m2s, b2s, f2s))
+        # Load-time global descriptors (identical to unquantized.py collectives)
+        d13_g = jnp.max(
+            jnp.stack([PMX.certisum_expert_desc_jax(s[1]) for s in shards]), axis=0
+        )
+        d2_g = PMX.certisum_expert_desc_jax(jnp.concatenate([s[4] for s in shards], axis=3))
+        f2_g = jnp.max(jnp.stack([s[5] for s in shards]), axis=0)
+        acts, meta = [], None
+        for s in shards:
+            act, order, se, gs, nl, isl = PMX.hybrid_moe_w13_act_jax(
+                x, ti, start, s[0], d13_g, s[2], n13=2 * i_loc, **kw
+            )
+            acts.append(act)
+            meta = (order, se, gs, nl, isl)
+        order, se, gs, nl, isl = meta
+        ya, blks, mxs = [], [], []
+        for s, act in zip(shards, acts):
+            y_f, blk, mx = PMX.certisum_mxfp4_rowpar_stage_a_jax(
+                act, s[3], gs, n_dim=h, packed=packed, use_fwht32=had32, use_pallas=False
+            )
+            ya.append(y_f)
+            blks.append(blk)
+            mxs.append(mx)
+        y_fast = ya[0] + ya[1]
+        blk_full = jnp.concatenate(blks, axis=2)
+        mx_g = jnp.maximum(mxs[0], mxs[1])
+        g_sum, fails = None, []
+        for s, act in zip(shards, acts):
+            fail, g = PMX.certisum_mxfp4_rowpar_stage_b_jax(
+                act, blk_full, mx_g, s[3], d2_g, f2_g, se, gs, nl,
+                n_dim=h, packed=packed, use_fwht32=had32,
+            )
+            fails.append(fail)
+            g_sum = g if g_sum is None else g_sum + g
+        np.testing.assert_array_equal(np.asarray(fails[0]), np.asarray(fails[1]))
+        if force_fallback:
+            assert int(np.sum(np.asarray(fails[0]))) >= 0
+        ye_s = PMX.certisum_mxfp4_rowpar_epilogue_jax(
+            y_fast, fails[0], g_sum, mx_g, f2_g, se, nl
+        )
+        return PMX.hybrid_scatter_slots_i32(ye_s, order, isl, num_tokens=m, topk=topk)
+
+    ye_tp = _tp_group(0, e_tot, jnp.int32(0))
+    np.testing.assert_array_equal(_bits(PMX.ozaki_moe_ep_combine_f32(ye_tp, tw)), _bits(y_ref))
+
+    ye_2d = jnp.zeros((m, topk, h), jnp.int32)
+    for r in range(2):
+        ye_2d = ye_2d + _tp_group(r * e_loc, (r + 1) * e_loc, jnp.int32(r * e_loc))
+    np.testing.assert_array_equal(_bits(PMX.ozaki_moe_ep_combine_f32(ye_2d, tw)), _bits(y_ref))

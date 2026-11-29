@@ -1902,3 +1902,505 @@ def ozaki_moe_ep_combine(
 ) -> torch.Tensor:
     op = _ensure_moe_ep_combine_op()
     return op(ye_slots_i32, topk_weights)
+
+
+# ================= P87 Hybrid Zero-TIM 2.0 (CertiSum MXFP4 experts) ===========
+#
+# Routed-expert weights are stored as a fixed operand pair (w_a, w_b):
+#   Var A (BF16 weight cache):   w_a = decoded bf16 [E, K, N], w_b = dummy [1] u32
+#   Var B (4.25-bit packed HBM): w_a = wp u32 [E, K_pad//8, N_pad],
+#                                w_b = ws u32 [E, K_pad//32, N_pad]
+# so every hybrid op has one signature for both variants and never copies
+# weights per call.
+
+
+def _hyb_flags(spec: ZeroTimModeSpec) -> tuple[bool, str, bool, bool]:
+    return (
+        bool(spec.mxfp4_packed),
+        str(spec.mxfp4_scale_mode),
+        bool(spec.mxfp4_had32),
+        bool(spec.use_pallas),
+    )
+
+
+def _hyb_w_main(w_a: jax.Array, w_b: jax.Array, packed: bool) -> tuple[jax.Array, ...]:
+    return (w_a, w_b) if packed else (w_a,)
+
+
+def _ensure_hyb_prep_op(packed: bool, scale_mode: str, had32: bool) -> Any:
+    key = ("hyb_prep", packed, scale_mode, had32)
+    if key in _ops:
+        return _ops[key]
+    tag = f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}"
+
+    def _fn(w_ekn: jax.Array) -> tuple[jax.Array, ...]:
+        w_main, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(
+            w_ekn, scale_mode=scale_mode, use_fwht32=had32, packed=packed
+        )
+        if packed:
+            return w_main[0], w_main[1], blk, fbmx
+        return w_main[0], jnp.zeros((1,), jnp.uint32), blk, fbmx
+
+    def _fake(w):
+        e, k, n = w.shape
+        nb = k // PM.MXFP4_BLOCK
+        if packed:
+            kp = -(-k // PM.MXFP4_K_ALIGN) * PM.MXFP4_K_ALIGN
+            np_ = -(-n // PM.MXFP4_N_ALIGN) * PM.MXFP4_N_ALIGN
+            wa = torch.empty((e, kp // 8, np_), device=w.device, dtype=torch.uint32)
+            wb = torch.empty((e, kp // 32, np_), device=w.device, dtype=torch.uint32)
+        else:
+            wa = torch.empty((e, k, n), device=w.device, dtype=torch.bfloat16)
+            wb = torch.empty((1,), device=w.device, dtype=torch.uint32)
+        return (
+            wa,
+            wb,
+            torch.empty((4, e, n, nb), device=w.device, dtype=torch.int32),
+            torch.empty((e, n), device=w.device, dtype=torch.float32),
+        )
+
+    op = pallas.jax_op(f"pallas::ozaki_hyb_prep_{tag}", _fn)
+    op.register_fake(_fake)
+    _ops[key] = op
+    return op
+
+
+def _ensure_hyb_desc_op() -> Any:
+    key = "hyb_desc"
+    if key not in _ops:
+        op = pallas.jax_op("pallas::ozaki_hyb_desc", PM.certisum_expert_desc_jax)
+        op.register_fake(
+            lambda blk: torch.empty(
+                (4, blk.shape[1]), device=blk.device, dtype=torch.float32
+            )
+        )
+        _ops[key] = op
+    return _ops[key]
+
+
+def _ensure_hyb_local_op(
+    packed: bool, scale_mode: str, had32: bool, use_pallas: bool, n13: int, h: int
+) -> Any:
+    key = ("hyb_local", packed, scale_mode, had32, use_pallas, n13, h)
+    if key in _ops:
+        return _ops[key]
+    tag = (
+        f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
+        f"{'pal' if use_pallas else 'xla'}_n{n13}_h{h}"
+    )
+
+    def _fn(
+        x: jax.Array,
+        topi: jax.Array,
+        experts_start: jax.Array,
+        w13_a: jax.Array,
+        w13_b: jax.Array,
+        w13_desc: jax.Array,
+        w13_fbmx: jax.Array,
+        w2_a: jax.Array,
+        w2_b: jax.Array,
+        w2_desc: jax.Array,
+        w2_fbmx: jax.Array,
+    ) -> jax.Array:
+        return PM.hybrid_moe_forward_local_jax(
+            x,
+            topi,
+            experts_start,
+            _hyb_w_main(w13_a, w13_b, packed),
+            w13_desc,
+            w13_fbmx,
+            _hyb_w_main(w2_a, w2_b, packed),
+            w2_desc,
+            w2_fbmx,
+            n13=n13,
+            h_dim=h,
+            packed=packed,
+            scale_mode=scale_mode,
+            use_fwht32=had32,
+            use_pallas=use_pallas,
+        )
+
+    op = pallas.jax_op(f"pallas::ozaki_hyb_local_{tag}", _fn)
+    op.register_fake(
+        lambda x, topi, *rest: torch.empty(
+            (x.shape[0], topi.shape[1], h), device=x.device, dtype=torch.int32
+        )
+    )
+    _ops[key] = op
+    return op
+
+
+def _ensure_hyb_w13_act_op(
+    packed: bool, scale_mode: str, had32: bool, use_pallas: bool, n13: int
+) -> Any:
+    key = ("hyb_w13_act", packed, scale_mode, had32, use_pallas, n13)
+    if key in _ops:
+        return _ops[key]
+    tag = (
+        f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
+        f"{'pal' if use_pallas else 'xla'}_n{n13}"
+    )
+
+    def _fn(
+        x: jax.Array,
+        topi: jax.Array,
+        experts_start: jax.Array,
+        w13_a: jax.Array,
+        w13_b: jax.Array,
+        w13_desc: jax.Array,
+        w13_fbmx: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        return PM.hybrid_moe_w13_act_jax(
+            x,
+            topi,
+            experts_start,
+            _hyb_w_main(w13_a, w13_b, packed),
+            w13_desc,
+            w13_fbmx,
+            n13=n13,
+            packed=packed,
+            scale_mode=scale_mode,
+            use_fwht32=had32,
+            use_pallas=use_pallas,
+        )
+
+    def _fake(x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx):
+        del experts_start, w13_a, w13_b, w13_fbmx
+        r = x.shape[0] * topi.shape[1]
+        dev = x.device
+        return (
+            torch.empty((r, n13 // 2), device=dev, dtype=torch.bfloat16),
+            torch.empty((r,), device=dev, dtype=torch.int32),
+            torch.empty((r,), device=dev, dtype=torch.int32),
+            torch.empty((w13_desc.shape[1],), device=dev, dtype=torch.int32),
+            torch.empty((), device=dev, dtype=torch.int32),
+            torch.empty((r,), device=dev, dtype=torch.int32),
+        )
+
+    op = pallas.jax_op(f"pallas::ozaki_hyb_w13_act_{tag}", _fn)
+    op.register_fake(_fake)
+    _ops[key] = op
+    return op
+
+
+def _ensure_hyb_w2_a_op(
+    packed: bool, scale_mode: str, had32: bool, use_pallas: bool, h: int
+) -> Any:
+    key = ("hyb_w2_a", packed, scale_mode, had32, use_pallas, h)
+    if key in _ops:
+        return _ops[key]
+    tag = (
+        f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
+        f"{'pal' if use_pallas else 'xla'}_h{h}"
+    )
+
+    def _fn(
+        act: jax.Array, gs: jax.Array, w2_a: jax.Array, w2_b: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return PM.certisum_mxfp4_rowpar_stage_a_jax(
+            act,
+            _hyb_w_main(w2_a, w2_b, packed),
+            gs,
+            n_dim=h,
+            packed=packed,
+            scale_mode=scale_mode,
+            use_fwht32=had32,
+            use_pallas=use_pallas,
+        )
+
+    def _fake(act, gs, w2_a, w2_b):
+        del gs, w2_a, w2_b
+        r, k = act.shape
+        dev = act.device
+        return (
+            torch.empty((r, h), device=dev, dtype=torch.float32),
+            torch.empty((4, r, k // PM.MXFP4_BLOCK), device=dev, dtype=torch.int32),
+            torch.empty((r,), device=dev, dtype=torch.float32),
+        )
+
+    op = pallas.jax_op(f"pallas::ozaki_hyb_w2_a_{tag}", _fn)
+    op.register_fake(_fake)
+    _ops[key] = op
+    return op
+
+
+def _ensure_hyb_w2_b_op(packed: bool, scale_mode: str, had32: bool, h: int) -> Any:
+    key = ("hyb_w2_b", packed, scale_mode, had32, h)
+    if key in _ops:
+        return _ops[key]
+    tag = f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_h{h}"
+
+    def _fn(
+        act: jax.Array,
+        blk_full: jax.Array,
+        mx_g: jax.Array,
+        w2_a: jax.Array,
+        w2_b: jax.Array,
+        w2_desc: jax.Array,
+        w2_fbmx: jax.Array,
+        sorted_e: jax.Array,
+        gs: jax.Array,
+        n_local: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return PM.certisum_mxfp4_rowpar_stage_b_jax(
+            act,
+            blk_full,
+            mx_g,
+            _hyb_w_main(w2_a, w2_b, packed),
+            w2_desc,
+            w2_fbmx,
+            sorted_e,
+            gs,
+            n_local,
+            n_dim=h,
+            packed=packed,
+            scale_mode=scale_mode,
+            use_fwht32=had32,
+            use_pallas=True,
+        )
+
+    def _fake(
+        act, blk_full, mx_g, w2_a, w2_b, w2_desc, w2_fbmx, sorted_e, gs, n_local
+    ):
+        del blk_full, mx_g, w2_a, w2_b, w2_desc, w2_fbmx, sorted_e, gs, n_local
+        r = act.shape[0]
+        dev = act.device
+        return (
+            torch.empty((r,), device=dev, dtype=torch.int32),
+            torch.empty(
+                (PM.MXFP4_FB_CFG[2] + 1, r, h), device=dev, dtype=torch.int32
+            ),
+        )
+
+    op = pallas.jax_op(f"pallas::ozaki_hyb_w2_b_{tag}", _fn)
+    op.register_fake(_fake)
+    _ops[key] = op
+    return op
+
+
+def _ensure_hyb_w2_epi_op(topk: int) -> Any:
+    key = ("hyb_w2_epi", int(topk))
+    if key in _ops:
+        return _ops[key]
+
+    def _fn(
+        y_fast: jax.Array,
+        fail: jax.Array,
+        g_fb: jax.Array,
+        mx_g: jax.Array,
+        w2_fbmx: jax.Array,
+        sorted_e: jax.Array,
+        n_local: jax.Array,
+        order: jax.Array,
+        is_local: jax.Array,
+    ) -> jax.Array:
+        ye = PM.certisum_mxfp4_rowpar_epilogue_jax(
+            y_fast, fail, g_fb, mx_g, w2_fbmx, sorted_e, n_local, out_bf16=False
+        )
+        return PM.hybrid_scatter_slots_i32(
+            ye,
+            order,
+            is_local,
+            num_tokens=y_fast.shape[0] // int(topk),
+            topk=int(topk),
+        )
+
+    op = pallas.jax_op(f"pallas::ozaki_hyb_w2_epi_k{topk}", _fn)
+    op.register_fake(
+        lambda y_fast, fail, g_fb, mx_g, w2_fbmx, sorted_e, n_local, order, is_local: torch.empty(
+            (y_fast.shape[0] // int(topk), int(topk), y_fast.shape[1]),
+            device=y_fast.device,
+            dtype=torch.int32,
+        )
+    )
+    _ops[key] = op
+    return op
+
+
+def _hyb_all_reduce(t: torch.Tensor, op: str, grp: Any) -> torch.Tensor:
+    from torch.distributed import _functional_collectives as funcol
+
+    if _is_tpu(t):
+        out = funcol.all_reduce(t, op, grp.device_group)
+        if isinstance(out, funcol.AsyncCollectiveTensor):
+            out = funcol.wait_tensor(out)
+        return out
+    red = {
+        "max": torch.distributed.ReduceOp.MAX,
+        "sum": torch.distributed.ReduceOp.SUM,
+    }[op]
+    out = t.clone()
+    torch.distributed.all_reduce(out, op=red, group=grp.cpu_group)
+    return out
+
+
+def _hyb_all_gather(t: torch.Tensor, dim: int, grp: Any) -> torch.Tensor:
+    from torch.distributed import _functional_collectives as funcol
+
+    if _is_tpu(t):
+        out = funcol.all_gather_tensor(t, dim, grp.device_group)
+        if isinstance(out, funcol.AsyncCollectiveTensor):
+            out = funcol.wait_tensor(out)
+        return out
+    parts = [torch.empty_like(t) for _ in range(grp.world_size)]
+    torch.distributed.all_gather(parts, t.contiguous(), group=grp.cpu_group)
+    return torch.cat(parts, dim=dim)
+
+
+def _hyb_prep_cpu(
+    w_ekn: torch.Tensor, packed: bool, scale_mode: str, had32: bool
+) -> tuple[torch.Tensor, ...]:
+    w_j = jnp.asarray(w_ekn.float().cpu().numpy(), dtype=jnp.bfloat16)
+    w_main, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(
+        w_j, scale_mode=scale_mode, use_fwht32=had32, packed=packed
+    )
+
+    def _t(a: jax.Array) -> torch.Tensor:
+        arr = jax.device_get(a)
+        if arr.dtype == jnp.bfloat16:
+            return torch.from_numpy(arr.astype("float32").copy()).to(
+                device=w_ekn.device, dtype=torch.bfloat16
+            )
+        if str(arr.dtype) == "uint32":
+            return torch.from_numpy(arr.view("int32").copy()).view(torch.uint32).to(
+                w_ekn.device
+            )
+        return torch.from_numpy(arr.copy()).to(w_ekn.device)
+
+    wa = _t(w_main[0])
+    wb = _t(w_main[1]) if packed else torch.zeros(
+        (1,), dtype=torch.uint32, device=w_ekn.device
+    )
+    return wa, wb, _t(blk), _t(fbmx)
+
+
+def _hyb_desc(blk: torch.Tensor) -> torch.Tensor:
+    if _is_tpu(blk):
+        return _ensure_hyb_desc_op()(blk)
+    d = PM.certisum_expert_desc_jax(jnp.asarray(blk.cpu().numpy()))
+    return torch.from_numpy(jax.device_get(d).copy()).to(blk.device)
+
+
+def preslice_moe_hybrid_mxfp4_weights(
+    layer: torch.nn.Module,
+    w13_ekn: torch.Tensor,
+    w2_ekn: torch.Tensor,
+    moe_tp_grp: Any | None,
+) -> list[torch.Tensor]:
+    """Quantize routed experts to CertiSum MXFP4 + global certificate descriptors.
+
+    `moe_tp_grp` (when `moe_tp_size > 1`): w13 is column-parallel, so its
+    per-expert descriptor is AllReduced (MAX); w2 is row-parallel (K-sharded),
+    so its block descriptors are AllGathered along K and its fallback column
+    amax is AllReduced (MAX). The certificate is thus identical to TP=1.
+    """
+    spec = _active_spec()
+    packed, scale_mode, had32, _ = _hyb_flags(spec)
+
+    def _prep(w: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if _is_tpu(w):
+            return _ensure_hyb_prep_op(packed, scale_mode, had32)(w)
+        return _hyb_prep_cpu(w, packed, scale_mode, had32)
+
+    w13_a, w13_b, blk13, fb13 = _prep(w13_ekn)
+    w2_a, w2_b, blk2, fb2 = _prep(w2_ekn)
+    desc13 = _hyb_desc(blk13)
+    if moe_tp_grp is not None and int(moe_tp_grp.world_size) > 1:
+        desc13 = _hyb_all_reduce(desc13, "max", moe_tp_grp)
+        blk2 = _hyb_all_gather(blk2, 3, moe_tp_grp)
+        fb2 = _hyb_all_reduce(fb2, "max", moe_tp_grp)
+    desc2 = _hyb_desc(blk2)
+
+    bufs: list[torch.Tensor] = []
+    for name, t in (
+        ("_hyb_w13_a", w13_a),
+        ("_hyb_w13_b", w13_b),
+        ("_hyb_w13_desc", desc13),
+        ("_hyb_w13_fbmx", fb13),
+        ("_hyb_w2_a", w2_a),
+        ("_hyb_w2_b", w2_b),
+        ("_hyb_w2_desc", desc2),
+        ("_hyb_w2_fbmx", fb2),
+        (
+            "_hyb_zero_start",
+            torch.zeros((), dtype=torch.int32, device=w13_ekn.device),
+        ),
+    ):
+        bufs.append(_set_or_copy_buffer(layer, name, t))
+    layer._hyb_n13 = int(w13_ekn.shape[2])
+    layer._hyb_h = int(w2_ekn.shape[2])
+    return bufs
+
+
+def prebuild_zero_tim_hybrid_moe_ops(*, topk: int, n13: int, h: int) -> None:
+    spec = _active_spec()
+    packed, scale_mode, had32, use_pallas = _hyb_flags(spec)
+    _ensure_hyb_prep_op(packed, scale_mode, had32)
+    _ensure_hyb_desc_op()
+    _ensure_hyb_local_op(packed, scale_mode, had32, use_pallas, n13, h)
+    _ensure_hyb_w13_act_op(packed, scale_mode, had32, use_pallas, n13)
+    _ensure_hyb_w2_a_op(packed, scale_mode, had32, use_pallas, h)
+    _ensure_hyb_w2_b_op(packed, scale_mode, had32, h)
+    _ensure_hyb_w2_epi_op(topk)
+    _ensure_moe_ep_combine_op()
+
+
+def _hyb_w13_args(layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+    return (
+        layer._hyb_w13_a,
+        layer._hyb_w13_b,
+        layer._hyb_w13_desc,
+        layer._hyb_w13_fbmx,
+    )
+
+
+def _hyb_w2_args(layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+    return (layer._hyb_w2_a, layer._hyb_w2_b, layer._hyb_w2_desc, layer._hyb_w2_fbmx)
+
+
+def hybrid_moe_forward_local(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    experts_start: torch.Tensor,
+    layer: torch.nn.Module,
+) -> torch.Tensor:
+    """Full-K local experts (TP=1 or 1D EP) -> disjoint int32 `[M, topk, H]`."""
+    packed, scale_mode, had32, use_pallas = _hyb_flags(_active_spec())
+    op = _ensure_hyb_local_op(
+        packed, scale_mode, had32, use_pallas, layer._hyb_n13, layer._hyb_h
+    )
+    return op(x, topk_ids, experts_start, *_hyb_w13_args(layer), *_hyb_w2_args(layer))
+
+
+def hybrid_moe_forward_rowpar(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    experts_start: torch.Tensor,
+    layer: torch.nn.Module,
+    moe_tp_grp: Any,
+) -> torch.Tensor:
+    """TP_moe > 1 (non-EP TP or 2D TP_moe x EP) -> int32 `[M, topk, H]` slots.
+
+    Collectives over `moe_tp_grp` are unconditional and shape-static:
+    AllGather(block desc), AllReduce(MAX, amax), AllReduce(SUM, f32 fast
+    partials; exact for certified rows), AllReduce(SUM, int32 fallback partials).
+    """
+    packed, scale_mode, had32, use_pallas = _hyb_flags(_active_spec())
+    h = layer._hyb_h
+    act, order, sorted_e, gs, n_local, is_local = _ensure_hyb_w13_act_op(
+        packed, scale_mode, had32, use_pallas, layer._hyb_n13
+    )(x, topk_ids, experts_start, *_hyb_w13_args(layer))
+    y_fast, blk, mx_a = _ensure_hyb_w2_a_op(
+        packed, scale_mode, had32, use_pallas, h
+    )(act, gs, layer._hyb_w2_a, layer._hyb_w2_b)
+    blk = _hyb_all_gather(blk, 2, moe_tp_grp)
+    mx_a = _hyb_all_reduce(mx_a, "max", moe_tp_grp)
+    y_fast = _hyb_all_reduce(y_fast, "sum", moe_tp_grp)
+    fail, g_fb = _ensure_hyb_w2_b_op(packed, scale_mode, had32, h)(
+        act, blk, mx_a, *_hyb_w2_args(layer), sorted_e, gs, n_local
+    )
+    g_fb = _hyb_all_reduce(g_fb, "sum", moe_tp_grp)
+    return _ensure_hyb_w2_epi_op(int(topk_ids.shape[1]))(
+        y_fast, fail, g_fb, mx_a, layer._hyb_w2_fbmx, sorted_e, n_local, order,
+        is_local,
+    )

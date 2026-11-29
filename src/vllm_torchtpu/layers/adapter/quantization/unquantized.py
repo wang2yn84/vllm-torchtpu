@@ -474,9 +474,12 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             moe_tp_size = int(layer.moe_config.tp_size)
             from torch.distributed import _functional_collectives as funcol
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                _active_spec,
                 _maybe_free_bf16_param,
                 ozaki_moe_w2_amax_ftz,
+                prebuild_zero_tim_hybrid_moe_ops,
                 prebuild_zero_tim_moe_ops,
+                preslice_moe_hybrid_mxfp4_weights,
                 preslice_moe_weights,
             )
 
@@ -489,6 +492,28 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 ),
                 has_expert_bias=bool(self.moe.has_bias),
             )
+            if _active_spec().routed_mxfp4:
+                if self.moe.has_bias:
+                    raise NotImplementedError(
+                        "Hybrid MXFP4 Zero-TIM does not support routed expert biases."
+                    )
+                prebuild_zero_tim_hybrid_moe_ops(
+                    topk=layer.moe_config.experts_per_token,
+                    n13=int(w13_ekn.shape[2]),
+                    h=int(w2_ekn.shape[2]),
+                )
+                moe_tp_grp = (
+                    _resolve_zero_tim_moe_tp_group(layer) if moe_tp_size > 1 else None
+                )
+                bufs = preslice_moe_hybrid_mxfp4_weights(
+                    layer, w13_ekn, w2_ekn, moe_tp_grp
+                )
+                if w13_ekn.device.type == "tpu":
+                    synchronize_tensors(bufs)
+                if envs.TPU_ZERO_TIM_FREE_BF16:
+                    _maybe_free_bf16_param(layer, "w13_weight", protected_ids=set())
+                    _maybe_free_bf16_param(layer, "w2_weight", protected_ids=set())
+                return
             mx_w2 = ozaki_moe_w2_amax_ftz(w2_ekn)
             if moe_tp_size > 1:
                 moe_tp_grp = _resolve_zero_tim_moe_tp_group(layer)
@@ -607,11 +632,13 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         if (
             envs.TPU_ZERO_TIM_MODE != "off"
             and x.device.type == "tpu"
-            and hasattr(layer, "_ozaki_w13_sl")
+            and (hasattr(layer, "_ozaki_w13_sl") or hasattr(layer, "_hyb_w13_a"))
         ):
             from torch.distributed import _functional_collectives as funcol
             from vllm.distributed import get_ep_group, get_tp_group
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                hybrid_moe_forward_local,
+                hybrid_moe_forward_rowpar,
                 ozaki_bitkey_router_topk,
                 ozaki_moe_ep_combine,
                 ozaki_moe_epilogue_combine_tp,
@@ -639,6 +666,34 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             moe_tp_size = int(layer.moe_config.tp_size)
             moe_tp_rank = int(layer.moe_config.tp_rank)
             ep_size = int(layer.moe_config.ep_size)
+
+            if hasattr(layer, "_hyb_w13_a"):
+                # P87 Hybrid Zero-TIM 2.0 (CertiSum MXFP4 routed experts).
+                ep_active = use_ep and ep_size > 1
+                if ep_active:
+                    assert layer._experts_start is not None
+                    start = layer._experts_start
+                else:
+                    start = layer._hyb_zero_start
+                if moe_tp_size > 1:
+                    ye_i32 = hybrid_moe_forward_rowpar(
+                        x,
+                        topk_ids,
+                        start,
+                        layer,
+                        _resolve_zero_tim_moe_tp_group(layer),
+                    )
+                    if ep_active and moe_tp_rank != 0:
+                        ye_i32 = torch.zeros_like(ye_i32)
+                else:
+                    ye_i32 = hybrid_moe_forward_local(x, topk_ids, start, layer)
+                if ep_active:
+                    ye_i32 = funcol.all_reduce(
+                        ye_i32, "sum", get_ep_group().device_group
+                    )
+                    if isinstance(ye_i32, funcol.AsyncCollectiveTensor):
+                        ye_i32 = funcol.wait_tensor(ye_i32)
+                return ozaki_moe_ep_combine(ye_i32, topk_weights)
 
             if use_ep and ep_size > 1 and moe_tp_size > 1:
                 assert layer._experts_start is not None
