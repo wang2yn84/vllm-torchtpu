@@ -79,20 +79,46 @@ def _mosaic_oz_scale_7_minus_e(xf: jax.Array, e: jax.Array) -> jax.Array:
     return (xf * _mosaic_pow2_f32(k1)) * s2
 
 
-def _mosaic_sw_exp(x: jax.Array) -> jax.Array:
-    """Canonical IEEE-754 float32 exp inside Mosaic Pallas."""
-    xc = jnp.where(
-        x > jnp.float32(87.0), jnp.float32(87.0) + x * jnp.float32(0.0), x
-    )
-    xc = jnp.where(
-        xc < jnp.float32(-87.0), jnp.float32(-87.0) + x * jnp.float32(0.0), xc
-    )
+def _mosaic_sw_exp(x: jax.Array, *, neginf_to_zero: bool = False) -> jax.Array:
+    """Canonical IEEE-754 float32 exp inside Mosaic Pallas.
+
+    With ``neginf_to_zero=True`` matches ``OZ.sw_exp`` bit-for-bit on every input
+    including ``-inf`` (``-> +0.0`` instead of ``NaN``); the default keeps the
+    original graph unchanged for existing kernels.
+    """
+    if neginf_to_zero:
+        is_neginf = x == jnp.float32(-np.inf)
+        xc = jnp.where(
+            x > jnp.float32(87.0), jnp.float32(87.0) + x * jnp.float32(0.0), x
+        )
+        xc = jnp.where(
+            xc < jnp.float32(-87.0),
+            jnp.where(
+                is_neginf,
+                jnp.float32(-87.0),
+                jnp.float32(-87.0) + x * jnp.float32(0.0),
+            ),
+            xc,
+        )
+    else:
+        xc = jnp.where(
+            x > jnp.float32(87.0), jnp.float32(87.0) + x * jnp.float32(0.0), x
+        )
+        xc = jnp.where(
+            xc < jnp.float32(-87.0), jnp.float32(-87.0) + x * jnp.float32(0.0), xc
+        )
     n = jnp.rint(xc * jnp.float32(_LOG2E))
     r = (xc - (n * jnp.float32(_LN2_HI))) - (n * jnp.float32(_LN2_LO))
     p = jnp.float32(_EXP_P[-1])
     for cf in reversed(_EXP_P[:-1]):
         p = (p * r) + jnp.float32(cf)
     y = p * _mosaic_pow2_f32(n.astype(jnp.int32))
+    if neginf_to_zero:
+        return jnp.where(
+            x < jnp.float32(-87.0),
+            jnp.where(is_neginf, jnp.float32(0.0), x * jnp.float32(0.0)),
+            y,
+        )
     return jnp.where(x < jnp.float32(-87.0), x * jnp.float32(0.0), y)
 
 
@@ -159,10 +185,10 @@ def _mosaic_sw_log(x: jax.Array) -> jax.Array:
     return (ef * jnp.float32(_LN2_HI)) + ((s * p) + (ef * jnp.float32(_LN2_LO)))
 
 
-def _mosaic_sw_sigmoid(x: jax.Array) -> jax.Array:
+def _mosaic_sw_sigmoid(x: jax.Array, *, neginf_to_zero: bool = False) -> jax.Array:
     """Sign-stable canonical sigmoid inside Mosaic Pallas."""
     ax = jnp.abs(x)
-    e = _mosaic_sw_exp(-ax)
+    e = _mosaic_sw_exp(-ax, neginf_to_zero=neginf_to_zero)
     inv = _mosaic_sw_recip(jnp.float32(1.0) + e)
     return jnp.where(x >= jnp.float32(0.0), inv, e * inv)
 
@@ -697,6 +723,129 @@ def oz_epilogue_bf16(
     acc = acc * OZ.pow2_f32(eh - jnp.int32(7))[:, None]
     acc = acc * pew_n[None, :]
     return acc.astype(jnp.bfloat16)
+
+
+# ==================== 1b. Fused Mosaic Pallas SwiGLU ====================
+
+_SILU_BM_CANDS = (256, 128, 64, 32, 16)
+_SILU_BI_CANDS = (512, 384, 256, 128)
+
+
+def _mosaic_silu_mul_block(g_bf16: jax.Array, u_bf16: jax.Array) -> jax.Array:
+    """Canonical SwiGLU on one VMEM tile; bit-identical to ``OZ.silu_mul_sw``.
+
+    ``OZ.ftz_bf16`` maps every bf16 with a zero exponent field (subnormals and
+    ``-0.0``) to ``+0.0``; widening to f32 keeps the exponent field zero, so
+    ``_mosaic_ftz_f32`` after the widen is the same flush. ``g * sigmoid(g)`` is
+    rounded to bf16 (no FTZ, like the reference) before the ``* u`` multiply.
+    """
+    g = _mosaic_ftz_f32(g_bf16.astype(jnp.float32))
+    u = _mosaic_ftz_f32(u_bf16.astype(jnp.float32))
+    sig = _mosaic_sw_sigmoid(g, neginf_to_zero=True)
+    s = (g * sig).astype(jnp.bfloat16).astype(jnp.float32)
+    return (s * u).astype(jnp.bfloat16)
+
+
+def _pick_silu_bm(r: int, cap: int) -> int | None:
+    if r <= cap:
+        return r  # full-dim block: no (16, 128) alignment requirement
+    for cand in _SILU_BM_CANDS:
+        if cand <= cap and r % cand == 0:
+            return cand
+    return None
+
+
+def _pick_silu_bi(i_pad: int, cap: int) -> int:
+    for cand in _SILU_BI_CANDS:
+        if cand <= cap and i_pad % cand == 0:
+            return cand
+    return 128
+
+
+def pallas_silu_mul_sw(
+    gate_up: jax.Array,
+    *,
+    interpret: bool | None = None,
+    block_rows: int = 256,
+    block_cols: int = 512,
+) -> jax.Array:
+    """Fused Mosaic Pallas SwiGLU on ``[..., 2*I]`` bf16 -> ``[..., I]`` bf16.
+
+    Bit-identical (0-ULP) drop-in for ``OZ.silu_mul_sw`` (including bf16 FTZ of
+    both halves, ``-inf``/``NaN``/``+-87`` clamps of ``sw_exp``) without the XLA
+    ``optimization_barrier`` chain that serializes the reference on TPU.
+    Arbitrary row counts are handled with full-dim or divisor row blocks (rows
+    padded to a multiple of 16 only when neither exists); ``I`` that is not a
+    multiple of 128 is lane-padded with zeros and sliced off.
+    Non-bf16 inputs fall back to ``OZ.silu_mul_sw``.
+    """
+    if gate_up.dtype != jnp.bfloat16:
+        return OZ.silu_mul_sw(gate_up)
+    if interpret is None:
+        interpret = jax.default_backend() != "tpu"
+    lead = gate_up.shape[:-1]
+    two_i = gate_up.shape[-1]
+    assert two_i % 2 == 0, f"SwiGLU needs an even last dim, got {two_i}"
+    i_dim = two_i // 2
+    r = math.prod(lead) if lead else 1
+    if r == 0 or i_dim == 0:
+        return jnp.zeros((*lead, i_dim), dtype=jnp.bfloat16)
+    x2 = gate_up.reshape(r, two_i)
+
+    bm = _pick_silu_bm(r, block_rows)
+    r_pad = r
+    if bm is None:
+        r_pad = ((r + 15) // 16) * 16
+        bm = _pick_silu_bm(r_pad, block_rows) or 16
+
+    if i_dim % 128 == 0:
+        i_pad = i_dim
+        bi = _pick_silu_bi(i_pad, block_cols)
+        n_i = i_pad // bi
+        x_in = jnp.pad(x2, ((0, r_pad - r), (0, 0))) if r_pad != r else x2
+        operands = (x_in, x_in)
+        in_specs = [
+            pl.BlockSpec((bm, bi), lambda i, j: (i, j)),
+            pl.BlockSpec((bm, bi), lambda i, j, n_i=n_i: (i, j + n_i)),
+        ]
+    else:
+        i_pad = ((i_dim + 127) // 128) * 128
+        bi = _pick_silu_bi(i_pad, block_cols)
+        n_i = i_pad // bi
+        pad_cfg = ((0, r_pad - r), (0, i_pad - i_dim))
+        g_in = jnp.pad(x2[:, :i_dim], pad_cfg)
+        u_in = jnp.pad(x2[:, i_dim:], pad_cfg)
+        operands = (g_in, u_in)
+        in_specs = [
+            pl.BlockSpec((bm, bi), lambda i, j: (i, j)),
+            pl.BlockSpec((bm, bi), lambda i, j: (i, j)),
+        ]
+
+    def kernel(g_ref, u_ref, o_ref):
+        o_ref[...] = _mosaic_silu_mul_block(g_ref[...], u_ref[...])
+
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((r_pad, i_pad), jnp.bfloat16),
+        grid=(r_pad // bm, n_i),
+        in_specs=in_specs,
+        out_specs=pl.BlockSpec((bm, bi), lambda i, j: (i, j)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel"),
+            vmem_limit_bytes=VMEM_LIMIT_BYTES,
+        ),
+        interpret=interpret,
+    )(*operands)
+    if r_pad != r or i_pad != i_dim:
+        out = out[:r, :i_dim]
+    return out.reshape(*lead, i_dim)
+
+
+def silu_mul_sw_dispatch(gate_up: jax.Array, *, use_pallas: bool) -> jax.Array:
+    """Canonical SwiGLU: fused Mosaic kernel when ``use_pallas``, else ``OZ``."""
+    if use_pallas:
+        return pallas_silu_mul_sw(gate_up)
+    return OZ.silu_mul_sw(gate_up)
 
 
 # ==================== 2. Fused Mosaic Pallas Paged Attention ====================

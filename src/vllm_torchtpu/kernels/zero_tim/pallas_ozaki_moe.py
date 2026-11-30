@@ -817,6 +817,7 @@ def ozaki_moe_forward_tp1(
     use_pallas: bool = True,
     w13_bias: jax.Array | None = None,
     w2_bias: jax.Array | None = None,
+    pallas_silu: bool = False,
 ) -> jax.Array:
     """Fused TP=1 non-EP Zero-TIM MoE forward returning `[M, H]` float32."""
     m = x_bf16.shape[0]
@@ -866,7 +867,7 @@ def ozaki_moe_forward_tp1(
             bias_en=w13_bias,
         )
 
-    act_sorted = OZ.silu_mul_sw(gu_sorted)
+    act_sorted = PO.silu_mul_sw_dispatch(gu_sorted, use_pallas=pallas_silu)
     a_dn_sorted, eh_dn_sorted = _oz_slice_last_var(
         OZ.ftz_bf16(act_sorted).astype(jnp.float32), sa_dn
     )
@@ -918,6 +919,7 @@ def ozaki_moe_w13_act_tp(
     lin_cfg: tuple[int, int, int],
     use_pallas: bool = True,
     w13_bias: jax.Array | None = None,
+    pallas_silu: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """TP > 1 stage 1: w13 GMM + SwiGLU + local row amax for w2 AllReduce(MAX)."""
     topk = topk_ids_i32.shape[1]
@@ -965,7 +967,7 @@ def ozaki_moe_w13_act_tp(
             bias_en=w13_bias,
         )
 
-    act_sorted = OZ.silu_mul_sw(gu_sorted)
+    act_sorted = PO.silu_mul_sw_dispatch(gu_sorted, use_pallas=pallas_silu)
     mx_act_loc = jnp.max(
         jnp.abs(OZ.ftz_bf16(act_sorted).astype(jnp.float32)), axis=-1
     )
@@ -1052,6 +1054,7 @@ def ozaki_moe_forward_ep_local(
     use_pallas: bool = True,
     w13_bias: jax.Array | None = None,
     w2_bias: jax.Array | None = None,
+    pallas_silu: bool = False,
 ) -> jax.Array:
     """EP stage 1: compute local experts only -> bitcast int32 `[M, topk, H]`.
 
@@ -1116,7 +1119,7 @@ def ozaki_moe_forward_ep_local(
             bias_en=w13_bias,
         )
 
-    act_sorted = OZ.silu_mul_sw(gu_sorted)
+    act_sorted = PO.silu_mul_sw_dispatch(gu_sorted, use_pallas=pallas_silu)
     a_dn_sorted, eh_dn_sorted = _oz_slice_last_var(
         OZ.ftz_bf16(act_sorted).astype(jnp.float32), sa_dn
     )
@@ -1174,6 +1177,7 @@ def ozaki_moe_w13_act_ep_tp(
     lin_cfg: tuple[int, int, int],
     use_pallas: bool = True,
     w13_bias: jax.Array | None = None,
+    pallas_silu: bool = False,
 ) -> tuple[
     jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
 ]:
@@ -1235,7 +1239,7 @@ def ozaki_moe_w13_act_ep_tp(
             bias_en=w13_bias,
         )
 
-    act_sorted = OZ.silu_mul_sw(gu_sorted)
+    act_sorted = PO.silu_mul_sw_dispatch(gu_sorted, use_pallas=pallas_silu)
     valid_row = jnp.arange(flat_e.shape[0], dtype=jnp.int32) < n_local
     act_sorted = jnp.where(
         valid_row[:, None], act_sorted, jnp.zeros_like(act_sorted)
@@ -1423,6 +1427,80 @@ def mxfp4_quantize_blocks_jax(
     return codes, scale_u8, decoded_f32, decoded_bf16, blk
 
 
+def mxfp4_quantize_live_jax(
+    x_bf16: jax.Array,
+    *,
+    scale_mode: str = "noclip",
+    use_fwht32: bool = False,
+    exp_shift: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Live-forward `mxfp4_quantize_blocks_jax`: (decoded_f32, decoded_bf16, blk).
+
+    Bit-identical to the corresponding outputs of `mxfp4_quantize_blocks_jax`
+    but skips the unused `codes` / `scale_u8` and replaces the 8-entry
+    `_E2M1_HI_POS[mag]` / `_E2M1_VAL_POS[mag]` dynamic gathers with a select
+    chain on `mag_hi` (= 2 * E2M1 magnitude, an exact small integer) and the
+    exact product `mag_hi * 0.5`.
+    """
+    xf = OZ.ftz_bf16(x_bf16.astype(jnp.bfloat16)).astype(jnp.float32)
+    if use_fwht32:
+        xf = fwht32_unnorm_jax(xf)
+    r, k = xf.shape
+    assert k % MXFP4_BLOCK == 0, f"MXFP4 requires K % 32 == 0, got K={k}"
+    nb = k // MXFP4_BLOCK
+    xb = xf.reshape(r, nb, MXFP4_BLOCK)
+    amax = jnp.max(jnp.abs(xb), axis=-1)
+    bits = lax.bitcast_convert_type(amax, jnp.int32)
+    nz = bits > jnp.int32(0)
+    exp_raw = jnp.bitwise_and(jnp.right_shift(bits, jnp.int32(23)), jnp.int32(0xFF))
+    mant = jnp.bitwise_and(bits, jnp.int32(0x7FFFFF))
+    e_max = exp_raw - jnp.int32(127)
+    if scale_mode == "ocp_v1":
+        e_scale = e_max - jnp.int32(2)
+    elif scale_mode == "noclip":
+        e_scale = (
+            e_max - jnp.int32(2) + (mant > jnp.int32(0x400000)).astype(jnp.int32)
+        )
+    else:
+        raise ValueError(f"Unknown MXFP4 scale_mode={scale_mode!r}")
+    e_scale_c = jnp.clip(e_scale, jnp.int32(-126), jnp.int32(126))
+    inv_scale = jnp.where(nz, OZ.pow2_f32(-e_scale_c), jnp.zeros_like(amax))
+    s = xb * inv_scale[:, :, None]
+
+    ax = jnp.abs(s)
+    neg = s < jnp.float32(0.0)
+    mag_hi = jnp.zeros(ax.shape, dtype=jnp.int32)
+    for thr, inclusive, hi in (
+        (0.25, False, 1),
+        (0.75, True, 2),
+        (1.25, False, 3),
+        (1.75, True, 4),
+        (2.50, False, 6),
+        (3.50, True, 8),
+        (5.00, False, 12),
+    ):
+        hit = ax >= jnp.float32(thr) if inclusive else ax > jnp.float32(thr)
+        mag_hi = jnp.where(hit, jnp.int32(hi), mag_hi)
+    q_mag = mag_hi.astype(jnp.float32) * jnp.float32(0.5)
+    q_vals = jnp.where(neg & (mag_hi > jnp.int32(0)), -q_mag, q_mag)
+
+    e_eff = jnp.clip(
+        e_scale_c + jnp.int32(exp_shift), jnp.int32(-126), jnp.int32(126)
+    )
+    block_nz = jnp.any(mag_hi > jnp.int32(0), axis=-1)
+    scale_f32 = jnp.where(block_nz, OZ.pow2_f32(e_eff), jnp.zeros_like(amax))
+    decoded_f32 = (q_vals * scale_f32[:, :, None]).reshape(r, k)
+    decoded_bf16 = decoded_f32.astype(jnp.bfloat16)
+
+    l1_hi = jnp.sum(mag_hi, axis=-1).astype(jnp.int32)
+    max_hi = jnp.max(mag_hi, axis=-1).astype(jnp.int32)
+    blk = jnp.stack(
+        [l1_hi, max_hi, e_eff.astype(jnp.int32), block_nz.astype(jnp.int32)],
+        axis=0,
+    )
+    return decoded_f32, decoded_bf16, blk
+
+
 def mxfp4_row_desc_jax(
     blk: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -1486,7 +1564,16 @@ def certisum_row_pass_jax(
     a_blk: jax.Array, exp_desc: jax.Array, sorted_eids: jax.Array
 ) -> jax.Array:
     """CertiSum `B_row` mask `[R]` bool for sorted rows vs. their experts."""
-    a_e_min, a_any, a_span_fail, a_s, a_m = mxfp4_row_desc_jax(a_blk)
+    return certisum_row_pass_from_desc_jax(
+        mxfp4_row_desc_jax(a_blk), exp_desc, sorted_eids
+    )
+
+
+def certisum_row_pass_from_desc_jax(
+    a_desc: tuple[jax.Array, ...], exp_desc: jax.Array, sorted_eids: jax.Array
+) -> jax.Array:
+    """`certisum_row_pass_jax` on precomputed `mxfp4_row_desc_jax` row descriptors."""
+    a_e_min, a_any, a_span_fail, a_s, a_m = a_desc
     d = exp_desc[:, sorted_eids]
     b_span_fail = d[0] > jnp.float32(0.0)
     b_min_e = (-d[1]).astype(jnp.int32)
@@ -2088,8 +2175,22 @@ def certisum_mxfp4_gmm_jax(
     use_pallas: bool = True,
     out_bf16: bool = False,
     bias_en: jax.Array | None = None,
+    certisum_dedup: bool = False,
 ) -> jax.Array:
-    """Full-K grouped CertiSum MXFP4 GEMM (TP=1, EP, or column-parallel shards)."""
+    """Full-K grouped CertiSum MXFP4 GEMM (TP=1, EP, or column-parallel shards).
+
+    `certisum_dedup` (TPU_ZERO_TIM_CERTISUM_DEDUP) switches to the bit-identical
+    live quantizer `mxfp4_quantize_live_jax` (no codes / scales / table gathers).
+    """
+    if certisum_dedup:
+        q = mxfp4_live_act_quant_jax(
+            a_bf16, scale_mode=scale_mode, use_fwht32=use_fwht32
+        )
+        return _certisum_mxfp4_gmm_from_quant(
+            *q, w_main, exp_desc, w_fb_mx, sorted_eids, group_sizes, n_valid,
+            n_dim=n_dim, packed=packed, use_pallas=use_pallas,
+            out_bf16=out_bf16, bias_en=bias_en,
+        )
     r_dim = a_bf16.shape[0]
     _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(
         a_bf16,
@@ -2108,6 +2209,74 @@ def certisum_mxfp4_gmm_jax(
     def _with_fb(_):
         g = mxfp4_fb_raw_jax(
             a_f32, mx_a, w_main, w_fb_mx, sorted_eids, group_sizes, fail,
+            packed=packed, n_dim=n_dim, use_pallas=use_pallas,
+        )
+        y_fb = mxfp4_fb_epilogue_jax(g, mx_a, w_fb_mx, sorted_eids)
+        return jnp.where(fail[:, None], y_fb, y_fast)
+
+    y = lax.cond(jnp.any(fail), _with_fb, lambda _: y_fast, None)
+    return _mxfp4_finish(
+        y, valid, sorted_eids, out_bf16=out_bf16, bias_en=bias_en
+    )
+
+
+def mxfp4_live_act_quant_jax(
+    a_bf16: jax.Array, *, scale_mode: str = "noclip", use_fwht32: bool = False
+) -> tuple[jax.Array, jax.Array, tuple[jax.Array, ...], jax.Array]:
+    """Per-row live activation quantization + CertiSum row certificate inputs.
+
+    Returns (a_f32 `[R, K]`, a_bf `[R, K]`, row_desc (5 x `[R]`), mx_a `[R]`).
+    Every output is row-local, so `f(x)[idx] == f(x[idx])` bit-for-bit; callers
+    may quantize the M unique token rows once and gather the `R = M * topk`
+    sorted rows afterwards.
+    """
+    a_f32, a_bf, a_blk = mxfp4_quantize_live_jax(
+        a_bf16,
+        scale_mode=scale_mode,
+        use_fwht32=use_fwht32,
+        exp_shift=(-2 if use_fwht32 else 0),
+    )
+    mx_a = jnp.max(jnp.abs(OZ.ftz_f32(a_f32)), axis=-1)
+    return a_f32, a_bf, mxfp4_row_desc_jax(a_blk), mx_a
+
+
+def _certisum_mxfp4_gmm_from_quant(
+    a_f32: jax.Array,
+    a_bf: jax.Array,
+    a_desc: tuple[jax.Array, ...],
+    mx_a: jax.Array,
+    w_main: tuple[jax.Array, ...],
+    exp_desc: jax.Array,
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+    group_sizes: jax.Array,
+    n_valid: jax.Array,
+    *,
+    n_dim: int,
+    packed: bool,
+    use_pallas: bool,
+    out_bf16: bool,
+    bias_en: jax.Array | None,
+    a_f32_idx: jax.Array | None = None,
+) -> jax.Array:
+    """`certisum_mxfp4_gmm_jax` body on pre-quantized sorted rows.
+
+    `a_bf`, `a_desc`, `mx_a` are per sorted row `[R]`. `a_f32` is per sorted row
+    too unless `a_f32_idx` `[R]` is given, in which case it holds unique rows
+    and is gathered lazily inside the (rarely taken) Ozaki fallback branch.
+    """
+    r_dim = a_bf.shape[0]
+    valid = jnp.arange(r_dim, dtype=jnp.int32) < n_valid
+    row_pass = certisum_row_pass_from_desc_jax(a_desc, exp_desc, sorted_eids)
+    fail = valid & (~row_pass)
+    y_fast = mxfp4_fast_gmm_jax(
+        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
+    )
+
+    def _with_fb(_):
+        a_rows = a_f32 if a_f32_idx is None else a_f32[a_f32_idx]
+        g = mxfp4_fb_raw_jax(
+            a_rows, mx_a, w_main, w_fb_mx, sorted_eids, group_sizes, fail,
             packed=packed, n_dim=n_dim, use_pallas=use_pallas,
         )
         y_fb = mxfp4_fb_epilogue_jax(g, mx_a, w_fb_mx, sorted_eids)
@@ -2254,8 +2423,14 @@ def hybrid_moe_w13_act_jax(
     use_fwht32: bool = False,
     use_pallas: bool = True,
     w13_bias: jax.Array | None = None,
+    pallas_silu: bool = False,
+    certisum_dedup: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Local experts: CertiSum w13 -> canonical SwiGLU.
+
+    `certisum_dedup` quantizes / certifies the M token rows once and gathers the
+    `R = M * topk` sorted rows afterwards (bit-identical: every quantity is
+    row-local). `pallas_silu` uses the fused Mosaic SwiGLU (bit-identical).
 
     Returns (act_sorted bf16 `[R, I_loc]` with invalid rows zeroed, order,
     sorted_local_e, group_sizes, n_local, is_local int32 `[R]`).
@@ -2264,13 +2439,24 @@ def hybrid_moe_w13_act_jax(
     order, sorted_e, group_sizes, n_local, tok_idx, is_local = _hybrid_sort_local(
         topk_ids_i32, experts_start_i32, e_loc
     )
-    a_sorted = OZ.ftz_bf16(x_bf16)[tok_idx]
-    gu = certisum_mxfp4_gmm_jax(
-        a_sorted, w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
-        n_dim=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
-        use_pallas=use_pallas, out_bf16=True, bias_en=w13_bias,
-    )
-    act = OZ.silu_mul_sw(gu)
+    if certisum_dedup:
+        x_f32, x_bf, x_desc, x_mx = mxfp4_live_act_quant_jax(
+            OZ.ftz_bf16(x_bf16), scale_mode=scale_mode, use_fwht32=use_fwht32
+        )
+        gu = _certisum_mxfp4_gmm_from_quant(
+            x_f32, x_bf[tok_idx], tuple(d[tok_idx] for d in x_desc), x_mx[tok_idx],
+            w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
+            n_dim=n13, packed=packed, use_pallas=use_pallas, out_bf16=True,
+            bias_en=w13_bias, a_f32_idx=tok_idx,
+        )
+    else:
+        a_sorted = OZ.ftz_bf16(x_bf16)[tok_idx]
+        gu = certisum_mxfp4_gmm_jax(
+            a_sorted, w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
+            n_dim=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
+            use_pallas=use_pallas, out_bf16=True, bias_en=w13_bias,
+        )
+    act = PO.silu_mul_sw_dispatch(gu, use_pallas=pallas_silu)
     valid = jnp.arange(act.shape[0], dtype=jnp.int32) < n_local
     act = jnp.where(valid[:, None], act, jnp.zeros_like(act))
     return act, order, sorted_e, group_sizes, n_local, is_local.astype(jnp.int32)
@@ -2316,6 +2502,8 @@ def hybrid_moe_forward_local_jax(
     use_pallas: bool = True,
     w13_bias: jax.Array | None = None,
     w2_bias: jax.Array | None = None,
+    pallas_silu: bool = False,
+    certisum_dedup: bool = False,
 ) -> jax.Array:
     """Full-K local-expert Hybrid MoE (TP=1 or EP) -> disjoint int32 `[M, topk, H]`.
 
@@ -2327,12 +2515,14 @@ def hybrid_moe_forward_local_jax(
     act, order, sorted_e, group_sizes, n_local, is_local = hybrid_moe_w13_act_jax(
         x_bf16, topk_ids_i32, experts_start_i32, w13_main, w13_desc, w13_fb_mx,
         n13=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
-        use_pallas=use_pallas, w13_bias=w13_bias,
+        use_pallas=use_pallas, w13_bias=w13_bias, pallas_silu=pallas_silu,
+        certisum_dedup=certisum_dedup,
     )
     ye = certisum_mxfp4_gmm_jax(
         act, w2_main, w2_desc, w2_fb_mx, sorted_e, group_sizes, n_local,
         n_dim=h_dim, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
         use_pallas=use_pallas, out_bf16=False, bias_en=w2_bias,
+        certisum_dedup=certisum_dedup,
     )
     return hybrid_scatter_slots_i32(ye, order, is_local, num_tokens=m, topk=topk)
 

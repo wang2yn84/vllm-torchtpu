@@ -50,6 +50,21 @@ def _active_spec() -> ZeroTimModeSpec:
     return get_zero_tim_spec(envs.TPU_ZERO_TIM_MODE)
 
 
+def _l5_flags(*, dedup: bool) -> tuple[bool, bool]:
+    """(TPU_ZERO_TIM_PALLAS_SILU, TPU_ZERO_TIM_CERTISUM_DEDUP) for op builders."""
+    psilu = bool(envs.TPU_ZERO_TIM_PALLAS_SILU)
+    return psilu, (bool(envs.TPU_ZERO_TIM_CERTISUM_DEDUP) if dedup else False)
+
+
+def _l5_key(psilu: bool, dedup: bool) -> tuple[str, ...]:
+    return (("psilu",) if psilu else ()) + (("dedup",) if dedup else ())
+
+
+def _l5_tag(psilu: bool, dedup: bool) -> str:
+    """Op-name suffix; empty when both flags are off (names unchanged)."""
+    return ("_psilu" if psilu else "") + ("_dd" if dedup else "")
+
+
 def _ensure_gemm_ops(
     sa: int, sw: int, mo: int, *, use_pallas: bool, out_fp32: bool
 ) -> Any:
@@ -382,7 +397,12 @@ def prebuild_zero_tim_ops(eps_values: tuple[float, ...] = (1e-6, 1e-5)) -> None:
         _ops["ftz_bf16"] = op_ftz
 
     if "silu_mul" not in _ops:
-        op_silu = pallas.jax_op("pallas::ozaki_silu_mul", OZ.silu_mul_sw)
+        if bool(envs.TPU_ZERO_TIM_PALLAS_SILU):
+            op_silu = pallas.jax_op(
+                "pallas::ozaki_silu_mul_psilu", PO.pallas_silu_mul_sw
+            )
+        else:
+            op_silu = pallas.jax_op("pallas::ozaki_silu_mul", OZ.silu_mul_sw)
         op_silu.register_fake(
             lambda x: torch.empty(
                 (*x.shape[:-1], x.shape[-1] // 2),
@@ -1090,7 +1110,10 @@ def _ensure_moe_tp1_op(
     *,
     has_bias: bool = False,
 ) -> Any:
-    key = ("moe_tp1", lin_cfg, down_cfg, use_pallas, bool(has_bias))
+    psilu, dedup = _l5_flags(dedup=False)
+    key = ("moe_tp1", lin_cfg, down_cfg, use_pallas, bool(has_bias)) + _l5_key(
+        psilu, dedup
+    )
     if key in _ops:
         return _ops[key]
 
@@ -1101,6 +1124,7 @@ def _ensure_moe_tp1_op(
         f"d{down_cfg[0]}x{sw_dn}m{down_cfg[2]}_"
         f"{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
     )
+    tag += _l5_tag(psilu, dedup)
 
     if has_bias:
         def _fn_b(
@@ -1125,6 +1149,7 @@ def _ensure_moe_tp1_op(
                 lin_cfg=lin_cfg,
                 down_cfg=down_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
             )
@@ -1156,6 +1181,7 @@ def _ensure_moe_tp1_op(
                 lin_cfg=lin_cfg,
                 down_cfg=down_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
             )
 
         op = pallas.jax_op(f"pallas::ozaki_moe_tp1_{tag}", _fn)
@@ -1171,12 +1197,16 @@ def _ensure_moe_tp1_op(
 def _ensure_moe_w13_act_tp_op(
     lin_cfg: tuple[int, int, int], use_pallas: bool, *, has_bias: bool = False
 ) -> Any:
-    key = ("moe_w13_act_tp", lin_cfg, use_pallas, bool(has_bias))
+    psilu, dedup = _l5_flags(dedup=False)
+    key = ("moe_w13_act_tp", lin_cfg, use_pallas, bool(has_bias)) + _l5_key(
+        psilu, dedup
+    )
     if key in _ops:
         return _ops[key]
 
     sw_lin = lin_cfg[1]
     tag = f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
+    tag += _l5_tag(psilu, dedup)
 
     def _fake(x, topi, w13_sl, w13_pew, *extra):
         del w13_pew, extra
@@ -1221,6 +1251,7 @@ def _ensure_moe_w13_act_tp_op(
                 w13_pew,
                 lin_cfg=lin_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
                 w13_bias=w13_bias,
             )
 
@@ -1239,6 +1270,7 @@ def _ensure_moe_w13_act_tp_op(
                 w13_pew,
                 lin_cfg=lin_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
             )
 
         op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_tp_{tag}", _fn)
@@ -1347,7 +1379,10 @@ def _ensure_moe_ep_local_op(
     *,
     has_bias: bool = False,
 ) -> Any:
-    key = ("moe_ep_local", lin_cfg, down_cfg, use_pallas, bool(has_bias))
+    psilu, dedup = _l5_flags(dedup=False)
+    key = ("moe_ep_local", lin_cfg, down_cfg, use_pallas, bool(has_bias)) + _l5_key(
+        psilu, dedup
+    )
     if key in _ops:
         return _ops[key]
 
@@ -1358,6 +1393,7 @@ def _ensure_moe_ep_local_op(
         f"d{down_cfg[0]}x{sw_dn}m{down_cfg[2]}_"
         f"{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
     )
+    tag += _l5_tag(psilu, dedup)
 
     if has_bias:
         def _fn_b(
@@ -1382,6 +1418,7 @@ def _ensure_moe_ep_local_op(
                 lin_cfg=lin_cfg,
                 down_cfg=down_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
             )
@@ -1415,6 +1452,7 @@ def _ensure_moe_ep_local_op(
                 lin_cfg=lin_cfg,
                 down_cfg=down_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
             )
 
         op = pallas.jax_op(f"pallas::ozaki_moe_ep_local_{tag}", _fn)
@@ -1432,12 +1470,16 @@ def _ensure_moe_ep_local_op(
 def _ensure_moe_w13_act_ep_tp_op(
     lin_cfg: tuple[int, int, int], use_pallas: bool, *, has_bias: bool = False
 ) -> Any:
-    key = ("moe_w13_act_ep_tp", lin_cfg, use_pallas, bool(has_bias))
+    psilu, dedup = _l5_flags(dedup=False)
+    key = ("moe_w13_act_ep_tp", lin_cfg, use_pallas, bool(has_bias)) + _l5_key(
+        psilu, dedup
+    )
     if key in _ops:
         return _ops[key]
 
     sw_lin = lin_cfg[1]
     tag = f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
+    tag += _l5_tag(psilu, dedup)
 
     def _fake(x, topi, experts_start, w13_sl, w13_pew, *extra):
         del experts_start, w13_pew, extra
@@ -1479,6 +1521,7 @@ def _ensure_moe_w13_act_ep_tp_op(
                 w13_pew,
                 lin_cfg=lin_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
                 w13_bias=w13_bias,
             )
 
@@ -1507,6 +1550,7 @@ def _ensure_moe_w13_act_ep_tp_op(
                 w13_pew,
                 lin_cfg=lin_cfg,
                 use_pallas=use_pallas,
+                pallas_silu=psilu,
             )
 
         op = pallas.jax_op(f"pallas::ozaki_moe_w13_act_ep_tp_{tag}", _fn)
@@ -2007,13 +2051,17 @@ def _ensure_hyb_desc_op() -> Any:
 def _ensure_hyb_local_op(
     packed: bool, scale_mode: str, had32: bool, use_pallas: bool, n13: int, h: int
 ) -> Any:
-    key = ("hyb_local", packed, scale_mode, had32, use_pallas, n13, h)
+    psilu, dedup = _l5_flags(dedup=True)
+    key = ("hyb_local", packed, scale_mode, had32, use_pallas, n13, h) + _l5_key(
+        psilu, dedup
+    )
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_n{n13}_h{h}"
     )
+    tag += _l5_tag(psilu, dedup)
 
     def _fn(
         x: jax.Array,
@@ -2044,6 +2092,8 @@ def _ensure_hyb_local_op(
             scale_mode=scale_mode,
             use_fwht32=had32,
             use_pallas=use_pallas,
+            pallas_silu=psilu,
+            certisum_dedup=dedup,
         )
 
     op = pallas.jax_op(f"pallas::ozaki_hyb_local_{tag}", _fn)
@@ -2059,13 +2109,17 @@ def _ensure_hyb_local_op(
 def _ensure_hyb_w13_act_op(
     packed: bool, scale_mode: str, had32: bool, use_pallas: bool, n13: int
 ) -> Any:
-    key = ("hyb_w13_act", packed, scale_mode, had32, use_pallas, n13)
+    psilu, dedup = _l5_flags(dedup=True)
+    key = ("hyb_w13_act", packed, scale_mode, had32, use_pallas, n13) + _l5_key(
+        psilu, dedup
+    )
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_n{n13}"
     )
+    tag += _l5_tag(psilu, dedup)
 
     def _fn(
         x: jax.Array,
@@ -2088,6 +2142,8 @@ def _ensure_hyb_w13_act_op(
             scale_mode=scale_mode,
             use_fwht32=had32,
             use_pallas=use_pallas,
+            pallas_silu=psilu,
+            certisum_dedup=dedup,
         )
 
     def _fake(x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx):
