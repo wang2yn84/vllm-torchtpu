@@ -874,3 +874,117 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("weight_dtype", [jnp.float8_e4m3fn, jnp.int8])
+def test_gmm_quantized_lhs_applies_each_rhs_subblock_scale(weight_dtype):
+    """Regression test: when maybe_quantize_lhs=True uses q_block_size=512 and
+    rhs uses rhs_qbs=256 inside tile_k=512, each 256-row K sub-block must apply
+    its own rhs_scale instead of reusing b_id=0 for both halves."""
+    _require_tpu()
+
+    batch_size = 128
+    in_size = 1024
+    out_size = 512
+    num_groups = 8
+    block_size = 256
+    tile_info = TileSizes(tile_m=128, bucket_base=128, tile_k=512, tile_n=out_size)
+    lhs_key, rhs_key = jax.random.split(jax.random.key(0), 2)
+
+    lhs = jax.random.uniform(lhs_key, (batch_size, in_size), jnp.bfloat16, -1.0, 1.0)
+    # Give odd 256-row sub-blocks 10x larger magnitude than even sub-blocks so
+    # dropping odd rhs_scale entries causes a massive (>0.5) relative L2 error.
+    rhs = jax.random.uniform(
+        rhs_key, (num_groups, in_size, out_size), jnp.bfloat16, -1.0, 1.0
+    )
+    k_idx = jnp.arange(in_size)
+    subblock_gain = jnp.where((k_idx // block_size) % 2 == 1, 10.0, 1.0).astype(
+        jnp.bfloat16
+    )
+    rhs = rhs * subblock_gain[None, :, None]
+    rhs_q, rhs_scale = quantize_tensor(rhs, weight_dtype, axis=1, block_size=block_size)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    group_offset = jnp.array(0, dtype=jnp.int32)
+
+    expected = reference_gmm(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset,
+    )
+    actual = gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset,
+        tile_info=tile_info,
+        maybe_quantize_lhs=True,
+    ).astype(lhs.dtype)
+
+    expected_f32 = np.asarray(expected, dtype=np.float32)
+    actual_f32 = np.asarray(actual, dtype=np.float32)
+    rel_l2 = float(
+        np.linalg.norm(actual_f32 - expected_f32)
+        / (np.linalg.norm(expected_f32) + 1e-12)
+    )
+    assert np.isfinite(actual_f32).all()
+    assert rel_l2 < 0.06, f"rel_l2={rel_l2:.5f} exceeds 0.06 for {weight_dtype}"
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("maybe_quantize_lhs", [False, True])
+def test_gmm_partial_tail_k_subblock_matches_reference(maybe_quantize_lhs):
+    """Partial tail-K tile (size_k=768, tile_k=512, block_size=256) must bound
+    the K loop to valid_k=256 so leftover VMEM rhs_scale slots are never read."""
+    _require_tpu()
+
+    batch_size = 128
+    in_size = 768
+    out_size = 512
+    num_groups = 8
+    block_size = 256
+    tile_info = TileSizes(tile_m=128, bucket_base=128, tile_k=512, tile_n=out_size)
+    lhs_key, rhs_key = jax.random.split(jax.random.key(1), 2)
+
+    lhs = jax.random.uniform(lhs_key, (batch_size, in_size), jnp.bfloat16, -1.0, 1.0)
+    rhs = jax.random.uniform(
+        rhs_key, (num_groups, in_size, out_size), jnp.bfloat16, -1.0, 1.0
+    )
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs, jnp.float8_e4m3fn, axis=1, block_size=block_size
+    )
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    group_offset = jnp.array(0, dtype=jnp.int32)
+
+    expected = reference_gmm(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset,
+    )
+    actual = gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset,
+        tile_info=tile_info,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+    ).astype(lhs.dtype)
+
+    expected_f32 = np.asarray(expected, dtype=np.float32)
+    actual_f32 = np.asarray(actual, dtype=np.float32)
+    rel_l2 = float(
+        np.linalg.norm(actual_f32 - expected_f32)
+        / (np.linalg.norm(expected_f32) + 1e-12)
+    )
+    assert np.isfinite(actual_f32).all()
+    assert rel_l2 < 0.06, f"rel_l2={rel_l2:.5f} (maybe_quantize_lhs={maybe_quantize_lhs})"
