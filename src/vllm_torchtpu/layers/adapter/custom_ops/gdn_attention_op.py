@@ -545,7 +545,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # gdn_attention_core_tpu already slices [:, :kernel_size - 1, :] in
         # place on the donated buffer.
         if (
-            vllm_config.kv_transfer_config is not None
+            getattr(vllm_config, "kv_transfer_config", None) is not None
             and not is_conv_state_dim_first()
             and len(spec.shapes) == 2
         ):

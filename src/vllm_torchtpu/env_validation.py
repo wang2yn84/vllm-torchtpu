@@ -76,6 +76,7 @@ PACKAGE_WRITTEN_ENV_VARS = frozenset(
         "VLLM_USE_MEGA_AOT_ARTIFACT",
         "WORLD_SIZE",
         "XLA_FLAGS",
+        "_TPU_SUPPRESS_ZTIM_HYBRID_PREFIX_HITS",
     }
 )
 
