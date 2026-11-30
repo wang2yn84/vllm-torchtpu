@@ -89,14 +89,100 @@ SPARSE_XOR_FORMAT_V1 = "sparse_xor_v1"
 STEP_ID_META_KEY = "vllm_torchtpu_step_id"
 BASE_STEP_ID_META_KEY = "vllm_torchtpu_base_step_id"
 
-# Bound peak host staging memory while keeping async H2D DMA saturated.
-# 2 GiB/rank accommodates ~12 full MoE layers of Qwen3-30B-A3B @ TP=8 (~4 syncs
-# for all 48L) AND fits an entire 16/128-expert delta reload across all 48L in
-# a single sync window.
-_DEFAULT_WINDOW_BYTES = 2 << 30
+# Bound peak HBM & host staging memory while keeping async H2D DMA saturated.
+# 256 MiB/rank caps reload HBM spike to <= 1.0x single-wave (~3% of 35B weights)
+# while fitting an entire MoE layer (w13 + w2 = ~201 MiB @ EP=8) per sync.
+# Override via VLLM_TPU_RELOAD_WINDOW_MB (e.g. 2048 for legacy 2 GiB window).
+_DEFAULT_WINDOW_BYTES = 256 << 20
 _MAX_GATHER_THREADS = 8
 # Contiguous-run threshold before switching sparse MoE updates to index_copy_.
 _SPARSE_RUN_THRESHOLD = 4
+
+
+def _resolve_window_bytes(window_bytes: int | None) -> int:
+    """Resolve async H2D sync window budget (env VLLM_TPU_RELOAD_WINDOW_MB)."""
+    if window_bytes is not None:
+        return max(1, int(window_bytes))
+    raw = os.environ.get("VLLM_TPU_RELOAD_WINDOW_MB", "").strip()
+    if raw:
+        try:
+            mb = int(raw)
+            if mb > 0:
+                return mb << 20
+        except ValueError:
+            pass
+    return _DEFAULT_WINDOW_BYTES
+
+
+def _resolve_arena_bytes() -> int:
+    """Resolve optional pre-allocated HBM staging arena size in bytes (0 = off)."""
+    raw = os.environ.get("VLLM_TPU_RELOAD_ARENA_MB", "").strip()
+    if raw:
+        try:
+            mb = int(raw)
+            if mb > 0:
+                return mb << 20
+        except ValueError:
+            pass
+    return 0
+
+
+class _HbmStagingArena:
+    """Pre-allocated flat 1D HBM staging arena for zero-spike sliced H2D copies.
+
+    Slices 256-byte-aligned views from a single reusable device buffer so
+    heterogeneous tensor shapes never fragment the device allocator. Flushes
+    and resets the cursor whenever a tensor would overflow the arena, and
+    releases the buffer in ``release()`` so steady-state KV-cache HBM overhead
+    is zero.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        arena_bytes: int,
+        flush_fn: Callable[[], None],
+    ) -> None:
+        self.device = device
+        self.arena_bytes = max(4096, int(arena_bytes))
+        self._flush_fn = flush_fn
+        self._buf: torch.Tensor | None = torch.empty(
+            (self.arena_bytes,), dtype=torch.uint8, device=device
+        )
+        self.cursor = 0
+        self.flushes = 0
+        self.copies = 0
+
+    def copy_into(self, dst_param: nn.Parameter, cpu_src: torch.Tensor) -> None:
+        """Copy contiguous ``cpu_src`` into ``dst_param`` via a sliced arena view."""
+        nbytes = int(cpu_src.numel()) * int(cpu_src.element_size())
+        if nbytes == 0:
+            return
+        if self._buf is None or nbytes > self.arena_bytes:
+            # Oversized single tensor: flush arena first, then direct copy.
+            if self.cursor > 0:
+                self.flush_and_reset()
+            dst_param.data.copy_(cpu_src, non_blocking=True)
+            self.copies += 1
+            return
+        aligned = (nbytes + 255) & ~255
+        if self.cursor + aligned > self.arena_bytes:
+            self.flush_and_reset()
+        slot_u8 = self._buf.narrow(0, self.cursor, nbytes)
+        slot_view = slot_u8.view(cpu_src.dtype).view(cpu_src.shape)
+        slot_view.copy_(cpu_src, non_blocking=True)
+        dst_param.data.copy_(slot_view, non_blocking=True)
+        self.cursor += aligned
+        self.copies += 1
+
+    def flush_and_reset(self) -> None:
+        self._flush_fn()
+        self.cursor = 0
+        self.flushes += 1
+
+    def release(self) -> None:
+        self._buf = None
+        self.cursor = 0
 
 
 def fast_reload_enabled() -> bool:
@@ -1511,15 +1597,14 @@ def _apply_linear_target(
                 src = src[list(lt.router_order)]
             if src.dtype != w_dtype:
                 src = src.to(dtype=w_dtype)
-            # Ensure contiguous CPU tensor before non_blocking H2D!
-            if not src.is_contiguous():
+            # Transpose on CPU for flipped dense linears to avoid 2x temporary
+            # HBM allocations (src.to(device).transpose().contiguous()).
+            if lt.is_flipped:
+                src = src.transpose(0, 1).contiguous()
+            elif not src.is_contiguous():
                 src = src.contiguous()
             hold_cpu_refs.append(src)
-            if lt.is_flipped:
-                d = src.to(device, non_blocking=True).transpose(0, 1).contiguous()
-                lt.weight.data.copy_(d, non_blocking=True)
-            else:
-                lt.weight.data.copy_(src, non_blocking=True)
+            lt.weight.data.copy_(src, non_blocking=True)
             updated += 1
         elif lt.all_shard_keys and all(k in weight_shards for k in lt.all_shard_keys):
             # All sub-shards (e.g. q+k+v or gate+up) arrived -> single whole write!
@@ -1532,12 +1617,10 @@ def _apply_linear_target(
                 if src.shape[0] != src_sz:
                     src = src.narrow(0, src_off, src_sz)
                 assembled[dst_off : dst_off + dst_sz].copy_(src)
-            hold_cpu_refs.append(assembled)
             if lt.is_flipped:
-                d = assembled.to(device, non_blocking=True).transpose(0, 1).contiguous()
-                lt.weight.data.copy_(d, non_blocking=True)
-            else:
-                lt.weight.data.copy_(assembled, non_blocking=True)
+                assembled = assembled.transpose(0, 1).contiguous()
+            hold_cpu_refs.append(assembled)
+            lt.weight.data.copy_(assembled, non_blocking=True)
             updated += 1
         else:
             # Partial dense update (e.g. only q_proj updated in qkv_proj)!
@@ -1547,15 +1630,18 @@ def _apply_linear_target(
                 dst_off, dst_sz, src_off, src_sz = lt.shards[sid]
                 if src.shape[0] != src_sz:
                     src = src.narrow(0, src_off, src_sz)
-                if src.dtype != w_dtype or not src.is_contiguous():
-                    src = src.to(dtype=w_dtype).contiguous()
-                hold_cpu_refs.append(src)
+                if src.dtype != w_dtype:
+                    src = src.to(dtype=w_dtype)
                 if lt.is_flipped:
-                    d = src.to(device, non_blocking=True).transpose(0, 1).contiguous()
+                    src = src.transpose(0, 1).contiguous()
+                    hold_cpu_refs.append(src)
                     lt.weight.data[:, dst_off : dst_off + dst_sz].copy_(
-                        d, non_blocking=True
+                        src, non_blocking=True
                     )
                 else:
+                    if not src.is_contiguous():
+                        src = src.contiguous()
+                    hold_cpu_refs.append(src)
                     lt.weight.data[dst_off : dst_off + dst_sz, :].copy_(
                         src, non_blocking=True
                     )
@@ -1775,6 +1861,8 @@ def _enqueue_fused_moe_tpu(
     moe: _MoETarget,
     prepared: tuple[str, torch.Tensor, list[int]] | None,
     hold_cpu_refs: list[torch.Tensor],
+    *,
+    arena: _HbmStagingArena | None = None,
 ) -> int:
     """Enqueue async H2D + optional TPU transpose/128-pad for one prepared fused MoE tensor."""
     if prepared is None:
@@ -1786,10 +1874,16 @@ def _enqueue_fused_moe_tpu(
 
     hold_cpu_refs.append(staged)
     if mode == "kernel_exact_w13":
-        moe.w13_weight.data.copy_(staged, non_blocking=True)
+        if arena is not None:
+            arena.copy_into(moe.w13_weight, staged)
+        else:
+            moe.w13_weight.data.copy_(staged, non_blocking=True)
         return len(local_slots)
     if mode == "kernel_exact_w2":
-        moe.w2_weight.data.copy_(staged, non_blocking=True)
+        if arena is not None:
+            arena.copy_into(moe.w2_weight, staged)
+        else:
+            moe.w2_weight.data.copy_(staged, non_blocking=True)
         return len(local_slots)
     if mode == "kernel_w13":
         d = staged.to(device, non_blocking=True)
@@ -2749,30 +2843,45 @@ def _reload_from_mapped_reader(
             )
 
         if f_windows:
-            cur_ffuts = [pool.submit(_prep_fused, item) for item in f_windows[0]]
-            for fw_idx in range(len(f_windows)):
-                t_g0 = time.perf_counter()
-                for fut in cur_ffuts:
-                    moe_i, prepared = fut.result()
-                    stats.t_cpu_gather_s += time.perf_counter() - t_g0
-                    t_x0 = time.perf_counter()
-                    prev_len = len(hold_cpu_refs)
-                    n_exp = _enqueue_fused_moe_tpu(moe_i, prepared, hold_cpu_refs)
-                    _track_held(prev_len)
-                    stats.t_tpu_h2d_xform_s += time.perf_counter() - t_x0
-                    if n_exp > 0 and prepared is not None:
-                        dirty_moe_layers.add(moe_i.prefix)
-                        dirty_fused_slots.setdefault(moe_i.prefix, set()).update(
-                            prepared[2]
-                        )
-                        dirty_prefixes.add(moe_i.prefix)
+            arena_bytes = _resolve_arena_bytes()
+            hbm_arena = (
+                _HbmStagingArena(device, arena_bytes, _flush_window)
+                if arena_bytes > 0
+                else None
+            )
+            try:
+                cur_ffuts = [pool.submit(_prep_fused, item) for item in f_windows[0]]
+                for fw_idx in range(len(f_windows)):
                     t_g0 = time.perf_counter()
-                if fw_idx + 1 < len(f_windows):
-                    cur_ffuts = [
-                        pool.submit(_prep_fused, item)
-                        for item in f_windows[fw_idx + 1]
-                    ]
-                _flush_window()
+                    for fut in cur_ffuts:
+                        moe_i, prepared = fut.result()
+                        stats.t_cpu_gather_s += time.perf_counter() - t_g0
+                        t_x0 = time.perf_counter()
+                        prev_len = len(hold_cpu_refs)
+                        n_exp = _enqueue_fused_moe_tpu(
+                            moe_i, prepared, hold_cpu_refs, arena=hbm_arena
+                        )
+                        _track_held(prev_len)
+                        stats.t_tpu_h2d_xform_s += time.perf_counter() - t_x0
+                        if n_exp > 0 and prepared is not None:
+                            dirty_moe_layers.add(moe_i.prefix)
+                            dirty_fused_slots.setdefault(moe_i.prefix, set()).update(
+                                prepared[2]
+                            )
+                            dirty_prefixes.add(moe_i.prefix)
+                        t_g0 = time.perf_counter()
+                    if fw_idx + 1 < len(f_windows):
+                        cur_ffuts = [
+                            pool.submit(_prep_fused, item)
+                            for item in f_windows[fw_idx + 1]
+                        ]
+                    if hbm_arena is not None:
+                        hbm_arena.flush_and_reset()
+                    else:
+                        _flush_window()
+            finally:
+                if hbm_arena is not None:
+                    hbm_arena.release()
 
     # 2b. Sparse 16-bit XOR MoE deltas (``sparse_xor_v1``)
     if local_moe_xor_items:
@@ -3419,7 +3528,7 @@ def reload_weights_tpu(
     is_checkpoint_format: bool = True,
     *,
     only_files: Sequence[str] | None = None,
-    window_bytes: int = _DEFAULT_WINDOW_BYTES,
+    window_bytes: int | None = None,
 ) -> FastReloadStats:
     """Fast in-place full or partial/delta HBM weight reload for TPU models.
 
@@ -3446,6 +3555,7 @@ def reload_weights_tpu(
     """
     t0 = time.perf_counter()
     stats = FastReloadStats()
+    window_bytes = _resolve_window_bytes(window_bytes)
     model_config = getattr(vllm_config, "model_config", None)
     drop_vision = bool(getattr(model_config, "language_model_only", False))
 

@@ -2219,3 +2219,57 @@ def test_sparse_xor_bucketed_scatter_is_exact_with_duplicate_padding():
 
 
 
+
+
+def test_p64_f2_window_bytes_and_hbm_staging_arena(tmp_path, monkeypatch):
+    """Verify 256 MiB default window, env override, and _HbmStagingArena parity."""
+    from vllm_torchtpu.weight_reload import (
+        _HbmStagingArena,
+        _resolve_arena_bytes,
+        _resolve_window_bytes,
+    )
+
+    monkeypatch.delenv("VLLM_TPU_RELOAD_WINDOW_MB", raising=False)
+    monkeypatch.delenv("VLLM_TPU_RELOAD_ARENA_MB", raising=False)
+    assert _resolve_window_bytes(None) == 256 << 20
+    assert _resolve_arena_bytes() == 0
+
+    monkeypatch.setenv("VLLM_TPU_RELOAD_WINDOW_MB", "512")
+    monkeypatch.setenv("VLLM_TPU_RELOAD_ARENA_MB", "1")
+    assert _resolve_window_bytes(None) == 512 << 20
+    assert _resolve_window_bytes(128 << 20) == 128 << 20
+    assert _resolve_arena_bytes() == 1 << 20
+
+    # Exercise _HbmStagingArena wrap-around flushes, oversized fallback, and release.
+    flush_calls = []
+    arena = _HbmStagingArena(
+        torch.device("cpu"),
+        arena_bytes=4096,
+        flush_fn=lambda: flush_calls.append(1),
+    )
+    gen = torch.Generator().manual_seed(1234)
+    p1 = nn.Parameter(torch.zeros((32, 32), dtype=torch.bfloat16))  # 2048 B
+    p2 = nn.Parameter(torch.zeros((32, 32), dtype=torch.bfloat16))  # 2048 B
+    p3 = nn.Parameter(torch.zeros((32, 32), dtype=torch.bfloat16))  # 2048 B -> triggers flush!
+    p_big = nn.Parameter(torch.zeros((64, 64), dtype=torch.bfloat16))  # 8192 B > arena
+
+    s1 = torch.randn((32, 32), generator=gen, dtype=torch.bfloat16)
+    s2 = torch.randn((32, 32), generator=gen, dtype=torch.bfloat16)
+    s3 = torch.randn((32, 32), generator=gen, dtype=torch.bfloat16)
+    s_big = torch.randn((64, 64), generator=gen, dtype=torch.bfloat16)
+
+    arena.copy_into(p1, s1)
+    arena.copy_into(p2, s2)
+    assert len(flush_calls) == 0
+    arena.copy_into(p3, s3)
+    assert len(flush_calls) == 1
+    arena.copy_into(p_big, s_big)
+    assert len(flush_calls) == 2
+    arena.release()
+    assert arena._buf is None
+    assert arena.cursor == 0
+
+    assert torch.equal(p1.data, s1)
+    assert torch.equal(p2.data, s2)
+    assert torch.equal(p3.data, s3)
+    assert torch.equal(p_big.data, s_big)
