@@ -56,6 +56,11 @@ def _l5_flags(*, dedup: bool) -> tuple[bool, bool]:
     return psilu, (bool(envs.TPU_ZERO_TIM_CERTISUM_DEDUP) if dedup else False)
 
 
+def _l5_colfb() -> bool:
+    """TPU_ZERO_TIM_CERTISUM_COLFB (hybrid MXFP4 column-subset fallback)."""
+    return bool(envs.TPU_ZERO_TIM_CERTISUM_COLFB)
+
+
 def _l5_key(psilu: bool, dedup: bool) -> tuple[str, ...]:
     return (("psilu",) if psilu else ()) + (("dedup",) if dedup else ())
 
@@ -2077,18 +2082,20 @@ def _ensure_hyb_local_op(
     packed: bool, scale_mode: str, had32: bool, use_pallas: bool, n13: int, h: int
 ) -> Any:
     psilu, dedup = _l5_flags(dedup=True)
+    colfb = _l5_colfb()
     key = ("hyb_local", packed, scale_mode, had32, use_pallas, n13, h) + _l5_key(
         psilu, dedup
     )
+    key += ("colfb",) if colfb else ()
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_n{n13}_h{h}"
     )
-    tag += _l5_tag(psilu, dedup)
+    tag += _l5_tag(psilu, dedup) + ("_cf" if colfb else "")
 
-    def _fn(
+    def _impl(
         x: jax.Array,
         topi: jax.Array,
         experts_start: jax.Array,
@@ -2100,6 +2107,8 @@ def _ensure_hyb_local_op(
         w2_b: jax.Array,
         w2_desc: jax.Array,
         w2_fbmx: jax.Array,
+        w13_colfb: tuple[jax.Array, jax.Array] | None,
+        w2_colfb: tuple[jax.Array, jax.Array] | None,
     ) -> jax.Array:
         return PM.hybrid_moe_forward_local_jax(
             x,
@@ -2119,9 +2128,57 @@ def _ensure_hyb_local_op(
             use_pallas=use_pallas,
             pallas_silu=psilu,
             certisum_dedup=dedup,
+            w13_colfb=w13_colfb,
+            w2_colfb=w2_colfb,
         )
 
-    op = pallas.jax_op(f"pallas::ozaki_hyb_local_{tag}", _fn)
+    if colfb:
+
+        def _fn_cf(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_a: jax.Array,
+            w13_b: jax.Array,
+            w13_desc: jax.Array,
+            w13_fbmx: jax.Array,
+            w2_a: jax.Array,
+            w2_b: jax.Array,
+            w2_desc: jax.Array,
+            w2_fbmx: jax.Array,
+            w13_cdesc: jax.Array,
+            w13_cols: jax.Array,
+            w2_cdesc: jax.Array,
+            w2_cols: jax.Array,
+        ) -> jax.Array:
+            return _impl(
+                x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx,
+                w2_a, w2_b, w2_desc, w2_fbmx,
+                (w13_cdesc, w13_cols), (w2_cdesc, w2_cols),
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_hyb_local_{tag}", _fn_cf)
+    else:
+
+        def _fn(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_a: jax.Array,
+            w13_b: jax.Array,
+            w13_desc: jax.Array,
+            w13_fbmx: jax.Array,
+            w2_a: jax.Array,
+            w2_b: jax.Array,
+            w2_desc: jax.Array,
+            w2_fbmx: jax.Array,
+        ) -> jax.Array:
+            return _impl(
+                x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx,
+                w2_a, w2_b, w2_desc, w2_fbmx, None, None,
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_hyb_local_{tag}", _fn)
     op.register_fake(
         lambda x, topi, *rest: torch.empty(
             (x.shape[0], topi.shape[1], h), device=x.device, dtype=torch.int32
@@ -2135,18 +2192,20 @@ def _ensure_hyb_w13_act_op(
     packed: bool, scale_mode: str, had32: bool, use_pallas: bool, n13: int
 ) -> Any:
     psilu, dedup = _l5_flags(dedup=True)
+    colfb = _l5_colfb()
     key = ("hyb_w13_act", packed, scale_mode, had32, use_pallas, n13) + _l5_key(
         psilu, dedup
     )
+    key += ("colfb",) if colfb else ()
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_n{n13}"
     )
-    tag += _l5_tag(psilu, dedup)
+    tag += _l5_tag(psilu, dedup) + ("_cf" if colfb else "")
 
-    def _fn(
+    def _impl(
         x: jax.Array,
         topi: jax.Array,
         experts_start: jax.Array,
@@ -2154,6 +2213,7 @@ def _ensure_hyb_w13_act_op(
         w13_b: jax.Array,
         w13_desc: jax.Array,
         w13_fbmx: jax.Array,
+        w13_colfb: tuple[jax.Array, jax.Array] | None,
     ) -> tuple[jax.Array, ...]:
         return PM.hybrid_moe_w13_act_jax(
             x,
@@ -2169,10 +2229,11 @@ def _ensure_hyb_w13_act_op(
             use_pallas=use_pallas,
             pallas_silu=psilu,
             certisum_dedup=dedup,
+            w13_colfb=w13_colfb,
         )
 
-    def _fake(x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx):
-        del experts_start, w13_a, w13_b, w13_fbmx
+    def _fake(x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx, *extra):
+        del experts_start, w13_a, w13_b, w13_fbmx, extra
         r = x.shape[0] * topi.shape[1]
         dev = x.device
         return (
@@ -2184,7 +2245,41 @@ def _ensure_hyb_w13_act_op(
             torch.empty((r,), device=dev, dtype=torch.int32),
         )
 
-    op = pallas.jax_op(f"pallas::ozaki_hyb_w13_act_{tag}", _fn)
+    if colfb:
+
+        def _fn_cf(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_a: jax.Array,
+            w13_b: jax.Array,
+            w13_desc: jax.Array,
+            w13_fbmx: jax.Array,
+            w13_cdesc: jax.Array,
+            w13_cols: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _impl(
+                x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx,
+                (w13_cdesc, w13_cols),
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_hyb_w13_act_{tag}", _fn_cf)
+    else:
+
+        def _fn(
+            x: jax.Array,
+            topi: jax.Array,
+            experts_start: jax.Array,
+            w13_a: jax.Array,
+            w13_b: jax.Array,
+            w13_desc: jax.Array,
+            w13_fbmx: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _impl(
+                x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx, None
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_hyb_w13_act_{tag}", _fn)
     op.register_fake(_fake)
     _ops[key] = op
     return op
@@ -2193,13 +2288,15 @@ def _ensure_hyb_w13_act_op(
 def _ensure_hyb_w2_a_op(
     packed: bool, scale_mode: str, had32: bool, use_pallas: bool, h: int
 ) -> Any:
-    key = ("hyb_w2_a", packed, scale_mode, had32, use_pallas, h)
+    _, dedup = _l5_flags(dedup=True)
+    key = ("hyb_w2_a", packed, scale_mode, had32, use_pallas, h) + _l5_key(False, dedup)
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_h{h}"
     )
+    tag += _l5_tag(False, dedup)
 
     def _fn(
         act: jax.Array, gs: jax.Array, w2_a: jax.Array, w2_b: jax.Array
@@ -2213,6 +2310,7 @@ def _ensure_hyb_w2_a_op(
             scale_mode=scale_mode,
             use_fwht32=had32,
             use_pallas=use_pallas,
+            certisum_dedup=dedup,
         )
 
     def _fake(act, gs, w2_a, w2_b):
@@ -2232,10 +2330,12 @@ def _ensure_hyb_w2_a_op(
 
 
 def _ensure_hyb_w2_b_op(packed: bool, scale_mode: str, had32: bool, h: int) -> Any:
-    key = ("hyb_w2_b", packed, scale_mode, had32, h)
+    _, dedup = _l5_flags(dedup=True)
+    key = ("hyb_w2_b", packed, scale_mode, had32, h) + _l5_key(False, dedup)
     if key in _ops:
         return _ops[key]
     tag = f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_h{h}"
+    tag += _l5_tag(False, dedup)
 
     def _fn(
         act: jax.Array,
@@ -2264,6 +2364,7 @@ def _ensure_hyb_w2_b_op(packed: bool, scale_mode: str, had32: bool, h: int) -> A
             scale_mode=scale_mode,
             use_fwht32=had32,
             use_pallas=True,
+            certisum_dedup=dedup,
         )
 
     def _fake(
@@ -2392,6 +2493,47 @@ def _hyb_desc(blk: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(jax.device_get(d).copy()).to(blk.device)
 
 
+def _ensure_hyb_colfb_desc_op() -> Any:
+    key = "hyb_colfb_desc"
+    if key not in _ops:
+
+        def _fn(blk: jax.Array, fbmx: jax.Array) -> tuple[jax.Array, jax.Array]:
+            cdesc = PM.certisum_col_desc_jax(blk)
+            cand = PM.certisum_colfb_candidates_jax(cdesc, fbmx)
+            return cdesc, cand.astype(jnp.int32)
+
+        op = pallas.jax_op("pallas::ozaki_hyb_colfb_desc", _fn)
+        op.register_fake(
+            lambda blk, fbmx: (
+                torch.empty(
+                    (5, blk.shape[1], blk.shape[2]),
+                    device=blk.device,
+                    dtype=torch.float32,
+                ),
+                torch.empty((blk.shape[2],), device=blk.device, dtype=torch.int32),
+            )
+        )
+        _ops[key] = op
+    return _ops[key]
+
+
+def _hyb_colfb(
+    blk: torch.Tensor, fbmx: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(col_desc [5, E, N] f32, static column subset S [S_pad] int32) for COLFB."""
+    if _is_tpu(blk):
+        cdesc, cand = _ensure_hyb_colfb_desc_op()(blk, fbmx)
+        cand_np = cand.cpu().numpy()
+    else:
+        cd = PM.certisum_col_desc_jax(jnp.asarray(blk.cpu().numpy()))
+        cand_np = jax.device_get(
+            PM.certisum_colfb_candidates_jax(cd, jnp.asarray(fbmx.cpu().numpy()))
+        )
+        cdesc = torch.from_numpy(jax.device_get(cd).copy()).to(blk.device)
+    cols = PM.certisum_colfb_cols_np(cand_np)
+    return cdesc, torch.from_numpy(cols).to(blk.device)
+
+
 def preslice_moe_hybrid_mxfp4_weights(
     layer: torch.nn.Module,
     w13_ekn: torch.Tensor,
@@ -2426,6 +2568,18 @@ def preslice_moe_hybrid_mxfp4_weights(
         blk2 = _hyb_all_gather(blk2, 3, moe_tp_grp)
         fb2 = _hyb_all_reduce(fb2, "max", moe_tp_grp)
     desc2 = _hyb_desc(blk2)
+    colfb_bufs: tuple[tuple[str, torch.Tensor], ...] = ()
+    if _l5_colfb():
+        # Column-local: w13 shards need no collective; w2 uses the K-gathered
+        # blocks + global amax (only the full-K local path consumes it).
+        cd13, cols13 = _hyb_colfb(blk13, fb13)
+        cd2, cols2 = _hyb_colfb(blk2, fb2)
+        colfb_bufs = (
+            ("_hyb_w13_cdesc", cd13),
+            ("_hyb_w13_cols", cols13),
+            ("_hyb_w2_cdesc", cd2),
+            ("_hyb_w2_cols", cols2),
+        )
 
     bufs: list[torch.Tensor] = []
     for name, t in (
@@ -2441,6 +2595,7 @@ def preslice_moe_hybrid_mxfp4_weights(
             "_hyb_zero_start",
             torch.zeros((), dtype=torch.int32, device=w13_ekn.device),
         ),
+        *colfb_bufs,
     ):
         bufs.append(_set_or_copy_buffer(layer, name, t))
     layer._hyb_n13 = int(w13_ekn.shape[2])
@@ -2485,7 +2640,16 @@ def hybrid_moe_forward_local(
     op = _ensure_hyb_local_op(
         packed, scale_mode, had32, use_pallas, layer._hyb_n13, layer._hyb_h
     )
-    return op(x, topk_ids, experts_start, *_hyb_w13_args(layer), *_hyb_w2_args(layer))
+    extra = (
+        (layer._hyb_w13_cdesc, layer._hyb_w13_cols, layer._hyb_w2_cdesc,
+         layer._hyb_w2_cols)
+        if _l5_colfb()
+        else ()
+    )
+    return op(
+        x, topk_ids, experts_start, *_hyb_w13_args(layer), *_hyb_w2_args(layer),
+        *extra,
+    )
 
 
 def hybrid_moe_forward_rowpar(
@@ -2505,7 +2669,10 @@ def hybrid_moe_forward_rowpar(
     h = layer._hyb_h
     act, order, sorted_e, gs, n_local, is_local = _ensure_hyb_w13_act_op(
         packed, scale_mode, had32, use_pallas, layer._hyb_n13
-    )(x, topk_ids, experts_start, *_hyb_w13_args(layer))
+    )(
+        x, topk_ids, experts_start, *_hyb_w13_args(layer),
+        *((layer._hyb_w13_cdesc, layer._hyb_w13_cols) if _l5_colfb() else ()),
+    )
     y_fast, blk, mx_a = _ensure_hyb_w2_a_op(
         packed, scale_mode, had32, use_pallas, h
     )(act, gs, layer._hyb_w2_a, layer._hyb_w2_b)

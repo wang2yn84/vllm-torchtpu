@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     TPU_ZERO_TIM_MXFP4_WS_PACK: bool = False
     TPU_ZERO_TIM_PALLAS_SILU: bool = False
     TPU_ZERO_TIM_CERTISUM_DEDUP: bool = False
+    TPU_ZERO_TIM_CERTISUM_COLFB: bool = False
     VLLM_TPU_DRAFT_SYNC_TIMING: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
@@ -1374,9 +1375,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # consecutive 32-element K-blocks into each uint32 (ws [E, K_pad//128, N]
     # instead of [E, K_pad//32, N]): 4x less scale HBM (5 -> 4.25 bit/weight).
     # Bitwise identical outputs.
-    "TPU_ZERO_TIM_MXFP4_WS_PACK": env_bool(
-        "TPU_ZERO_TIM_MXFP4_WS_PACK", default=False
-    ),
+    "TPU_ZERO_TIM_MXFP4_WS_PACK": env_bool("TPU_ZERO_TIM_MXFP4_WS_PACK", default=False),
     # Zero-TIM MoE only: run the canonical SwiGLU (ozaki_ops.silu_mul_sw) as the
     # fused Mosaic Pallas kernel pallas_ozaki.pallas_silu_mul_sw instead of the
     # XLA optimization_barrier chain. Bitwise identical; default False.
@@ -1386,6 +1385,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather-free live quantizer. Bitwise identical; default False.
     "TPU_ZERO_TIM_CERTISUM_DEDUP": env_bool(
         "TPU_ZERO_TIM_CERTISUM_DEDUP", default=False
+    ),
+    # Zero-TIM hybrid MXFP4 MoE only (TP=1 / EP full-K and column-parallel
+    # w13): when CertiSum rows fail, keep the fast-path value on elements whose
+    # per-(row, column) certificate proves it equals the Ozaki fallback, and run
+    # the fallback only on a static per-layer column subset (full fallback if a
+    # failing element lies outside it). Bitwise identical; default False.
+    "TPU_ZERO_TIM_CERTISUM_COLFB": env_bool(
+        "TPU_ZERO_TIM_CERTISUM_COLFB", default=False
     ),
     # DraftModelProposer only: insert TPU sync barriers around step0/loop/d2h
     # timing breakdown counters (profiling opt-in; default False).
