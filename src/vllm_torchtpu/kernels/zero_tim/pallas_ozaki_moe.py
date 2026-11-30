@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -1330,6 +1331,10 @@ MXFP4_N_ALIGN = 128
 CERTISUM_T_THRESH = 16600000.0
 MXFP4_FB_CFG = (3, 3, 2)
 MXFP4_FB_EXPERT_CHUNK = 4
+# Column-subset fallback (TPU_ZERO_TIM_CERTISUM_COLFB): static candidate rule
+# threshold on per-column block exponents, and the largest subset S kept.
+MXFP4_COLFB_EMIN_THRESH = -100
+MXFP4_COLFB_MAX_COLS = 512
 # Packed padding scale (E8M0 127 == 2^0) for zero code blocks.
 _MXFP4_PAD_SCALE_U8 = 127
 # Optional Var B ws layout: E8M0 bytes of 4 consecutive K-blocks per uint32.
@@ -1589,6 +1594,118 @@ def certisum_row_pass_from_desc_jax(
         & (e_min_row >= jnp.int32(-126))
         & (t_row < jnp.float32(CERTISUM_T_THRESH))
     )
+
+
+def certisum_col_desc_jax(blk_w_enb: jax.Array) -> jax.Array:
+    """Per-(expert, column) weight descriptors `[5, E, N]` float32.
+
+    Rows = (e_min, has_nz, span_fail, S, M) of `mxfp4_row_desc_jax` per weight
+    row (= output column). All values are small integers or exact sums, so the
+    float32 storage is lossless. Column-local: no collective needed for
+    column-parallel shards.
+    """
+    return jnp.stack(
+        [d.astype(jnp.float32) for d in mxfp4_row_desc_jax(blk_w_enb)], axis=0
+    )
+
+
+def _oz3_slices_needed(f: jax.Array) -> jax.Array:
+    """Ozaki int8 slices needed for exact slicing when the lowest set bit of the
+    `2^(7 - e)`-scaled operand is `2^-f` (99 = not exact with 3 slices)."""
+    return jnp.where(
+        f <= 0,
+        jnp.int32(1),
+        jnp.where(f <= 7, jnp.int32(2), jnp.where(f <= 14, jnp.int32(3), jnp.int32(99))),
+    )
+
+
+def certisum_colfb_candidates_jax(
+    col_desc: jax.Array,
+    w_fb_mx: jax.Array,
+    *,
+    emin_thresh: int = MXFP4_COLFB_EMIN_THRESH,
+) -> jax.Array:
+    """Static `[N]` bool: columns (union over experts) that may need the fallback.
+
+    A column is a candidate if, for some expert, it span-fails, has a block
+    exponent below `emin_thresh` (dead blocks, e.g. e_eff = -125), or needs 3
+    Ozaki slices. Only a heuristic for the column subset S; exactness never
+    depends on it (see `certisum_elem_pass_jax` and the runtime guard).
+    """
+    w_e = col_desc[0].astype(jnp.int32)
+    has = col_desc[1] > jnp.float32(0.0)
+    sf = col_desc[2] > jnp.float32(0.0)
+    ew = _row_exponent_from_amax(w_fb_mx)
+    nw = _oz3_slices_needed(ew - w_e - jnp.int32(6))
+    bad = has & (sf | (w_e < jnp.int32(emin_thresh)) | (nw >= jnp.int32(3)))
+    return jnp.any(bad, axis=0)
+
+
+def certisum_colfb_cols_np(
+    cand: np.ndarray,
+    *,
+    align: int = MXFP4_N_ALIGN,
+    max_cols: int = MXFP4_COLFB_MAX_COLS,
+) -> np.ndarray:
+    """Host-side padded static column subset S `[S_pad]` int32 from candidates.
+
+    Padded (to a multiple of `align`) by repeating a member, so duplicate
+    writes are identical. Empty S, or more than `max_cols` candidates, yields
+    `[0] * align` (S = {0}): still exact, it only means any failing element
+    outside column 0 takes the full fallback.
+    """
+    idx = np.nonzero(np.asarray(cand).reshape(-1))[0].astype(np.int32)
+    if idx.size == 0 or idx.size > max_cols:
+        return np.zeros((align,), np.int32)
+    s_pad = _round_up(int(idx.size), align)
+    return np.concatenate([idx, np.full((s_pad - idx.size,), idx[0], np.int32)])
+
+
+def certisum_elem_pass_jax(
+    a_desc: tuple[jax.Array, ...],
+    mx_a: jax.Array,
+    col_desc: jax.Array,
+    w_fb_mx: jax.Array,
+    sorted_eids: jax.Array,
+) -> jax.Array:
+    """`[R, N]` bool: fast-path output provably equals the Ozaki (3,3,2) fallback.
+
+    With `u = 2^(a_emin + w_emin - 2)` (the unit of every product of the row's
+    and the column's decoded MXFP4 values `mag_hi * 2^(e_eff - 1)`), it requires
+    the per-(row, column) CertiSum certificate (no span fail, `u >= 2^-126`,
+    `T = min(a_S * w_M, a_M * w_S) < CERTISUM_T_THRESH`), so the fast FP32 dot
+    is exact, plus conditions under which the fallback is exact too:
+    both operands slice exactly into `na`, `nw` int8 slices with
+    `na + nw <= 4` (no term dropped by `mo = 2`), no FTZ of decoded operands
+    (`e_min >= -125`), and no underflow / overflow of `acc * 2^(ea - 7)`.
+    Every fallback partial and partial sum is a multiple of `U = u * 2^(14 -
+    ea - ew)` bounded by `T * U < 2^24 * U`, so each FP32 step of the epilogue
+    is exact. Both paths then return the exact dot product.
+    """
+    a_e, a_any, a_sf, a_s, a_m = a_desc
+    d = col_desc[:, sorted_eids]  # [5, R, N]
+    w_e = d[0].astype(jnp.int32)
+    w_any = d[1] > jnp.float32(0.0)
+    w_sf = d[2] > jnp.float32(0.0)
+    w_s, w_m = d[3], d[4]
+    ew = _row_exponent_from_amax(w_fb_mx)[sorted_eids]  # [R, N]
+    ea = _row_exponent_from_amax(mx_a)[:, None]
+    a_e2 = a_e[:, None]
+    t = jnp.minimum(a_s[:, None] * w_m, a_m[:, None] * w_s)
+    na = _oz3_slices_needed(ea - a_e2 - jnp.int32(6))
+    nw = _oz3_slices_needed(ew - w_e - jnp.int32(6))
+    ok = (
+        (~a_sf)[:, None]
+        & (~w_sf)
+        & (a_e2 + w_e - jnp.int32(2) >= jnp.int32(-126))
+        & (t < jnp.float32(CERTISUM_T_THRESH))
+        & (a_e2 >= jnp.int32(-125))
+        & (w_e >= jnp.int32(-125))
+        & (a_e2 <= jnp.int32(98))
+        & (na + nw <= jnp.int32(4))
+        & (a_e2 + w_e - ew + jnp.int32(5) >= jnp.int32(-126))
+    )
+    return (~a_any)[:, None] | (~w_any) | ok
 
 
 def _round_up(v: int, m: int) -> int:
@@ -2118,12 +2235,19 @@ def _mxfp4_decoded_expert_weights(
     packed: bool,
     k_dim: int,
     n_dim: int,
+    cols: jax.Array | None = None,
 ) -> jax.Array:
+    """Decoded bf16 `[len(ex), K, N]` (or `[len(ex), K, len(cols)]` with `cols`)."""
     if packed:
         wp, ws = w_main
-        return unpack_mxfp4_u32_ekn_jax(wp[ex], ws[ex], k_dim, n_dim)
+        wp_e, ws_e = wp[ex], ws[ex]
+        if cols is not None:
+            wp_e, ws_e = wp_e[:, :, cols], ws_e[:, :, cols]
+            n_dim = cols.shape[0]
+        return unpack_mxfp4_u32_ekn_jax(wp_e, ws_e, k_dim, n_dim)
     (w_dec,) = w_main
-    return w_dec[ex]
+    w_e = w_dec[ex]
+    return w_e if cols is None else w_e[:, :, cols]
 
 
 def _row_exponent_from_amax(mx: jax.Array) -> jax.Array:
@@ -2150,8 +2274,12 @@ def mxfp4_fb_raw_jax(
     n_dim: int,
     use_pallas: bool = False,
     expert_chunk: int = MXFP4_FB_EXPERT_CHUNK,
+    cols: jax.Array | None = None,
 ) -> jax.Array:
     """Raw int32 Ozaki (3, 3, 2) partials `[3, R, N]` for experts with failing rows.
+
+    With `cols` `[S]` int32 only those output columns are computed (`[3, R, S]`);
+    every element is bit-identical to the same element of the full-N call.
 
     Only experts owning at least one failing row are sliced (on the fly, in
     chunks of `expert_chunk`), so the fallback never materializes int8 slices of
@@ -2162,6 +2290,7 @@ def mxfp4_fb_raw_jax(
     e_cnt = group_sizes.shape[0]
     sa, sw, mo = MXFP4_FB_CFG
     c = int(expert_chunk)
+    n_out = n_dim if cols is None else cols.shape[0]
     a_sl, _ = _oz_slice_last_var(OZ.ftz_f32(a_dec_f32), sa, mx_global=mx_a)
 
     has_fail = (
@@ -2199,10 +2328,11 @@ def mxfp4_fb_raw_jax(
         gs = jnp.stack(sizes).astype(jnp.int32)
 
         w_dec = _mxfp4_decoded_expert_weights(
-            w_main, ex_safe, packed=packed, k_dim=k_dim, n_dim=n_dim
+            w_main, ex_safe, packed=packed, k_dim=k_dim, n_dim=n_dim, cols=cols
         )
-        w_sl, _ = slice_moe_w_oz_ekn_jax(w_dec, sw=sw, mx_global=w_fb_mx[ex_safe])
-        zero_w = jnp.zeros((1, k_dim, n_dim), dtype=jnp.int8)
+        w_mx = w_fb_mx[ex_safe] if cols is None else w_fb_mx[ex_safe][:, cols]
+        w_sl, _ = slice_moe_w_oz_ekn_jax(w_dec, sw=sw, mx_global=w_mx)
+        zero_w = jnp.zeros((1, k_dim, n_out), dtype=jnp.int8)
         w_stack = []
         for s_w in w_sl:
             parts = []
@@ -2221,7 +2351,7 @@ def mxfp4_fb_raw_jax(
             )
         return g_acc + raw
 
-    g0 = jnp.zeros((mo + 1, r_dim, n_dim), dtype=jnp.int32)
+    g0 = jnp.zeros((mo + 1, r_dim, n_out), dtype=jnp.int32)
     return lax.fori_loop(jnp.int32(0), n_chunks, body, g0)
 
 
@@ -2278,20 +2408,22 @@ def certisum_mxfp4_gmm_jax(
     out_bf16: bool = False,
     bias_en: jax.Array | None = None,
     certisum_dedup: bool = False,
+    colfb: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Full-K grouped CertiSum MXFP4 GEMM (TP=1, EP, or column-parallel shards).
 
     `certisum_dedup` (TPU_ZERO_TIM_CERTISUM_DEDUP) switches to the bit-identical
     live quantizer `mxfp4_quantize_live_jax` (no codes / scales / table gathers).
+    `colfb` (TPU_ZERO_TIM_CERTISUM_COLFB): see `_certisum_mxfp4_gmm_from_quant`.
     """
-    if certisum_dedup:
+    if certisum_dedup or colfb is not None:
         q = mxfp4_live_act_quant_jax(
             a_bf16, scale_mode=scale_mode, use_fwht32=use_fwht32
         )
         return _certisum_mxfp4_gmm_from_quant(
             *q, w_main, exp_desc, w_fb_mx, sorted_eids, group_sizes, n_valid,
             n_dim=n_dim, packed=packed, use_pallas=use_pallas,
-            out_bf16=out_bf16, bias_en=bias_en,
+            out_bf16=out_bf16, bias_en=bias_en, colfb=colfb,
         )
     r_dim = a_bf16.shape[0]
     _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(
@@ -2360,12 +2492,20 @@ def _certisum_mxfp4_gmm_from_quant(
     out_bf16: bool,
     bias_en: jax.Array | None,
     a_f32_idx: jax.Array | None = None,
+    colfb: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """`certisum_mxfp4_gmm_jax` body on pre-quantized sorted rows.
 
     `a_bf`, `a_desc`, `mx_a` are per sorted row `[R]`. `a_f32` is per sorted row
     too unless `a_f32_idx` `[R]` is given, in which case it holds unique rows
     and is gathered lazily inside the (rarely taken) Ozaki fallback branch.
+
+    `colfb = (col_desc [5, E, N], cols [S] int32)` (TPU_ZERO_TIM_CERTISUM_COLFB):
+    inside the fallback branch, elements of failing rows for which
+    `certisum_elem_pass_jax` proves fast == fallback keep the fast value; the
+    fallback is computed only on the static column subset `cols`. If any
+    element that still needs the fallback lies outside `cols`, a `lax.cond`
+    takes the full fallback. Output is bit-identical to `colfb=None`.
     """
     r_dim = a_bf.shape[0]
     valid = jnp.arange(r_dim, dtype=jnp.int32) < n_valid
@@ -2375,7 +2515,7 @@ def _certisum_mxfp4_gmm_from_quant(
         a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
     )
 
-    def _with_fb(_):
+    def _full_fb(_):
         a_rows = a_f32 if a_f32_idx is None else a_f32[a_f32_idx]
         g = mxfp4_fb_raw_jax(
             a_rows, mx_a, w_main, w_fb_mx, sorted_eids, group_sizes, fail,
@@ -2383,6 +2523,32 @@ def _certisum_mxfp4_gmm_from_quant(
         )
         y_fb = mxfp4_fb_epilogue_jax(g, mx_a, w_fb_mx, sorted_eids)
         return jnp.where(fail[:, None], y_fb, y_fast)
+
+    if colfb is None:
+        _with_fb = _full_fb
+    else:
+        col_desc, cols = colfb
+
+        def _with_fb(_):
+            ok = certisum_elem_pass_jax(a_desc, mx_a, col_desc, w_fb_mx, sorted_eids)
+            need = fail[:, None] & (~ok)
+            in_s = jnp.zeros((n_dim,), jnp.bool_).at[cols].set(True)
+            outside = jnp.any(need & (~in_s)[None, :])
+
+            def _col_fb(_):
+                need_s = need[:, cols]
+                fail_s = jnp.any(need_s, axis=-1)
+                a_rows = a_f32 if a_f32_idx is None else a_f32[a_f32_idx]
+                g = mxfp4_fb_raw_jax(
+                    a_rows, mx_a, w_main, w_fb_mx, sorted_eids, group_sizes, fail_s,
+                    packed=packed, n_dim=n_dim, use_pallas=use_pallas, cols=cols,
+                )
+                y_fb_s = mxfp4_fb_epilogue_jax(g, mx_a, w_fb_mx[:, cols], sorted_eids)
+                return y_fast.at[:, cols].set(
+                    jnp.where(need_s, y_fb_s, y_fast[:, cols])
+                )
+
+            return lax.cond(outside, _full_fb, _col_fb, None)
 
     y = lax.cond(jnp.any(fail), _with_fb, lambda _: y_fast, None)
     return _mxfp4_finish(
@@ -2403,18 +2569,22 @@ def certisum_mxfp4_rowpar_stage_a_jax(
     scale_mode: str = "noclip",
     use_fwht32: bool = False,
     use_pallas: bool = True,
+    certisum_dedup: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Local K-shard: fast partial `[R, N]` f32, block desc `[4, R, nb_loc]`, amax `[R]`.
 
     Caller: AllGather(blk, dim=-1), AllReduce(MAX, amax), AllReduce(SUM, y_fast)
     over `moe_tp`. Certified partials are exact, so their FP32 sum is exact.
     """
-    _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(
-        a_bf16_loc,
+    qkw = dict(
         scale_mode=scale_mode,
         use_fwht32=use_fwht32,
         exp_shift=(-2 if use_fwht32 else 0),
     )
+    if certisum_dedup:
+        a_f32, a_bf, a_blk = mxfp4_quantize_live_jax(a_bf16_loc, **qkw)
+    else:
+        _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(a_bf16_loc, **qkw)
     y_fast = mxfp4_fast_gmm_jax(
         a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
     )
@@ -2438,6 +2608,7 @@ def certisum_mxfp4_rowpar_stage_b_jax(
     scale_mode: str = "noclip",
     use_fwht32: bool = False,
     use_pallas: bool = False,
+    certisum_dedup: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Global certificate + local raw int32 fallback partials.
 
@@ -2446,12 +2617,15 @@ def certisum_mxfp4_rowpar_stage_b_jax(
     partials with SUM unconditionally (consistent collectives across ranks).
     """
     r_dim = a_bf16_loc.shape[0]
-    _, _, a_f32, _, _ = mxfp4_quantize_blocks_jax(
-        a_bf16_loc,
+    qkw = dict(
         scale_mode=scale_mode,
         use_fwht32=use_fwht32,
         exp_shift=(-2 if use_fwht32 else 0),
     )
+    if certisum_dedup:
+        a_f32, _, _ = mxfp4_quantize_live_jax(a_bf16_loc, **qkw)
+    else:
+        _, _, a_f32, _, _ = mxfp4_quantize_blocks_jax(a_bf16_loc, **qkw)
     valid = jnp.arange(r_dim, dtype=jnp.int32) < n_valid
     row_pass = certisum_row_pass_jax(a_blk_full, exp_desc, sorted_eids)
     fail = valid & (~row_pass)
@@ -2527,6 +2701,7 @@ def hybrid_moe_w13_act_jax(
     w13_bias: jax.Array | None = None,
     pallas_silu: bool = False,
     certisum_dedup: bool = False,
+    w13_colfb: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, ...]:
     """Local experts: CertiSum w13 -> canonical SwiGLU.
 
@@ -2549,14 +2724,14 @@ def hybrid_moe_w13_act_jax(
             x_f32, x_bf[tok_idx], tuple(d[tok_idx] for d in x_desc), x_mx[tok_idx],
             w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
             n_dim=n13, packed=packed, use_pallas=use_pallas, out_bf16=True,
-            bias_en=w13_bias, a_f32_idx=tok_idx,
+            bias_en=w13_bias, a_f32_idx=tok_idx, colfb=w13_colfb,
         )
     else:
         a_sorted = OZ.ftz_bf16(x_bf16)[tok_idx]
         gu = certisum_mxfp4_gmm_jax(
             a_sorted, w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
             n_dim=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
-            use_pallas=use_pallas, out_bf16=True, bias_en=w13_bias,
+            use_pallas=use_pallas, out_bf16=True, bias_en=w13_bias, colfb=w13_colfb,
         )
     act = PO.silu_mul_sw_dispatch(gu, use_pallas=pallas_silu)
     valid = jnp.arange(act.shape[0], dtype=jnp.int32) < n_local
@@ -2606,6 +2781,8 @@ def hybrid_moe_forward_local_jax(
     w2_bias: jax.Array | None = None,
     pallas_silu: bool = False,
     certisum_dedup: bool = False,
+    w13_colfb: tuple[jax.Array, jax.Array] | None = None,
+    w2_colfb: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Full-K local-expert Hybrid MoE (TP=1 or EP) -> disjoint int32 `[M, topk, H]`.
 
@@ -2618,13 +2795,13 @@ def hybrid_moe_forward_local_jax(
         x_bf16, topk_ids_i32, experts_start_i32, w13_main, w13_desc, w13_fb_mx,
         n13=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
         use_pallas=use_pallas, w13_bias=w13_bias, pallas_silu=pallas_silu,
-        certisum_dedup=certisum_dedup,
+        certisum_dedup=certisum_dedup, w13_colfb=w13_colfb,
     )
     ye = certisum_mxfp4_gmm_jax(
         act, w2_main, w2_desc, w2_fb_mx, sorted_e, group_sizes, n_local,
         n_dim=h_dim, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
         use_pallas=use_pallas, out_bf16=False, bias_en=w2_bias,
-        certisum_dedup=certisum_dedup,
+        certisum_dedup=certisum_dedup, colfb=w2_colfb,
     )
     return hybrid_scatter_slots_i32(ye, order, is_local, num_tokens=m, topk=topk)
 

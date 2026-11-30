@@ -410,7 +410,11 @@ def test_certisum_gmm_dedup_flag_bitwise_with_bias():
 def test_l5_env_flags_default_off(monkeypatch):
     from vllm_torchtpu import envs
 
-    for name in ("TPU_ZERO_TIM_PALLAS_SILU", "TPU_ZERO_TIM_CERTISUM_DEDUP"):
+    for name in (
+        "TPU_ZERO_TIM_PALLAS_SILU",
+        "TPU_ZERO_TIM_CERTISUM_DEDUP",
+        "TPU_ZERO_TIM_CERTISUM_COLFB",
+    ):
         monkeypatch.delenv(name, raising=False)
         assert getattr(envs, name) is False
         monkeypatch.setenv(name, "1")
@@ -548,3 +552,196 @@ def test_l5c_per_column_certificate_gate_probe(cfg):
     # Gate result on CPU: every newly certified element is already bit-identical
     # between the fast path and the current Ozaki fallback.
     assert res["elems_newly_pass_f32_mismatch"] == 0, res
+
+
+# ------------- L5c runtime: column-subset fallback (CERTISUM_COLFB) ----------
+
+
+def _colfb_prep(w_ekn, packed):
+    w_main, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(w_ekn, packed=packed)
+    col_desc = PM.certisum_col_desc_jax(blk)
+    cols = PM.certisum_colfb_cols_np(
+        np.asarray(PM.certisum_colfb_candidates_jax(col_desc, fbmx))
+    )
+    return w_main, fbmx, PM.certisum_expert_desc_jax(blk), (col_desc, jnp.asarray(cols))
+
+
+def test_colfb_cols_np_padding():
+    cand = np.zeros(1024, bool)
+    assert PM.certisum_colfb_cols_np(cand).tolist() == [0] * 128
+    cand[[5, 700, 701]] = True
+    cols = PM.certisum_colfb_cols_np(cand)
+    assert cols.shape == (128,) and cols[:3].tolist() == [5, 700, 701]
+    assert set(cols[3:].tolist()) == {5}
+    cand[:600] = True
+    assert PM.certisum_colfb_cols_np(cand).tolist() == [0] * 128  # > max_cols
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_fb_raw_column_subset_matches_full(packed):
+    a_bf16, w_ekn, se, gs, _ = _l5c_fixture(
+        seed=40, k=256, n=256, e=4, rows_per_e=8, n_dead=2, act="rms"
+    )
+    w_main, fbmx, _, _ = _colfb_prep(w_ekn, packed)
+    a_f32, _, _, mx_a = PM.mxfp4_live_act_quant_jax(a_bf16)
+    fail = jnp.asarray(np.arange(a_bf16.shape[0]) % 3 == 0)
+    cols = jnp.asarray(np.array([7, 3, 255, 128, 7] + [0] * 123, np.int32))
+    kw = dict(packed=packed, n_dim=256)
+    g_full = PM.mxfp4_fb_raw_jax(a_f32, mx_a, w_main, fbmx, se, gs, fail, **kw)
+    g_sub = PM.mxfp4_fb_raw_jax(
+        a_f32, mx_a, w_main, fbmx, se, gs, fail, cols=cols, **kw
+    )
+    np.testing.assert_array_equal(np.asarray(g_sub), np.asarray(g_full)[:, :, cols])
+
+
+def _colfb_branch_stats(a_bf16, w_main, fbmx, desc, colfb, se, n_valid):
+    a_f32, a_bf, a_desc, mx_a = PM.mxfp4_live_act_quant_jax(a_bf16)
+    valid = jnp.arange(a_bf16.shape[0]) < n_valid
+    fail = valid & ~PM.certisum_row_pass_from_desc_jax(a_desc, desc, se)
+    ok = PM.certisum_elem_pass_jax(a_desc, mx_a, colfb[0], fbmx, se)
+    need = np.asarray(fail[:, None] & ~ok)
+    in_s = np.zeros(need.shape[1], bool)
+    in_s[np.asarray(colfb[1])] = True
+    return {
+        "fail_rows": int(np.asarray(fail).sum()),
+        "need_elems": int(need.sum()),
+        "outside": bool((need & ~in_s[None, :]).any()),
+        "s_size": int(np.unique(np.asarray(colfb[1])).size),
+    }
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "case", ["dead_cols", "dead_cols_swiglu", "act_outlier", "no_fail"]
+)
+def test_certisum_colfb_bitwise(packed, case):
+    act = {"dead_cols_swiglu": "swiglu"}.get(case, "rms")
+    a_bf16, w_ekn, se, gs, _ = _l5c_fixture(
+        seed=41,
+        k=512,
+        n=256,
+        e=4,
+        rows_per_e=16,
+        n_dead=0 if case == "no_fail" else 3,
+        act=act,
+    )
+    if case == "act_outlier":  # activation span fail -> full-fallback branch
+        a_np = np.array(a_bf16.astype(jnp.float32))
+        a_np[1, 0], a_np[1, 40:] = 3.0e9, a_np[1, 40:] * 1e-3
+        a_bf16 = jnp.asarray(a_np, jnp.bfloat16)
+    w_main, fbmx, desc, colfb = _colfb_prep(w_ekn, packed)
+    n_valid = jnp.int32(a_bf16.shape[0] - 3)
+    st = _colfb_branch_stats(a_bf16, w_main, fbmx, desc, colfb, se, n_valid)
+    if case.startswith("dead_cols"):
+        assert st["fail_rows"] > 0 and st["need_elems"] > 0 and not st["outside"], st
+    if case == "act_outlier":
+        assert st["outside"], st
+    if case == "no_fail":
+        assert st["fail_rows"] == 0, st
+    bias = jnp.asarray(np.random.default_rng(1).standard_normal((4, 256)), jnp.bfloat16)
+    for out_bf16 in (False, True):
+        kw = dict(n_dim=256, packed=packed, use_pallas=False, out_bf16=out_bf16)
+        args = (a_bf16, w_main, desc, fbmx, se, gs, n_valid)
+        ref = PM.certisum_mxfp4_gmm_jax(*args, bias_en=bias, **kw)
+        got = PM.certisum_mxfp4_gmm_jax(*args, bias_en=bias, colfb=colfb, **kw)
+        dt = jnp.uint16 if out_bf16 else jnp.int32
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(got, dt)),
+            np.asarray(jax.lax.bitcast_convert_type(ref, dt)),
+        )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_hybrid_colfb_bitwise(request, packed, force_fallback):
+    """TP=1 hybrid MoE with dead weight columns: colfb (+dedup, +psilu) == base."""
+    if not _strict_ieee_or_rerun(request):
+        return
+    x, _, _, tw, ti = _hybrid_problem(
+        912, force_fallback=force_fallback, e_tot=4, m=8, h=256, topk=2
+    )
+    w13 = jnp.asarray(
+        _l5c_fixture(43, k=256, n=256, e=4, rows_per_e=1, n_dead=3, act="rms")[1]
+    )
+    w2 = jnp.asarray(
+        _l5c_fixture(44, k=128, n=256, e=4, rows_per_e=1, n_dead=3, act="rms")[1]
+    )
+    m13, f13, d13, cf13 = _colfb_prep(w13, packed)
+    m2, f2, d2, cf2 = _colfb_prep(w2, packed)
+    kw = dict(n13=256, h_dim=256, packed=packed, use_pallas=False)
+    args = (x, tw, ti, m13, d13, f13, m2, d2, f2)
+    y_ref = PM.hybrid_moe_forward_tp1_jax(*args, **kw)
+    for dd, ps in ((False, False), (True, True)):
+        y = PM.hybrid_moe_forward_tp1_jax(
+            *args,
+            w13_colfb=cf13,
+            w2_colfb=cf2,
+            certisum_dedup=dd,
+            pallas_silu=ps,
+            **kw,
+        )
+        np.testing.assert_array_equal(_i32(y), _i32(y_ref))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_rowpar_stages_dedup_bitwise(packed):
+    x, w13, w2, _, ti = _hybrid_problem(913, force_fallback=True)
+    w2_main, blk2, fb2, d2 = _prep(w2, packed, False)
+    order, se, gs, nl, tok_idx, _ = PM._hybrid_sort_local(ti, jnp.int32(0), 4)
+    act = jnp.asarray(
+        np.random.default_rng(2).standard_normal((tok_idx.shape[0], w2.shape[1])),
+        jnp.bfloat16,
+    )
+    kw = dict(n_dim=w2.shape[2], packed=packed, use_pallas=False)
+    ra = PM.certisum_mxfp4_rowpar_stage_a_jax(act, w2_main, gs, **kw)
+    da = PM.certisum_mxfp4_rowpar_stage_a_jax(
+        act, w2_main, gs, certisum_dedup=True, **kw
+    )
+    for u, v in zip(ra, da):
+        np.testing.assert_array_equal(np.asarray(u), np.asarray(v))
+    bargs = (act, ra[1], ra[2], w2_main, d2, fb2, se, gs, nl)
+    rb = PM.certisum_mxfp4_rowpar_stage_b_jax(*bargs, **kw)
+    db = PM.certisum_mxfp4_rowpar_stage_b_jax(*bargs, certisum_dedup=True, **kw)
+    for u, v in zip(rb, db):
+        np.testing.assert_array_equal(np.asarray(u), np.asarray(v))
+
+
+def test_colfb_s_sizes_35b_like():
+    """Reports S for 35B-like shapes (E_loc=32, w13 N=1024 K=2048, w2 N=2048 K=512)."""
+    out = {}
+    for name, k, n in (("w13", 2048, 1024), ("w2", 512, 2048)):
+        for n_dead in (0, 1, 3):
+            _, w_ekn, _, _, _ = _l5c_fixture(
+                seed=50 + n_dead, k=k, n=n, e=32, rows_per_e=1, n_dead=n_dead, act="rms"
+            )
+            _, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(w_ekn, packed=False)
+            cand = np.asarray(
+                PM.certisum_colfb_candidates_jax(PM.certisum_col_desc_jax(blk), fbmx)
+            )
+            cols = PM.certisum_colfb_cols_np(cand)
+            out[f"{name}_dead{n_dead}"] = {
+                "S": int(cand.sum()),
+                "S_pad": int(cols.size),
+            }
+            if n_dead:
+                assert int(cand.sum()) <= 32 * n_dead
+    print("L5C_S_SIZES " + json.dumps(out, sort_keys=True))
+
+
+def test_zero_tim_ops_hyb_colfb_cpu_buffers():
+    zto = pytest.importorskip("vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops")
+    torch = pytest.importorskip("torch")
+    _, w_ekn, _, _, _ = _l5c_fixture(
+        seed=60, k=256, n=256, e=4, rows_per_e=1, n_dead=2, act="rms"
+    )
+    _, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(w_ekn, packed=True)
+    cdesc, cols = zto._hyb_colfb(
+        torch.from_numpy(np.asarray(blk)), torch.from_numpy(np.asarray(fbmx))
+    )
+    assert tuple(cdesc.shape) == (5, 4, 256) and cdesc.dtype == torch.float32
+    assert cols.dtype == torch.int32 and cols.numel() % 128 == 0
+    cd_ref = PM.certisum_col_desc_jax(blk)
+    np.testing.assert_array_equal(cdesc.numpy(), np.asarray(cd_ref))
+    cand = np.asarray(PM.certisum_colfb_candidates_jax(cd_ref, fbmx))
+    assert 0 < cand.sum() <= 8
+    assert set(cols.numpy().tolist()) == set(np.nonzero(cand)[0].tolist())

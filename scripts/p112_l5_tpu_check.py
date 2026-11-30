@@ -25,8 +25,10 @@ Sections (each prints into one JSON document on stdout):
   ``R = M * topk`` for ``I`` in {512, 1024, 768}; bitwise mismatch counts,
   median times, and a block-size sweep.
 * ``hybrid``: ``hybrid_moe_w13_act_jax`` and ``hybrid_moe_forward_local_jax``
-  with ``(certisum_dedup, pallas_silu)`` in {00, 10, 01, 11} vs the 00
-  baseline at 35B (H=2048, I_loc=512/1024) and 30B (H=2048, I=768) decode
+  with ``(certisum_dedup, pallas_silu, colfb)`` in {000, 100, 010, 110, 001,
+  111} vs the 000 baseline (colfb = column-subset fallback; ``colfb_S13`` /
+  ``colfb_S2`` report the static subset sizes) at 35B (H=2048,
+  I_loc=512/1024) and 30B (H=2048, I=768) decode
   shapes, E_loc=32, topk=8, M in {1, 16, 64, 512}; includes a forced-fallback
   activation and dead weight blocks so the Ozaki fallback branch runs.
 * ``l5c``: per-column CertiSum certificate gate probe on TPU (fast Pallas MXU
@@ -187,7 +189,7 @@ _HYB_STATIC = ("n13", "packed", "dd", "ps")
 
 
 @functools.partial(jax.jit, static_argnames=_HYB_STATIC)
-def _w13_act(x, topi, m13, d13, f13, *, n13, packed, dd, ps):
+def _w13_act(x, topi, m13, d13, f13, cf13, *, n13, packed, dd, ps):
     return PM.hybrid_moe_w13_act_jax(
         x,
         topi,
@@ -200,11 +202,14 @@ def _w13_act(x, topi, m13, d13, f13, *, n13, packed, dd, ps):
         use_pallas=_ON_TPU,
         certisum_dedup=dd,
         pallas_silu=ps,
+        w13_colfb=cf13,
     )
 
 
 @functools.partial(jax.jit, static_argnames=(*_HYB_STATIC, "h_dim"))
-def _local(x, topi, m13, d13, f13, m2, d2, f2, *, n13, h_dim, packed, dd, ps):
+def _local(
+    x, topi, m13, d13, f13, m2, d2, f2, cf13, cf2, *, n13, h_dim, packed, dd, ps
+):
     return PM.hybrid_moe_forward_local_jax(
         x,
         topi,
@@ -221,13 +226,30 @@ def _local(x, topi, m13, d13, f13, m2, d2, f2, *, n13, h_dim, packed, dd, ps):
         use_pallas=_ON_TPU,
         certisum_dedup=dd,
         pallas_silu=ps,
+        w13_colfb=cf13,
+        w2_colfb=cf2,
     )
 
 
 @functools.partial(jax.jit, static_argnames=("packed",))
-def _prep(w, *, packed):
+def _prep_dev(w, *, packed):
     m, b, f = PM.prepare_mxfp4_expert_weights_jax(w, packed=packed)
-    return m, f, PM.certisum_expert_desc_jax(b)
+    cd = PM.certisum_col_desc_jax(b)
+    return (
+        m,
+        f,
+        PM.certisum_expert_desc_jax(b),
+        cd,
+        PM.certisum_colfb_candidates_jax(cd, f),
+    )
+
+
+def _prep(w, *, packed):
+    """-> (w_main, fbmx, exp_desc, colfb=(col_desc, cols), |S|)."""
+    m, f, d, cd, cand = _prep_dev(w, packed=packed)
+    cand = np.asarray(jax.device_get(cand))
+    cols = jnp.asarray(PM.certisum_colfb_cols_np(cand))
+    return m, f, d, (cd, cols), int(cand.sum())
 
 
 def check_hybrid(iters: int, quick: bool, packed: bool) -> dict:
@@ -240,10 +262,10 @@ def check_hybrid(iters: int, quick: bool, packed: bool) -> dict:
     out = []
     for name, i_loc in models:
         for dead in (0, 2):
-            m13, f13, d13 = _prep(
+            m13, f13, d13, cfb13, s13 = _prep(
                 _weights(rng, e_loc, h, 2 * i_loc, dead_blocks=dead), packed=packed
             )
-            m2, f2, d2 = _prep(
+            m2, f2, d2, cfb2, s2 = _prep(
                 _weights(rng, e_loc, i_loc, h, dead_blocks=dead), packed=packed
             )
             for m in ms:
@@ -262,26 +284,38 @@ def check_hybrid(iters: int, quick: bool, packed: bool) -> dict:
                         "M": m,
                         "dead_blocks": dead,
                         "force_fallback": force_fb,
+                        "colfb_S13": s13,
+                        "colfb_S2": s2,
                         "w13_act": {},
                         "local": {},
                     }
+                    variants = (
+                        (0, 0, 0),
+                        (1, 0, 0),
+                        (0, 1, 0),
+                        (1, 1, 0),
+                        (0, 0, 1),
+                        (1, 1, 1),
+                    )
                     for stage in ("w13_act", "local"):
                         base = None
-                        for dd, ps in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                        for dd, ps, cf in variants:
                             kw = dict(
                                 n13=2 * i_loc, packed=packed, dd=bool(dd), ps=bool(ps)
                             )
+                            c13 = cfb13 if cf else None
+                            c2 = cfb2 if cf else None
                             if stage == "w13_act":
                                 fn = functools.partial(_w13_act, **kw)
-                                args = (x, topi, m13, d13, f13)
+                                args = (x, topi, m13, d13, f13, c13)
                             else:
                                 fn = functools.partial(_local, h_dim=h, **kw)
-                                args = (x, topi, m13, d13, f13, m2, d2, f2)
+                                args = (x, topi, m13, d13, f13, m2, d2, f2, c13, c2)
                             y = fn(*args)
                             if base is None:
                                 base = y
                             t = _time(fn, *args, iters=iters)
-                            row[stage][f"dd{dd}_ps{ps}"] = {
+                            row[stage][f"dd{dd}_ps{ps}_cf{cf}"] = {
                                 "mismatch": _mismatch(y, base),
                                 "us": round(t, 2),
                             }
