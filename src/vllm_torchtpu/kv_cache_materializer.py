@@ -512,6 +512,13 @@ def materialize_kv_cache_tensors(
                 if kernel_block_size is None:
                     continue
                 assert isinstance(spec, AttentionSpec)
+                # A `--kv-cache-dtype-skip-layers` layer keeps the model dtype
+                # under a quantized global KV dtype: size its pages by its own.
+                layer_cache_dtype = (
+                    spec.dtype
+                    if isinstance(cache_dtype, torch.dtype) and spec.dtype != cache_dtype
+                    else cache_dtype
+                )
                 for layer_name in group.layer_names:
                     num_blocks = kv_cache_config.num_blocks
                     region = placements[layer_name]
@@ -527,7 +534,7 @@ def materialize_kv_cache_tensors(
                             kernel_block_size,
                             spec.num_kv_heads,
                             spec.head_size,
-                            cache_dtype_str=cache_dtype,
+                            cache_dtype_str=layer_cache_dtype,
                         )
                         if (
                             tuple(cache.shape) != tuple(expected_shape)
@@ -545,7 +552,7 @@ def materialize_kv_cache_tensors(
                             attn_backend=group.backend,
                             num_blocks=num_blocks,
                             kernel_block_size=kernel_block_size,
-                            cache_dtype=cache_dtype,
+                            cache_dtype=layer_cache_dtype,
                             device=device,
                         )
                     kv_caches[layer_name] = region_caches[region]
