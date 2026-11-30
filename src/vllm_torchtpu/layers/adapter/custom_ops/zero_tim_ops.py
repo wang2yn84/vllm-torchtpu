@@ -35,6 +35,8 @@ from vllm_torchtpu.kernels.zero_tim import pallas_ozaki_moe as PM
 from vllm_torchtpu.kernels.zero_tim.mode_spec import (
     ZeroTimModeSpec,
     get_zero_tim_spec,
+    is_zero_tim_active,
+    zero_tim_bypass,
 )
 
 _ops: dict[Any, Any] = {}
@@ -844,6 +846,8 @@ def prepare_zero_tim_model(
     Called at the end of TPUModelRunner.load_model() and after weight reloads
     (`force_reslice=True`) so Dynamo never sees buffer creation or NumPy table init.
     """
+    if not is_zero_tim_active():
+        return
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,

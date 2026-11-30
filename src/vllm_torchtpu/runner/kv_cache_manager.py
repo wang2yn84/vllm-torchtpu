@@ -18,11 +18,14 @@ Moved verbatim out of `TPUModelRunner`; see vllm-project/vllm-torchtpu#713.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import math
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Protocol, cast
+
+from vllm_torchtpu.kernels.zero_tim.mode_spec import zero_tim_bypass
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -283,6 +286,11 @@ _COMPACT_MAMBA_FIT_HINT = (
 )
 
 
+def _kv_zero_tim_scope(is_draft: bool):
+    """Bypass Zero-TIM KV layout for BF16 draft layers."""
+    return zero_tim_bypass() if is_draft else contextlib.nullcontext()
+
+
 class KVCacheManager:
     """Owns the KV-cache spec/sizing half of `TPUModelRunner`."""
 
@@ -511,28 +519,30 @@ class KVCacheManager:
                     # imply, with no other signal that it did. Take the backend
                     # off this layer so it always matches the dimensions below.
                     assert backend_cls is not None
-                    _warn_if_kv_cache_is_padded(
-                        cast("type[_TpuKVCacheBackend]", backend_cls),
-                        attn_block_size,
-                        attn_module.num_kv_heads,
-                        attn_module.head_size,
-                        layer_kv_dtype,
-                    )
-                    page_size_padded: int | None
-                    if subpage_packing:
-                        # vLLM unifies the pages by rescaling `block_size`.
-                        page_size_padded = None
-                    elif self.runner._hybrid_uniform_page_size_bytes is not None:
-                        page_size_padded = self.runner._hybrid_uniform_page_size_bytes
-                    else:
-                        page_size_padded = cast(
-                            "type[_TpuKVCacheBackend]", backend_cls
-                        ).get_kv_cache_page_size_bytes(
+                    is_draft = getattr(attn_module, "is_draft_layer", False) is True
+                    with _kv_zero_tim_scope(is_draft):
+                        _warn_if_kv_cache_is_padded(
+                            cast("type[_TpuKVCacheBackend]", backend_cls),
                             attn_block_size,
                             attn_module.num_kv_heads,
                             attn_module.head_size,
                             layer_kv_dtype,
                         )
+                        page_size_padded: int | None
+                        if subpage_packing:
+                            # vLLM unifies the pages by rescaling `block_size`.
+                            page_size_padded = None
+                        elif self.runner._hybrid_uniform_page_size_bytes is not None:
+                            page_size_padded = self.runner._hybrid_uniform_page_size_bytes
+                        else:
+                            page_size_padded = cast(
+                                "type[_TpuKVCacheBackend]", backend_cls
+                            ).get_kv_cache_page_size_bytes(
+                                attn_block_size,
+                                attn_module.num_kv_heads,
+                                attn_module.head_size,
+                                layer_kv_dtype,
+                            )
                     if attn_module.sliding_window is not None:
                         kv_cache_spec[layer_name] = SlidingWindowSpec(
                             block_size=attn_block_size,
@@ -685,6 +695,24 @@ class KVCacheManager:
             )
         return kv_cache_spec
 
+    def _is_draft_layer_name(
+        self, layer_name: str, spec: KVCacheSpec | None = None
+    ) -> bool:
+        """True if `layer_name` belongs to a draft model.
+
+        vLLM merges target and draft `FullAttentionSpec` layers with matching
+        page geometry into a single `KVCacheGroup` (because `is_draft` is
+        excluded from equality), so `group.kv_cache_spec.is_draft` reflects
+        only the group's first layer. Consult `static_forward_context` as the
+        authoritative per-layer source.
+        """
+        if spec is not None and bool(getattr(spec, "is_draft", False)):
+            return True
+        mod = self.runner.vllm_config.compilation_config.static_forward_context.get(
+            layer_name
+        )
+        return bool(getattr(mod, "is_draft_layer", False))
+
     def _pad_native_attention_regions(
         self,
         kv_cache_specs: dict[str, KVCacheSpec],
@@ -710,11 +738,16 @@ class KVCacheManager:
                 if isinstance(spec, MLAAttentionSpec)
                 else backend_cls
             )
-            shape = tuple(
-                backend.get_kv_cache_shape(
-                    1, spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+            with _kv_zero_tim_scope(bool(getattr(spec, "is_draft", False))):
+                shape = tuple(
+                    backend.get_kv_cache_shape(
+                        1,
+                        spec.block_size,
+                        spec.num_kv_heads,
+                        spec.head_size,
+                        spec.dtype,
+                    )
                 )
-            )
             native_pages[shape, spec.dtype] = math.prod(shape) * spec.dtype.itemsize
         if len(native_pages) <= 1:
             return kv_cache_specs
@@ -875,14 +908,15 @@ class KVCacheManager:
         for m in layers.values():
             if isinstance(m, Attention):
                 assert backend_cls is not None
-                pages.append(
-                    backend_cls.get_kv_cache_page_size_bytes(
-                        block_size,
-                        m.num_kv_heads,
-                        m.head_size,
-                        self._layer_kv_cache_dtype(m),
+                with _kv_zero_tim_scope(getattr(m, "is_draft_layer", False) is True):
+                    pages.append(
+                        backend_cls.get_kv_cache_page_size_bytes(
+                            block_size,
+                            m.num_kv_heads,
+                            m.head_size,
+                            self._layer_kv_cache_dtype(m),
+                        )
                     )
-                )
             elif isinstance(m, MLAAttention):
                 pages.append(
                     sparse_mla_page_size_bytes(
@@ -2113,13 +2147,16 @@ class KVCacheManager:
                         kbs, subpage_split = attn_subpage_layout.get(
                             layer_name, (kv_cache_spec.block_size, 1)
                         )
-                        kv_cache_shape = backend_cls.get_kv_cache_shape(
-                            num_blocks * subpage_split,
-                            kbs,
-                            kv_cache_spec.num_kv_heads,
-                            kv_cache_spec.head_size,
-                            kv_cache_spec.dtype,
-                        )
+                        with _kv_zero_tim_scope(
+                            self._is_draft_layer_name(layer_name, kv_cache_spec)
+                        ):
+                            kv_cache_shape = backend_cls.get_kv_cache_shape(
+                                num_blocks * subpage_split,
+                                kbs,
+                                kv_cache_spec.num_kv_heads,
+                                kv_cache_spec.head_size,
+                                kv_cache_spec.dtype,
+                            )
                         dtype = kv_cache_spec.dtype
                         kv_caches[layer_name] = allocate_attention_region(
                             region, [(tuple(kv_cache_shape), dtype)]

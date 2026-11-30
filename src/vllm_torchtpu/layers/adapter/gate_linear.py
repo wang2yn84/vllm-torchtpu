@@ -19,7 +19,7 @@ import torch
 from torch.nn.parameter import Parameter
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
-from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
 
 @GateLinear.register_oot
@@ -30,7 +30,7 @@ class TpuGateLinear(GateLinear):
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if (
-            envs.TPU_ZERO_TIM_MODE != "off"
+            is_zero_tim_active()
             and x.device.type == "tpu"
             and hasattr(self, "_ozaki_gate_w0")
         ):

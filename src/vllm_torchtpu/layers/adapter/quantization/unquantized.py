@@ -175,9 +175,10 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm_torchtpu import envs
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
         layer = cast("TpuLinear", layer)
-        if envs.TPU_ZERO_TIM_MODE != "off":
+        if is_zero_tim_active():
             weight = layer.weight.data
             if weight.dim() != 2:
                 return
@@ -250,10 +251,10 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from vllm_torchtpu import envs
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
         layer = cast("TpuLinear", layer)
-        if envs.TPU_ZERO_TIM_MODE != "off" and hasattr(layer, "_ozaki_w0"):
+        if is_zero_tim_active() and hasattr(layer, "_ozaki_w0"):
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
                 ozaki_col_mm,
             )
@@ -427,8 +428,9 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         activation_str = self._set_tpu_activation(layer)
 
         from vllm_torchtpu import envs
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
-        if envs.TPU_ZERO_TIM_MODE != "off":
+        if is_zero_tim_active():
             if activation_str != "silu":
                 raise NotImplementedError(
                     f"TPU_ZERO_TIM_MODE MoE requires silu activation, got {activation_str!r}."
@@ -627,10 +629,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     ) -> torch.Tensor:
         """Forward pass using TPU-native GMM kernel."""
         layer = cast("TpuRoutedExperts", layer)
-        from vllm_torchtpu import envs
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
         if (
-            envs.TPU_ZERO_TIM_MODE != "off"
+            is_zero_tim_active()
             and x.device.type == "tpu"
             and (hasattr(layer, "_ozaki_w13_sl") or hasattr(layer, "_hyb_w13_a"))
         ):

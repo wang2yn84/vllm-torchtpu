@@ -18,7 +18,7 @@ from __future__ import annotations
 import torch
 from vllm.model_executor.layers.layernorm import RMSNormGated
 
-from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
 
 @RMSNormGated.register_oot
@@ -31,7 +31,7 @@ class TpuRMSNormGated(RMSNormGated):
         z: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if (
-            envs.TPU_ZERO_TIM_MODE != "off"
+            is_zero_tim_active()
             and x.device.type == "tpu"
             and z is not None
             and self.norm_before_gate

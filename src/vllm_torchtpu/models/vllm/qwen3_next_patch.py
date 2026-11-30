@@ -53,8 +53,10 @@ def _patched_qwen3_next_moe_block_forward(
     hidden_states: torch.Tensor,
     already_sequence_parallel: bool = False,
 ) -> torch.Tensor:
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
     if (
-        envs.TPU_ZERO_TIM_MODE != "off"
+        is_zero_tim_active()
         and hidden_states.device.type == "tpu"
         and self.replicate_shared_expert
         and self.shared_expert is not None
@@ -92,8 +94,10 @@ def _patched_qwen3_next_attn_forward(
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
 ) -> torch.Tensor:
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
     if (
-        envs.TPU_ZERO_TIM_MODE != "off"
+        is_zero_tim_active()
         and hidden_states.device.type == "tpu"
         and getattr(self, "attn_output_gate", False)
     ):

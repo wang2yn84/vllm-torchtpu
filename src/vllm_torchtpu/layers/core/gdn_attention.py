@@ -145,7 +145,7 @@ def run_jax_gdn_attention(
     )
 
     tp_size = get_mesh_shape_product(mesh, "model")
-    from vllm_torchtpu import envs as tpu_envs
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
     p_run_jax_gdn_attention_local = functools.partial(
         gdn_v3_wrapper.fused_conv1d_gdn,
@@ -155,7 +155,7 @@ def run_jax_gdn_attention(
         d_v=d_v,
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
-        zero_tim=(tpu_envs.TPU_ZERO_TIM_MODE != "off"),
+        zero_tim=is_zero_tim_active(),
     )
 
     mapped_fn = jax.shard_map(

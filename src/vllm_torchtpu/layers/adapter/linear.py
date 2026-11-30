@@ -22,7 +22,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.linear import RowParallelLinear
 
-from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
 
 @RowParallelLinear.register_oot
@@ -46,7 +46,7 @@ class TpuRowParallelLinear(RowParallelLinear):
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if (
-            envs.TPU_ZERO_TIM_MODE != "off"
+            is_zero_tim_active()
             and input_.device.type == "tpu"
             and hasattr(self, "_ozaki_w0")
         ):

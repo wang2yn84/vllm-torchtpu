@@ -22,6 +22,7 @@ from vllm.v1.outputs import DraftTokenIds
 
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.draft_model import DraftModelProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -59,6 +60,10 @@ class SpecDecodeMetadata:
     # scheduling execute_model re-sources the drafts from the device and
     # uploads this only for a chunk with nothing substituted.
     deferred_draft_token_ids_cpu: np.ndarray | None = None
+    # Host copies of segment_ids / group_indices for aligning draft_probs
+    # without a D2H copy.
+    segment_ids_cpu: np.ndarray | None = None
+    group_indices_cpu: np.ndarray | None = None
 
     def upload_deferred_draft_token_ids(self, device: torch.device) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
@@ -225,6 +230,15 @@ class SpeculativeDecodingManager:
                 self.runner.input_batch.token_ids_cpu,
             )
             return None
+        elif self.runner.speculative_config.method == "draft_model":
+            assert isinstance(self.runner.drafter, DraftModelProposer)
+            assert sampled_token_ids is not None
+            self._draft_token_ids = self.runner.drafter.propose(
+                sampled_token_ids=sampled_token_ids[:num_reqs],
+                discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+                scheduler_output=scheduler_output,
+            )
+            return None
         elif self.runner._is_async_drafter:
             drafter = self.runner._async_drafter
             sampled = (
@@ -332,6 +346,8 @@ class SpeculativeDecodingManager:
                 deferred_draft_token_ids_cpu=(
                     padded_draft_token_ids if defer_draft_token_ids else None
                 ),
+                segment_ids_cpu=self._meta_cache.segment_ids_cpu,
+                group_indices_cpu=self._meta_cache.group_indices_cpu,
             )
 
         # [num_reqs]
@@ -454,6 +470,8 @@ class SpeculativeDecodingManager:
             deferred_draft_token_ids_cpu=(
                 padded_draft_token_ids if defer_draft_token_ids else None
             ),
+            segment_ids_cpu=padded_segment_ids,
+            group_indices_cpu=padded_group_indices,
         )
         # draft_lengths_cpu aliases the caller's array; copy so a later caller
         # mutation can't diverge the cache from its key.

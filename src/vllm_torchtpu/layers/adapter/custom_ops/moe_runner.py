@@ -139,7 +139,9 @@ class VllmMoERunner(MoERunner):
             return True
         # Zero-TIM unquantized MoE owns its exact AllReduce(MAX) + int32
         # AllReduce(SUM) inside VllmUnquantizedFusedMoEMethod.
-        if envs.TPU_ZERO_TIM_MODE != "off" and not getattr(
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
+        if is_zero_tim_active() and not getattr(
             self.moe_config, "skip_final_all_reduce", False
         ):
             from vllm_torchtpu.layers.adapter.quantization.unquantized import (
@@ -196,8 +198,10 @@ class VllmMoERunner(MoERunner):
 
     def _uses_zero_tim_shared_expert(self) -> bool:
         """Whether Zero-TIM computes and FP32-reduces the shared expert directly."""
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
         if (
-            envs.TPU_ZERO_TIM_MODE == "off"
+            not is_zero_tim_active()
             or self._shared_experts is None
             or getattr(self.moe_config, "skip_final_all_reduce", False)
             or getattr(self.moe_config, "is_sequence_parallel", False)

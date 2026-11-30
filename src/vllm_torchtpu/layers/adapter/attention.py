@@ -641,7 +641,9 @@ class PallasAttentionBackend(AttentionBackend):
         # [L, S, Kx2 / kv_packing, kv_packing, H]
         # where Kx2 = num_kv_heads for hd64 and Kx2 = num_kv_heads * 2 for v3.
         use_hd64 = head_size == 64
-        if envs.TPU_ZERO_TIM_MODE != "off" and envs.TPU_ZERO_TIM_PRESLICED_KV:
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
+        if is_zero_tim_active() and envs.TPU_ZERO_TIM_PRESLICED_KV:
             # Pre-sliced Zero-TIM pages: one 128x128 tile per slot (see
             # kernels/zero_tim/pallas_ozaki_kv.py); the extra slots flow into
             # get_kv_cache_page_size_bytes, so vLLM budgets fewer blocks.
@@ -1672,12 +1674,24 @@ class PallasAttentionBackendImpl(AttentionImpl):
             pool_head_dim = kv_cache.shape[-3] * kv_cache.shape[-2]
         else:
             pool_head_dim = kv_cache.shape[-1]
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import (
+            is_zero_tim_active,
+            zero_tim_bypass,
+        )
+
+        is_draft_layer = bool(getattr(layer, "is_draft_layer", False))
         # A layer writing its own native page is never padded, even when the
         # page is wider than head_size (the head_dim=64 page packs K and V along
         # its last axis). Only a page defined by another spec is padded.
-        native_page = PallasAttentionBackend.get_kv_cache_shape(
-            1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
-        )[2:]
+        if is_draft_layer:
+            with zero_tim_bypass():
+                native_page = PallasAttentionBackend.get_kv_cache_shape(
+                    1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
+                )[2:]
+        else:
+            native_page = PallasAttentionBackend.get_kv_cache_shape(
+                1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
+            )[2:]
         pad_size = kv_page_head_padding(
             tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
         )
@@ -1701,7 +1715,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         vllm_config = cast("VllmConfig | None", ctx.vllm_config)
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
 
-        if envs.TPU_ZERO_TIM_MODE != "off" and query.device.type == "tpu":
+        if (
+            is_zero_tim_active()
+            and not is_draft_layer
+            and query.device.type == "tpu"
+        ):
             if (
                 self.dcp_world_size > 1
                 or self._pool_is_seq_along_lane

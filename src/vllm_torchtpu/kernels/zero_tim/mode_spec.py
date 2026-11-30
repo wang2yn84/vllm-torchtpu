@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 
@@ -252,3 +254,32 @@ def get_zero_tim_spec(mode: str) -> ZeroTimModeSpec:
             f"Valid active modes: {sorted(ZERO_TIM_MODE_SPECS)}."
         )
     return spec
+
+
+_ZERO_TIM_BYPASS_DEPTH: int = 0
+
+
+def is_zero_tim_active() -> bool:
+    """True when TPU_ZERO_TIM_MODE != 'off' and not inside zero_tim_bypass()."""
+    if _ZERO_TIM_BYPASS_DEPTH != 0:
+        return False
+    from vllm_torchtpu import envs
+
+    return envs.TPU_ZERO_TIM_MODE != "off"
+
+
+@contextlib.contextmanager
+def zero_tim_bypass() -> Iterator[None]:
+    """Temporarily suspend Zero-TIM dispatch (e.g. for BF16 draft models).
+
+    Nested calls are reference-counted so inner scopes cannot prematurely
+    re-enable Zero-TIM. Uses a module-level integer counter so TorchDynamo
+    specializes each compiled model (target vs draft) cleanly without graph
+    breaks.
+    """
+    global _ZERO_TIM_BYPASS_DEPTH
+    _ZERO_TIM_BYPASS_DEPTH += 1
+    try:
+        yield
+    finally:
+        _ZERO_TIM_BYPASS_DEPTH -= 1

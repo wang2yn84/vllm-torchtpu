@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     TPU_ZERO_TIM_MODE: str = "off"
     TPU_ZERO_TIM_PRESLICED_KV: bool = False
     TPU_ZERO_TIM_FREE_BF16: bool = False
+    VLLM_TPU_DRAFT_SYNC_TIMING: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -1366,6 +1367,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keeps in-place RL weight reloads zero-allocation; when True, callers use
     # prepare_for_reload_zero_tim / finalize_reload_zero_tim around reloads.
     "TPU_ZERO_TIM_FREE_BF16": env_bool("TPU_ZERO_TIM_FREE_BF16", default=False),
+    # DraftModelProposer only: insert TPU sync barriers around step0/loop/d2h
+    # timing breakdown counters (profiling opt-in; default False).
+    "VLLM_TPU_DRAFT_SYNC_TIMING": env_bool("VLLM_TPU_DRAFT_SYNC_TIMING", default=False),
 }
 
 

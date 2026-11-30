@@ -191,10 +191,10 @@ def _rotary_forward_fp32(
     kernel reads the activation-dtype cache and upcasts the loaded entries,
     so the rounded cache values are part of the reference numerics.
     """
-    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
     if (
-        envs.TPU_ZERO_TIM_MODE != "off"
+        is_zero_tim_active()
         and query.device.type == "tpu"
         and self.is_neox_style
         and self.rotary_dim <= self.head_size
@@ -285,9 +285,9 @@ def _static_tier1_forward(
     key: torch.Tensor | None = None,
     offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
-    if envs.TPU_ZERO_TIM_MODE != "off" and query.device.type == "tpu":
+    if is_zero_tim_active() and query.device.type == "tpu":
         if offsets is not None:
             positions = positions + offsets
         return _rotary_forward_fp32(self, positions, query, key)
@@ -423,10 +423,10 @@ def _make_tpu_mrope_class(base: type[MRotaryEmbedding]) -> type[MRotaryEmbedding
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        from vllm_torchtpu import envs
+        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
         if (
-            envs.TPU_ZERO_TIM_MODE != "off"
+            is_zero_tim_active()
             and query.device.type == "tpu"
             and self.is_neox_style
             and self.rotary_dim <= self.head_size
