@@ -88,24 +88,25 @@ def test_rejection_sampler_min_p_processed_logits_and_full_bucket_gather():
     recover_u = torch.full((4, vocab), 0.5, dtype=torch.float32)
 
     sampler = RejectionSampler()
-    selected, proc_logits = sampler(
-        draft_token_ids=draft_ids,
-        num_draft_tokens=num_draft,
-        target_logits=target_logits,
-        bonus_token_ids=bonus_ids,
-        segment_ids=seg_ids,
-        group_indices=group_idx,
-        max_draft_tokens=2,
-        temperatures=tok_t,
-        top_k=tok_k,
-        top_p=tok_p,
-        min_p=tok_mp,
-        accept_u=accept_u,
-        recover_u=recover_u,
-        do_sampling=True,
-        apply_topk_topp=True,
-        return_processed_logits=True,
-    )
+    with torch.compiler.set_stance("force_eager"):
+        selected, proc_logits = sampler(
+            draft_token_ids=draft_ids,
+            num_draft_tokens=num_draft,
+            target_logits=target_logits,
+            bonus_token_ids=bonus_ids,
+            segment_ids=seg_ids,
+            group_indices=group_idx,
+            max_draft_tokens=2,
+            temperatures=tok_t,
+            top_k=tok_k,
+            top_p=tok_p,
+            min_p=tok_mp,
+            accept_u=accept_u,
+            recover_u=recover_u,
+            do_sampling=True,
+            apply_topk_topp=True,
+            return_processed_logits=True,
+        )
     assert selected.shape == (2, 3)
     # Row 0: min_p=0.1 alone (top_k=0, top_p=1.0) must match reference TVD < 1e-6.
     ref0 = _ref_min_p_probs(target_logits[0:1], 0.7, 0.1)
@@ -138,15 +139,16 @@ def test_sync_spec_repetition_penalty_causal_draft_prefix():
         "r1": SimpleNamespace(prompt_token_ids=[3]),
     }
     logits = torch.full((6, vocab), 4.0, dtype=torch.float32)
-    out = tracker.apply_verify(
-        logits,
-        input_batch,
-        requests,
-        start=0,
-        end=2,
-        draft_lengths=[2, 1],
-        draft_token_ids_cpu=np.array([7, 9, 11], dtype=np.int32),
-    )
+    with torch.compiler.set_stance("force_eager"):
+        out = tracker.apply_verify(
+            logits,
+            input_batch,
+            requests,
+            start=0,
+            end=2,
+            draft_lengths=[2, 1],
+            draft_token_ids_cpu=np.array([7, 9, 11], dtype=np.int32),
+        )
     # Row 0: tokens 2, 5 penalized (4.0 / 2.0 = 2.0); tokens 7, 9 NOT yet seen!
     assert out[0, 2].item() == pytest.approx(2.0)
     assert out[0, 5].item() == pytest.approx(2.0)
