@@ -128,6 +128,103 @@ def test_alias_self_draft_preserves_shared_singleton_buffers():
     assert target.rotary_emb._ozaki_cos_full.shape == (8, 4)
 
 
+def _moe_quant_method():
+    from vllm_torchtpu.layers.adapter.quantization import unquantized as uq
+
+    qm = object.__new__(uq.VllmUnquantizedFusedMoEMethod)
+    if isinstance(qm, nn.Module):
+        nn.Module.__init__(qm)
+    qm.moe = SimpleNamespace(has_bias=False)
+    qm._skip_padded_tokens = False
+
+    def _set_act(layer):
+        qm._tpu_topk_weights_float32 = True
+        return "silu"
+
+    qm._set_tpu_activation = _set_act
+    return qm
+
+
+def _make_moe_layer(e: int, inter: int, hidden: int, *, meta: bool):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    cls = type("_DummyRoutedExperts", (RoutedExperts,), {"forward": lambda self, x: x})
+    layer = object.__new__(cls)
+    nn.Module.__init__(layer)
+    dev = torch.device("meta") if meta else torch.device("cpu")
+    layer.w13_weight = nn.Parameter(
+        torch.randn(e, 2 * inter, hidden, dtype=torch.bfloat16, device=dev), requires_grad=False
+    )
+    layer.w2_weight = nn.Parameter(
+        torch.randn(e, hidden, inter, dtype=torch.bfloat16, device=dev), requires_grad=False
+    )
+    layer.register_buffer("_experts_start", torch.zeros((), dtype=torch.int32, device=dev))
+    layer.moe_config = SimpleNamespace(
+        experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
+    )
+    layer.quant_method = _moe_quant_method()
+    return layer
+
+
+@pytest.mark.parametrize("inter", [96, 128])
+def test_alias_self_draft_moe_shares_bf16_gmm_layout(monkeypatch, inter: int):
+    """Zero-TIM target experts are flipped once to the BF16 GMM layout and aliased."""
+    from vllm_torchtpu.layers.adapter.quantization import unquantized as uq
+
+    prebuilt: list[dict] = []
+    monkeypatch.setattr(uq, "prebuild_fused_moe_kernel", lambda **kw: prebuilt.append(kw))
+    e, hidden = 4, 64
+    target = nn.Module()
+    target.experts = _make_moe_layer(e, inter, hidden, meta=False)
+    target.experts.register_buffer(
+        "_ozaki_w13_sl", torch.zeros(1, dtype=torch.int8), persistent=False
+    )
+    w13_nk = target.experts.w13_weight.data.clone()
+    w2_nk = target.experts.w2_weight.data.clone()
+    draft = nn.Module()
+    draft.experts = _make_moe_layer(e, inter, hidden, meta=True)
+
+    info = alias_self_draft_weights(draft, target)
+
+    aligned = (inter + 127) // 128 * 128
+    t13, t2 = target.experts.w13_weight.data, target.experts.w2_weight.data
+    assert info["flipped_moe"] == 1
+    assert target.experts._ozaki_moe_k_major is True
+    assert t13.shape == (e, hidden, 2 * aligned) and t2.shape == (e, aligned, hidden)
+    # Exactly the stock BF16 layout: gate | pad | up | pad, w2 rows zero-padded.
+    assert torch.equal(t13[..., :inter], w13_nk[:, :inter, :].transpose(1, 2))
+    assert torch.equal(t13[..., aligned : aligned + inter], w13_nk[:, inter:, :].transpose(1, 2))
+    assert torch.equal(t2[:, :inter, :], w2_nk.transpose(1, 2))
+    if aligned != inter:
+        assert not t13[..., inter:aligned].any() and not t13[..., aligned + inter :].any()
+        assert not t2[:, inter:, :].any()
+    # Zero extra weight HBM; draft carries no Ozaki buffers; BF16 MoE op prebuilt.
+    assert draft.experts.w13_weight.data_ptr() == t13.data_ptr()
+    assert draft.experts.w2_weight.data_ptr() == t2.data_ptr()
+    assert draft.experts._experts_start.data_ptr() == target.experts._experts_start.data_ptr()
+    assert not hasattr(draft.experts, "_ozaki_w13_sl")
+    assert prebuilt and prebuilt[-1]["activation"] == "silu" and prebuilt[-1]["use_ep"] is True
+
+    # A second draft (e.g. re-load) does not flip again.
+    draft2 = nn.Module()
+    draft2.experts = _make_moe_layer(e, inter, hidden, meta=True)
+    assert alias_self_draft_weights(draft2, target)["flipped_moe"] == 0
+    assert draft2.experts.w13_weight.data_ptr() == t13.data_ptr()
+
+
+def test_alias_self_draft_moe_rejects_freed_bf16(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import unquantized as uq
+
+    monkeypatch.setattr(uq, "prebuild_fused_moe_kernel", lambda **kw: None)
+    target = nn.Module()
+    target.experts = _make_moe_layer(2, 128, 64, meta=False)
+    target.experts.w13_weight = nn.Parameter(torch.empty(0, dtype=torch.bfloat16), requires_grad=False)
+    draft = nn.Module()
+    draft.experts = _make_moe_layer(2, 128, 64, meta=True)
+    with pytest.raises(RuntimeError, match="FREE_BF16"):
+        alias_self_draft_weights(draft, target)
+
+
 class _FakeDraftLM(nn.Module):
     """Deterministic stub draft LM checking zero_tim_bypass() on every call."""
 

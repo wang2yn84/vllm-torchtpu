@@ -157,6 +157,29 @@ def _resolve_zero_tim_moe_tp_group(layer: Any):
     return grp
 
 
+def _bf16_gmm_moe_layout(
+    w13: torch.Tensor, w2: torch.Tensor, *, interleave: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """vLLM `[E, N, K]` routed-expert weights -> BF16 fused-GMM `[E, K, N]` layout.
+
+    Each w13 half (gate, up) is padded to a multiple of 128 so the fused GMM
+    kernel's sub-view of the up half lands on a tile boundary; w2 gets the
+    matching zero rows.
+    """
+    if interleave:
+        w13 = torch.cat([w13[:, ::2, :], w13[:, 1::2, :]], dim=1)
+    w13 = w13.transpose(1, 2).contiguous()
+    w2 = w2.transpose(1, 2).contiguous()
+    half = w13.shape[-1] // 2
+    aligned_half = (half + 127) // 128 * 128
+    if aligned_half != half:
+        pad = w13.new_zeros((*w13.shape[:-1], aligned_half - half))
+        w13 = torch.cat([w13[..., :half], pad, w13[..., half:], pad], dim=-1).contiguous()
+        pad2 = w2.new_zeros((w2.shape[0], aligned_half - half, w2.shape[2]))
+        w2 = torch.cat([w2, pad2], dim=1).contiguous()
+    return w13, w2
+
+
 class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
     """Dense linear on the canonical (k, n) weight layout.
 
@@ -539,31 +562,14 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 _maybe_free_bf16_param(layer, "w2_weight", protected_ids=set())
             return
 
-        w13_weight = layer.w13_weight.data
-        w2_weight = layer.w2_weight.data
-
+        w13_weight, w2_weight = _bf16_gmm_moe_layout(
+            layer.w13_weight.data,
+            layer.w2_weight.data,
+            interleave=activation_str == "swigluoai",
+        )
         w13_interleave = activation_str == "swigluoai"
-        if w13_interleave:
-            w1_weight = w13_weight[:, ::2, :]
-            w3_weight = w13_weight[:, 1::2, :]
-            w13_weight = torch.cat([w1_weight, w3_weight], dim=1)
-
-        w13_weight = w13_weight.transpose(1, 2).contiguous()
-        w2_weight = w2_weight.transpose(1, 2).contiguous()
-
-        # Pad each w13 half (gate, up) to a multiple of 128 so the fused GMM
-        # kernel's sub-view of the up half lands on a tile boundary.
-        half = w13_weight.shape[-1] // 2
-        aligned_half = (half + 127) // 128 * 128
-        if aligned_half != half:
-            pad = w13_weight.new_zeros((*w13_weight.shape[:-1], aligned_half - half))
-            w13_weight = torch.cat(
-                [w13_weight[..., :half], pad, w13_weight[..., half:], pad], dim=-1
-            ).contiguous()
-            pad2 = w2_weight.new_zeros(
-                (w2_weight.shape[0], aligned_half - half, w2_weight.shape[2])
-            )
-            w2_weight = torch.cat([w2_weight, pad2], dim=1).contiguous()
+        half = layer.w13_weight.shape[1] // 2
+        aligned_half = w2_weight.shape[1]
 
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
@@ -617,6 +623,53 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
             skip_padded_tokens=self._skip_padded_tokens,
             # Skipping filters by the valid-row count, passed as row_info.
+            has_row_info=self._skip_padded_tokens,
+        )
+
+    def bind_bf16_self_draft(
+        self, draft_layer: RoutedExperts, target_layer: RoutedExperts
+    ) -> None:
+        """Share a Zero-TIM target's routed-expert BF16 weights with its BF16 self-draft.
+
+        The Zero-TIM target keeps `w13_weight` / `w2_weight` in vLLM's `[E, N, K]`
+        layout (its forward reads the `_ozaki_*` / `_hyb_*` buffers). The first
+        call flips them in place to the BF16 fused-GMM layout
+        (`_bf16_gmm_moe_layout`) and sets `_ozaki_moe_k_major` so Zero-TIM reload
+        still accepts them; the draft layer then aliases the same tensors
+        (0 extra weight HBM) and gets the per-layer state the stock BF16
+        `process_weights_after_loading` would have set.
+        """
+        target_layer = cast("TpuRoutedExperts", target_layer)
+        if self.moe.has_bias:
+            raise NotImplementedError(
+                "BF16 self-draft of a Zero-TIM MoE does not support routed expert biases."
+            )
+        activation_str = self._set_tpu_activation(draft_layer)
+        if activation_str == "swigluoai":
+            raise NotImplementedError(
+                "BF16 self-draft of a Zero-TIM MoE requires a non-interleaved activation."
+            )
+        if not getattr(target_layer, "_ozaki_moe_k_major", False):
+            w13_kn, w2_kn = _bf16_gmm_moe_layout(
+                target_layer.w13_weight.data, target_layer.w2_weight.data, interleave=False
+            )
+            replace_parameter(
+                target_layer, "w13_weight", torch.nn.Parameter(w13_kn, requires_grad=False)
+            )
+            replace_parameter(
+                target_layer, "w2_weight", torch.nn.Parameter(w2_kn, requires_grad=False)
+            )
+            target_layer._ozaki_moe_k_major = True
+            if w13_kn.device.type == "tpu":
+                synchronize_tensors([target_layer.w13_weight, target_layer.w2_weight])
+        draft_layer.w13_weight = target_layer.w13_weight
+        draft_layer.w2_weight = target_layer.w2_weight
+        prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
+            topk=draft_layer.moe_config.experts_per_token,
+            activation=activation_str,
+            use_ep=draft_layer.moe_config.moe_parallel_config.use_ep,
+            skip_padded_tokens=self._skip_padded_tokens,
             has_row_info=self._skip_padded_tokens,
         )
 

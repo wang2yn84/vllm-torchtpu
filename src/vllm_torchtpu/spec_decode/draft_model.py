@@ -47,6 +47,7 @@ from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import initialize_model
@@ -151,11 +152,14 @@ def alias_self_draft_weights(
     Dense 2D ``LinearBase.weight`` tensors on target (kept in ``[N, K]`` under
     Zero-TIM while Zero-TIM kernels read ``_ozaki_w*``) are transposed once
     layer-by-layer into canonical ``[K, N]`` BF16 layout with
-    ``WEIGHT_FLIPPED_ATTR = True`` set on both target and draft. Embeddings,
-    ``lm_head``, and norms are aliased in-place with zero extra weight HBM.
+    ``WEIGHT_FLIPPED_ATTR = True`` set on both target and draft. Routed experts
+    are flipped once to the BF16 fused-GMM layout by the MoE quant method
+    (``bind_bf16_self_draft``). Embeddings, ``lm_head``, and norms are aliased
+    in-place with zero extra weight HBM.
     """
     target_modules = dict(target_model.named_modules())
     flipped_linears = 0
+    flipped_moe = 0
     aliased_params = 0
     aliased_buffers = 0
 
@@ -192,6 +196,23 @@ def alias_self_draft_weights(
                 flipped_linears += 1
             setattr(draft_mod, WEIGHT_FLIPPED_ATTR, True)
 
+        if isinstance(target_mod, RoutedExperts):
+            w13 = target_mod._parameters.get("w13_weight")
+            if w13 is None or w13.numel() == 0:
+                raise RuntimeError(
+                    f"Self-draft MoE {mod_name!r}: target BF16 expert weights are "
+                    "absent (TPU_ZERO_TIM_FREE_BF16=1 is incompatible with BF16 self-draft)."
+                )
+            bind = getattr(draft_mod.quant_method, "bind_bf16_self_draft", None)
+            if bind is None:
+                raise RuntimeError(
+                    f"Self-draft MoE {mod_name!r}: quant method "
+                    f"{type(draft_mod.quant_method).__name__} cannot share BF16 experts."
+                )
+            was_k_major = bool(getattr(target_mod, "_ozaki_moe_k_major", False))
+            bind(draft_mod, target_mod)
+            flipped_moe += int(not was_k_major)
+
         for p_name in list(draft_mod._parameters.keys()):
             if p_name not in target_mod._parameters:
                 raise RuntimeError(
@@ -224,6 +245,7 @@ def alias_self_draft_weights(
 
     return {
         "flipped_linears": flipped_linears,
+        "flipped_moe": flipped_moe,
         "aliased_params": aliased_params,
         "aliased_buffers": aliased_buffers,
     }
@@ -583,9 +605,10 @@ class DraftModelProposer:
                     )
         info = alias_self_draft_weights(draft_model, target_model)
         logger.info(
-            "BF16 self-draft weight sharing active: flipped_linears=%d, "
+            "BF16 self-draft weight sharing active: flipped_linears=%d, flipped_moe=%d, "
             "aliased_params=%d, aliased_buffers=%d (0 extra weight HBM).",
             info["flipped_linears"],
+            info["flipped_moe"],
             info["aliased_params"],
             info["aliased_buffers"],
         )
