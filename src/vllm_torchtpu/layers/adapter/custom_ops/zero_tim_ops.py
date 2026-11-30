@@ -1108,6 +1108,10 @@ def _ensure_moe_router_op(
     return op
 
 
+def _ep_fixed_combine_mode() -> str:
+    return str(envs.TPU_ZERO_TIM_EP_FIXED_COMBINE)
+
+
 def _ensure_moe_tp1_op(
     lin_cfg: tuple[int, int, int],
     down_cfg: tuple[int, int, int],
@@ -1116,9 +1120,15 @@ def _ensure_moe_tp1_op(
     has_bias: bool = False,
 ) -> Any:
     psilu, dedup = _l5_flags(dedup=False)
-    key = ("moe_tp1", lin_cfg, down_cfg, use_pallas, bool(has_bias)) + _l5_key(
-        psilu, dedup
-    )
+    fc_mode = _ep_fixed_combine_mode()
+    key = (
+        "moe_tp1",
+        lin_cfg,
+        down_cfg,
+        use_pallas,
+        bool(has_bias),
+        fc_mode,
+    ) + _l5_key(psilu, dedup)
     if key in _ops:
         return _ops[key]
 
@@ -1128,6 +1138,7 @@ def _ensure_moe_tp1_op(
         f"l{lin_cfg[0]}x{sw_lin}m{lin_cfg[2]}_"
         f"d{down_cfg[0]}x{sw_dn}m{down_cfg[2]}_"
         f"{'pal' if use_pallas else 'xla'}{'_b' if has_bias else ''}"
+        f"{f'_fc{fc_mode}' if fc_mode != '0' else ''}"
     )
     tag += _l5_tag(psilu, dedup)
 
@@ -1157,6 +1168,7 @@ def _ensure_moe_tp1_op(
                 pallas_silu=psilu,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
+                fixed_combine=fc_mode,
             )
 
         op = pallas.jax_op(f"pallas::ozaki_moe_tp1_{tag}", _fn_b)
@@ -1187,6 +1199,7 @@ def _ensure_moe_tp1_op(
                 down_cfg=down_cfg,
                 use_pallas=use_pallas,
                 pallas_silu=psilu,
+                fixed_combine=fc_mode,
             )
 
         op = pallas.jax_op(f"pallas::ozaki_moe_tp1_{tag}", _fn)
@@ -1328,8 +1341,10 @@ def _ensure_moe_w2_raw_tp_op(
 
 
 def _ensure_moe_epi_combine_tp_op(*, has_bias: bool = False) -> Any:
-    key = ("moe_epi_combine_tp", bool(has_bias))
+    fc_mode = _ep_fixed_combine_mode()
+    key = ("moe_epi_combine_tp", bool(has_bias), fc_mode)
     if key not in _ops:
+        fc_tag = f"_fc{fc_mode}" if fc_mode != "0" else ""
         if has_bias:
             def _epi_b(
                 g_cat: jax.Array,
@@ -1341,10 +1356,17 @@ def _ensure_moe_epi_combine_tp_op(*, has_bias: bool = False) -> Any:
                 w2_bias: jax.Array,
             ) -> jax.Array:
                 return PM.ozaki_moe_epilogue_combine_tp(
-                    g_cat, eh, pew, sorted_e, order, topw, w2_bias=w2_bias
+                    g_cat,
+                    eh,
+                    pew,
+                    sorted_e,
+                    order,
+                    topw,
+                    w2_bias=w2_bias,
+                    fixed_combine=fc_mode,
                 )
 
-            op = pallas.jax_op("pallas::ozaki_moe_epi_combine_tp_b", _epi_b)
+            op = pallas.jax_op(f"pallas::ozaki_moe_epi_combine_tp_b{fc_tag}", _epi_b)
             op.register_fake(
                 lambda g_cat, eh, pew, sorted_e, order, topw, w2_bias: torch.empty(
                     (topw.shape[0], g_cat.shape[2]),
@@ -1362,10 +1384,16 @@ def _ensure_moe_epi_combine_tp_op(*, has_bias: bool = False) -> Any:
                 topw: jax.Array,
             ) -> jax.Array:
                 return PM.ozaki_moe_epilogue_combine_tp(
-                    g_cat, eh, pew, sorted_e, order, topw
+                    g_cat,
+                    eh,
+                    pew,
+                    sorted_e,
+                    order,
+                    topw,
+                    fixed_combine=fc_mode,
                 )
 
-            op = pallas.jax_op("pallas::ozaki_moe_epi_combine_tp", _epi)
+            op = pallas.jax_op(f"pallas::ozaki_moe_epi_combine_tp{fc_tag}", _epi)
             op.register_fake(
                 lambda g_cat, eh, pew, sorted_e, order, topw: torch.empty(
                     (topw.shape[0], g_cat.shape[2]),
@@ -1651,6 +1679,96 @@ def _ensure_moe_ep_combine_op() -> Any:
     return _ops[key]
 
 
+def _ensure_moe_ep_fixed_scale_op(per_channel: bool) -> Any:
+    key = ("moe_ep_fixed_scale", bool(per_channel))
+    if key not in _ops:
+        tag = "ch" if per_channel else "tok"
+
+        def _scale(ye_i32: jax.Array, topw: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return PM.fixed_moe_ep_local_scale_f32(
+                ye_i32, topw, per_channel=per_channel
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_ep_fixed_scale_{tag}", _scale)
+        if per_channel:
+            op.register_fake(
+                lambda ye_i32, topw: (
+                    torch.empty(
+                        ye_i32.shape, device=ye_i32.device, dtype=torch.float32
+                    ),
+                    torch.empty(
+                        (ye_i32.shape[0], ye_i32.shape[2]),
+                        device=ye_i32.device,
+                        dtype=torch.bfloat16,
+                    ),
+                )
+            )
+        else:
+            op.register_fake(
+                lambda ye_i32, topw: (
+                    torch.empty(
+                        ye_i32.shape, device=ye_i32.device, dtype=torch.float32
+                    ),
+                    torch.empty(
+                        (ye_i32.shape[0],),
+                        device=ye_i32.device,
+                        dtype=torch.float32,
+                    ),
+                )
+            )
+        _ops[key] = op
+    return _ops[key]
+
+
+def _ensure_moe_ep_fixed_quant_op(per_channel: bool) -> Any:
+    key = ("moe_ep_fixed_quant", bool(per_channel))
+    if key not in _ops:
+        tag = "ch" if per_channel else "tok"
+
+        def _quant(wy_f32: jax.Array, scale_glob: jax.Array) -> jax.Array:
+            return PM.fixed_moe_ep_quantize_local_i32(
+                wy_f32, scale_glob, per_channel=per_channel
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_ep_fixed_quant_{tag}", _quant)
+        op.register_fake(
+            lambda wy_f32, scale_glob: torch.empty(
+                (wy_f32.shape[0], wy_f32.shape[2]),
+                device=wy_f32.device,
+                dtype=torch.int32,
+            )
+        )
+        _ops[key] = op
+    return _ops[key]
+
+
+def _ensure_moe_ep_fixed_dequant_op(topk: int, per_channel: bool) -> Any:
+    key = ("moe_ep_fixed_dequant", int(topk), bool(per_channel))
+    if key not in _ops:
+        tag = f"k{int(topk)}_{'ch' if per_channel else 'tok'}"
+
+        def _dequant(q_glob: jax.Array, scale_glob: jax.Array) -> jax.Array:
+            return PM.fixed_moe_ep_dequant_f32(
+                q_glob, scale_glob, topk=int(topk), per_channel=per_channel
+            )
+
+        op = pallas.jax_op(f"pallas::ozaki_moe_ep_fixed_dequant_{tag}", _dequant)
+        op.register_fake(
+            lambda q_glob, scale_glob: torch.empty(
+                q_glob.shape, device=q_glob.device, dtype=torch.float32
+            )
+        )
+        _ops[key] = op
+    return _ops[key]
+
+
+def _prebuild_fixed_ep_combine_ops(topk: int) -> None:
+    for per_channel in (False, True):
+        _ensure_moe_ep_fixed_scale_op(per_channel)
+        _ensure_moe_ep_fixed_quant_op(per_channel)
+        _ensure_moe_ep_fixed_dequant_op(topk, per_channel)
+
+
 def prebuild_zero_tim_moe_ops(
     *,
     topk: int,
@@ -1690,6 +1808,7 @@ def prebuild_zero_tim_moe_ops(
     )
     _ensure_moe_epi_ep_tp_op(topk, has_bias=has_expert_bias)
     _ensure_moe_ep_combine_op()
+    _prebuild_fixed_ep_combine_ops(topk)
 
 
 def ozaki_moe_w2_amax_ftz(w2_ekn: torch.Tensor) -> torch.Tensor:
@@ -1977,6 +2096,49 @@ def ozaki_moe_ep_combine(
 ) -> torch.Tensor:
     op = _ensure_moe_ep_combine_op()
     return op(ye_slots_i32, topk_weights)
+
+
+def ozaki_moe_ep_reduce_and_combine(
+    ye_slots_i32: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    ep_dev_group: Any | None = None,
+) -> torch.Tensor:
+    """EP AllReduce + combine honoring `TPU_ZERO_TIM_EP_FIXED_COMBINE`.
+
+    - `"0"` (default): AllReduce(SUM, int32) `[M, topk, H]` + binary-tree FP32 combine.
+    - `"1"`: token-scalar AllReduce(MAX, f32) `[M]` + fixed-point AllReduce(SUM, int32) `[M, H]`.
+    - `"2"`: per-channel AllReduce(MAX, bf16) `[M, H]` + fixed-point AllReduce(SUM, int32) `[M, H]`.
+    """
+    from torch.distributed import _functional_collectives as funcol
+
+    fc_mode = _ep_fixed_combine_mode()
+    if fc_mode == "0":
+        if ep_dev_group is not None:
+            ye_slots_i32 = funcol.all_reduce(ye_slots_i32, "sum", ep_dev_group)
+            if isinstance(ye_slots_i32, funcol.AsyncCollectiveTensor):
+                ye_slots_i32 = funcol.wait_tensor(ye_slots_i32)
+        return ozaki_moe_ep_combine(ye_slots_i32, topk_weights)
+
+    per_channel = fc_mode == "2"
+    topk = int(topk_weights.shape[1])
+    wy_loc, scale_loc = _ensure_moe_ep_fixed_scale_op(per_channel)(
+        ye_slots_i32, topk_weights
+    )
+    if ep_dev_group is not None:
+        scale_glob = funcol.all_reduce(scale_loc, "max", ep_dev_group)
+        if isinstance(scale_glob, funcol.AsyncCollectiveTensor):
+            scale_glob = funcol.wait_tensor(scale_glob)
+    else:
+        scale_glob = scale_loc
+    q_loc = _ensure_moe_ep_fixed_quant_op(per_channel)(wy_loc, scale_glob)
+    if ep_dev_group is not None:
+        q_glob = funcol.all_reduce(q_loc, "sum", ep_dev_group)
+        if isinstance(q_glob, funcol.AsyncCollectiveTensor):
+            q_glob = funcol.wait_tensor(q_glob)
+    else:
+        q_glob = q_loc
+    return _ensure_moe_ep_fixed_dequant_op(topk, per_channel)(q_glob, scale_glob)
 
 
 # ================= P87 Hybrid Zero-TIM 2.0 (CertiSum MXFP4 experts) ===========
@@ -2628,6 +2790,7 @@ def prebuild_zero_tim_hybrid_moe_ops(*, topk: int, n13: int, h: int) -> None:
     _ensure_hyb_w2_b_op(packed, scale_mode, had32, h)
     _ensure_hyb_w2_epi_op(topk)
     _ensure_moe_ep_combine_op()
+    _prebuild_fixed_ep_combine_ops(topk)
 
 
 def _hyb_w13_args(layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:

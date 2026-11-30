@@ -2165,3 +2165,29 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+def test_draft_runner_gdn_op_uses_window_1_keeping_num_spec(monkeypatch):
+    """Draft runner GDN ops compile with num_spec_tokens=0 while preserving self.num_spec."""
+    captured: list[tuple[str, int]] = []
+
+    class _FakeOp:
+        def register_fake(self, fn):
+            pass
+
+    def _fake_jax_op(op_name, wrapped_fn, **kwargs):
+        del kwargs
+        captured.append((op_name, wrapped_fn.keywords["num_spec_tokens"]))
+        return _FakeOp()
+
+    monkeypatch.setattr(gdn_attention_op.pallas, "jax_op", _fake_jax_op)
+
+    for runner_type, expected_spec in (("generate", 3), ("draft", 0)):
+        attn = _qwen38_gdn_attn(f"{runner_type}.layers.0")
+        attn.num_spec = 3
+        vcfg = _vllm_config()
+        vcfg.model_config = SimpleNamespace(runner_type=runner_type)
+        with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vcfg):
+            attn._build_gdn_op()
+        assert attn.num_spec == 3
+        assert captured[-1][1] == expected_spec

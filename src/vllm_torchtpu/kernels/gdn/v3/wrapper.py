@@ -566,10 +566,6 @@ def fused_conv1d_gdn(
         # checkpoint t of sequence s lives at block ckpt_indices[s, t], so
         # the pool block only ever has to hold a single state.
         assert ckpt_indices.shape == (num_seqs, num_spec_tokens + 1)
-    else:
-        # Iniitalize the ckpt_indices to default value.
-        spec_offset = jnp.arange(num_spec_tokens + 1).reshape(1, -1)
-        ckpt_indices = state_indices.reshape(-1, 1) + spec_offset
     assert (prefill_ckpt_offsets is None) == (prefill_ckpt_indices is None), (
         "prefill_ckpt_offsets and prefill_ckpt_indices go together"
     )

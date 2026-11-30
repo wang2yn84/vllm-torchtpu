@@ -745,3 +745,119 @@ def test_zero_tim_ops_hyb_colfb_cpu_buffers():
     cand = np.asarray(PM.certisum_colfb_candidates_jax(cd_ref, fbmx))
     assert 0 < cand.sum() <= 8
     assert set(cols.numpy().tolist()) == set(np.nonzero(cand)[0].tolist())
+
+
+def _split_ep_fixed_combine(ye_f32: jax.Array, topw: jax.Array, ep: int, per_channel: bool):
+    """Simulate EP-rank disjoint expert split + AllReduce(MAX) + AllReduce(SUM, i32)."""
+    m, topk, h = ye_f32.shape
+    ye_i32 = jax.lax.bitcast_convert_type(OZ.ftz_f32(ye_f32), jnp.int32)
+    owners = (jnp.arange(m * topk, dtype=jnp.int32).reshape(m, topk)) % ep
+    wys = []
+    scales = []
+    for r in range(ep):
+        mask = (owners == r)[:, :, None]
+        ye_loc = jnp.where(mask, ye_i32, jnp.int32(0))
+        wy_r, sc_r = PM.fixed_moe_ep_local_scale_f32(
+            ye_loc, topw, per_channel=per_channel
+        )
+        wys.append(wy_r)
+        scales.append(sc_r)
+    scale_glob = scales[0]
+    for sc_r in scales[1:]:
+        scale_glob = jnp.maximum(scale_glob, sc_r)
+    q_glob = jnp.zeros((m, h), dtype=jnp.int32)
+    for wy_r in wys:
+        q_glob = q_glob + PM.fixed_moe_ep_quantize_local_i32(
+            wy_r, scale_glob, per_channel=per_channel
+        )
+    return PM.fixed_moe_ep_dequant_f32(
+        q_glob, scale_glob, topk=topk, per_channel=per_channel
+    )
+
+
+@pytest.mark.parametrize("mode,per_channel", [("1", False), ("2", True)])
+def test_fixed_ep_combine_0ulp_ep_invariance_and_edge_cases(mode, per_channel):
+    """0-ULP across EP=1/2/4/8, Prefill==Decode, tiny e=-125, huge e=+120, outliers, zeros."""
+    rng = np.random.default_rng(118)
+    m, topk, h = 8, 8, 64
+    topw = jnp.asarray(rng.dirichlet(np.ones(topk), size=m), dtype=jnp.float32)
+
+    cases = {
+        "normal": jnp.asarray(rng.normal(0.0, 1.5, size=(m, topk, h)), jnp.float32),
+        "tiny_e_m125": jnp.asarray(
+            rng.uniform(-1.5, 1.5, size=(m, topk, h)) * (2.0**-124), jnp.float32
+        ),
+        "large_e_p120": jnp.asarray(
+            rng.uniform(-1.5, 1.5, size=(m, topk, h)) * (2.0**119), jnp.float32
+        ),
+        "same_sign_max": jnp.full((m, topk, h), jnp.float32(1.9999998)),
+        "zeros_mixed": jnp.asarray(
+            np.where(np.arange(m)[:, None, None] < 2, 0.0, rng.normal(0.0, 1.0, (m, topk, h))),
+            jnp.float32,
+        ),
+    }
+    out_arr = rng.normal(0.0, 1e-3, size=(m, topk, h)).astype(np.float32)
+    out_arr[:, :, 0] = rng.normal(0.0, 1e3, size=(m, topk)).astype(np.float32)
+    cases["outlier_1e6"] = jnp.asarray(out_arr, jnp.float32)
+
+    for cname, ye in cases.items():
+        w = jnp.ones((m, topk), jnp.float32) if cname == "same_sign_max" else topw
+        ref_tp1 = PM.canon_moe_combine_fixed_f32(ye, w, per_channel=per_channel)
+        assert bool(jnp.all(jnp.isfinite(ref_tp1))), cname
+        for ep in (1, 2, 4, 8):
+            got_ep = _split_ep_fixed_combine(ye, w, ep=ep, per_channel=per_channel)
+            np.testing.assert_array_equal(
+                np.asarray(got_ep).view(np.uint32),
+                np.asarray(ref_tp1).view(np.uint32),
+                err_msg=f"EP={ep} mismatch for mode={mode} case={cname}",
+            )
+        # Prefill == Decode (slice row 0 vs B=1)
+        got_b1 = _split_ep_fixed_combine(ye[:1], w[:1], ep=4, per_channel=per_channel)
+        np.testing.assert_array_equal(
+            np.asarray(got_b1).view(np.uint32),
+            np.asarray(ref_tp1[:1]).view(np.uint32),
+            err_msg=f"P!=D mismatch for mode={mode} case={cname}",
+        )
+        if cname == "outlier_1e6" and per_channel:
+            canon = PM.canon_moe_combine_f32(ye, w)
+            diff = np.abs(np.asarray(ref_tp1[:, 1:], np.float64) - np.asarray(canon[:, 1:], np.float64))
+            rel = np.linalg.norm(diff) / np.linalg.norm(np.asarray(canon[:, 1:], np.float64))
+            assert rel < 1e-6
+
+
+@pytest.mark.parametrize("fc_mode", ["1", "2"])
+def test_ozaki_and_hybrid_moe_tp1_vs_ep_fixed_combine_0ulp(fc_mode):
+    """End-to-end w8_oz2 & hybrid MXFP4 TP=1 vs EP=2 fixed combine stays 0-ULP."""
+    x, w13, w2, topw, topi = _ozaki_moe_problem(seed=1180)
+    per_ch = fc_mode == "2"
+    lin_cfg, down_cfg = (2, 1, 1), (2, 1, 1)
+    s13, p13 = PM.slice_moe_w_oz_ekn_jax(w13, lin_cfg[1])
+    s2, p2 = PM.slice_moe_w_oz_ekn_jax(w2, down_cfg[1])
+
+    y_tp1 = PM.ozaki_moe_forward_tp1(
+        x, topw, topi, s13, p13, s2, p2,
+        lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+        fixed_combine=fc_mode,
+    )
+    ye_r0 = PM.ozaki_moe_forward_ep_local(
+        x, topi, jnp.int32(0),
+        tuple(s[:4] for s in s13), p13[:4], tuple(s[:4] for s in s2), p2[:4],
+        lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+    )
+    ye_r1 = PM.ozaki_moe_forward_ep_local(
+        x, topi, jnp.int32(4),
+        tuple(s[4:] for s in s13), p13[4:], tuple(s[4:] for s in s2), p2[4:],
+        lin_cfg=lin_cfg, down_cfg=down_cfg, use_pallas=False,
+    )
+    wy0, sc0 = PM.fixed_moe_ep_local_scale_f32(ye_r0, topw, per_channel=per_ch)
+    wy1, sc1 = PM.fixed_moe_ep_local_scale_f32(ye_r1, topw, per_channel=per_ch)
+    sc_g = jnp.maximum(sc0, sc1)
+    q_g = PM.fixed_moe_ep_quantize_local_i32(wy0, sc_g, per_channel=per_ch) + (
+        PM.fixed_moe_ep_quantize_local_i32(wy1, sc_g, per_channel=per_ch)
+    )
+    y_ep2 = PM.fixed_moe_ep_dequant_f32(
+        q_g, sc_g, topk=topw.shape[1], per_channel=per_ch
+    )
+    np.testing.assert_array_equal(
+        np.asarray(y_ep2).view(np.uint32), np.asarray(y_tp1).view(np.uint32)
+    )

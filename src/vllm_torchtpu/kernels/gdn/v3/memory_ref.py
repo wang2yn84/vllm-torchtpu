@@ -320,14 +320,17 @@ class _GranuleStateRef(BaseBufferedRef):
     def _ckpt_state_idx(self, s_idx, ckpt):
         """Source block holding checkpoint `ckpt` of sequence `s_idx`.
 
-        With speculative decoding every checkpoint is an independent
-        source block, so the index is looked up rather than derived from a
-        base. Without it there is only checkpoint 0, in the slot's own
-        state block.
+        With an explicit checkpoint table (`ckpt_indices`), every checkpoint is
+        an independent source block looked up in `ckpt_indices[s_idx, ckpt]`.
+        Otherwise checkpoints are addressed relative to the slot's own state
+        block (`state_indices[s_idx] + ckpt`), supporting both non-negative
+        verify rollback offsets and negative draft-loop offsets (e.g. `-1`).
         """
         ckpt_indices = self.metadata_ref.s_idx_to_ckpt_indices
         if ckpt_indices is None:
-            return self.metadata_ref.s_idx_to_state_indices[s_idx]
+            return jnp.maximum(
+                self.metadata_ref.s_idx_to_state_indices[s_idx] + ckpt, 0
+            )
         return ckpt_indices[s_idx, ckpt]
 
 

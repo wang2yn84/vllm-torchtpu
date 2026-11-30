@@ -703,7 +703,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 hybrid_moe_forward_local,
                 hybrid_moe_forward_rowpar,
                 ozaki_bitkey_router_topk,
-                ozaki_moe_ep_combine,
+                ozaki_moe_ep_reduce_and_combine,
                 ozaki_moe_epilogue_combine_tp,
                 ozaki_moe_epilogue_ep_tp,
                 ozaki_moe_forward_ep_local,
@@ -750,13 +750,11 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                         ye_i32 = torch.zeros_like(ye_i32)
                 else:
                     ye_i32 = hybrid_moe_forward_local(x, topk_ids, start, layer)
-                if ep_active:
-                    ye_i32 = funcol.all_reduce(
-                        ye_i32, "sum", get_ep_group().device_group
-                    )
-                    if isinstance(ye_i32, funcol.AsyncCollectiveTensor):
-                        ye_i32 = funcol.wait_tensor(ye_i32)
-                return ozaki_moe_ep_combine(ye_i32, topk_weights)
+                return ozaki_moe_ep_reduce_and_combine(
+                    ye_i32,
+                    topk_weights,
+                    ep_dev_group=get_ep_group().device_group if ep_active else None,
+                )
 
             if use_ep and ep_size > 1 and moe_tp_size > 1:
                 assert layer._experts_start is not None
@@ -794,26 +792,26 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                     layer=layer,
                 )
                 # Only moe_tp_rank==0 emits bitcast int32 for this ep_rank's
-                # experts so AllReduce(SUM, int32) over the full EP group sums
-                # strictly disjoint expert bit patterns (0-ULP == TP=1, EP=1).
+                # experts so EP AllReduce sums strictly disjoint expert
+                # contributions (0-ULP == TP=1, EP=1).
                 if moe_tp_rank != 0:
                     ye_i32 = torch.zeros_like(ye_i32)
-                ep_dev_group = get_ep_group().device_group
-                ye_i32 = funcol.all_reduce(ye_i32, "sum", ep_dev_group)
-                if isinstance(ye_i32, funcol.AsyncCollectiveTensor):
-                    ye_i32 = funcol.wait_tensor(ye_i32)
-                return ozaki_moe_ep_combine(ye_i32, topk_weights)
+                return ozaki_moe_ep_reduce_and_combine(
+                    ye_i32,
+                    topk_weights,
+                    ep_dev_group=get_ep_group().device_group,
+                )
 
             if use_ep and ep_size > 1:
                 assert layer._experts_start is not None
                 ye_i32 = ozaki_moe_forward_ep_local(
                     x, topk_ids, layer._experts_start, layer
                 )
-                ep_dev_group = get_ep_group().device_group
-                ye_i32 = funcol.all_reduce(ye_i32, "sum", ep_dev_group)
-                if isinstance(ye_i32, funcol.AsyncCollectiveTensor):
-                    ye_i32 = funcol.wait_tensor(ye_i32)
-                return ozaki_moe_ep_combine(ye_i32, topk_weights)
+                return ozaki_moe_ep_reduce_and_combine(
+                    ye_i32,
+                    topk_weights,
+                    ep_dev_group=get_ep_group().device_group,
+                )
 
             if not use_ep and moe_tp_size > 1:
                 act_loc, mx_loc, order, sorted_e, group_sizes = (

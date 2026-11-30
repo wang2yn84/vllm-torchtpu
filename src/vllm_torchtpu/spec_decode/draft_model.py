@@ -49,6 +49,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.utils import replace_parameter
@@ -141,6 +142,51 @@ def compute_draft_catchup_slice(
     valid_prefix = min(int(prev_committed_len) + accepted, int(prev_kv_written_len))
     start = max(0, min(valid_prefix, end - 1))
     return start, end
+
+
+def compute_draft_mamba_read_offset(
+    *,
+    start: int,
+    prev_committed_len: int | None,
+    stride: int,
+) -> int:
+    """Compute draft Mamba checkpoint read offset for Step 0 catchup.
+
+    During the previous ``propose()``, draft Mamba wrote checkpoints for token
+    prefixes ``prev_committed_len + s`` into slots ``base + s`` for
+    ``s in 0 .. K-1``. On the next ``propose()``, Step 0 resumes at token index
+    ``start`` and writes the updated committed state back to ``base + 0``, so
+    it reads from ``base + (start - prev_committed_len)`` (0 on fresh prefill).
+    """
+    if prev_committed_len is None or start <= 0:
+        return 0
+    offset = int(start) - int(prev_committed_len)
+    if offset < 0 or offset >= stride:
+        raise ValueError(
+            f"Invalid draft Mamba rollback offset {offset} "
+            f"(start={start}, prev_committed_len={prev_committed_len}, stride={stride})."
+        )
+    return offset
+
+
+def build_draft_mamba_loop_read_offsets(
+    mamba_num_blocks: int,
+    stride: int,
+) -> np.ndarray:
+    """Build static read-offset table for draft loop steps ``s = 1 .. K-1``.
+
+    Slot 0 (null/sentinel) and every group base slot ``base + 0`` map to ``0``;
+    speculative checkpoint slots ``base + 1 .. base + stride - 1`` map to
+    ``-1`` so step ``s`` (with ``state_index = base + s``) reads ``base + s - 1``
+    and writes ``base + s`` without mutating any shared offset buffer.
+    """
+    arr = np.zeros(int(mamba_num_blocks), dtype=np.int32)
+    if stride > 1:
+        for base in range(1, int(mamba_num_blocks), int(stride)):
+            end = min(base + int(stride), int(mamba_num_blocks))
+            if base + 1 < end:
+                arr[base + 1 : end] = -1
+    return arr
 
 
 def alias_self_draft_weights(
@@ -437,7 +483,10 @@ class DraftModelProposer:
         self.draft_model: torch.nn.Module | None = None
         self.draft_vllm_config: VllmConfig = vllm_config
         self._draft_attn_layer_names: set[str] | None = None
+        self._draft_mamba_layer_names: set[str] = set()
         self._draft_kv_group_id: int | None = None
+        self._draft_mamba_loop_read_offsets_dev: torch.Tensor | None = None
+        self._draft_mamba_loop_read_offsets_key: tuple[int, int] | None = None
 
         # Delta-only draft KV tracking per active request.
         self._last_committed_len: dict[str, int] = {}
@@ -507,6 +556,9 @@ class DraftModelProposer:
         target_attn_layer_names = set(
             get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase).keys()
         )
+        target_mamba_layer_names = set(
+            get_layers_from_vllm_config(self.vllm_config, MambaBase).keys()
+        )
 
         draft_tp1_ctx = (
             _force_draft_tp1()
@@ -555,20 +607,34 @@ class DraftModelProposer:
         all_attn_layers = get_layers_from_vllm_config(
             self.vllm_config, AttentionLayerBase
         )
-        draft_attn_layer_names = set(all_attn_layers.keys()) - target_attn_layer_names
-        if not draft_attn_layer_names:
+        all_mamba_layers = get_layers_from_vllm_config(self.vllm_config, MambaBase)
+        draft_mamba_layer_names = set(all_mamba_layers.keys()) - target_mamba_layer_names
+        draft_attn_layer_names = (
+            set(all_attn_layers.keys()) - target_attn_layer_names
+        ) - draft_mamba_layer_names
+        if not draft_attn_layer_names and not draft_mamba_layer_names:
             raise RuntimeError(
-                "DraftModelProposer failed to register distinct draft attention layers "
-                "(got 0 new layers in static_forward_context)."
+                "DraftModelProposer failed to register distinct draft attention/Mamba "
+                "layers (got 0 new layers in static_forward_context)."
+            )
+        if draft_mamba_layer_names and getattr(self.runner, "_unified_kv_layout", False):
+            raise NotImplementedError(
+                "DraftModelProposer with Mamba/GDN layers requires the compact Mamba "
+                "layout (set TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0)."
             )
         for name in draft_attn_layer_names:
             all_attn_layers[name].is_draft_layer = True
+        for name in draft_mamba_layer_names:
+            all_mamba_layers[name].is_draft_layer = True
         self._draft_attn_layer_names = draft_attn_layer_names
+        self._draft_mamba_layer_names = draft_mamba_layer_names
         self._bind_compiled_helpers()
         logger.info(
-            "DraftModelProposer loaded (%s): %d draft attention layers registered.",
+            "DraftModelProposer loaded (%s): %d draft attention layers, "
+            "%d draft Mamba layers registered.",
             "self-draft" if self._self_draft else "separate-draft",
             len(draft_attn_layer_names),
+            len(draft_mamba_layer_names),
         )
 
     def _build_self_draft_model(
@@ -665,6 +731,33 @@ class DraftModelProposer:
                     return self._draft_kv_group_id
         raise RuntimeError("Could not find KV cache group for draft attention layers.")
 
+    def _get_draft_mamba_num_blocks(self) -> int:
+        ro = getattr(self.runner, "mamba_slot_read_offsets", None)
+        if ro is not None:
+            return int(ro.shape[0])
+        num_blocks = getattr(self.runner, "_mamba_num_blocks", None)
+        if num_blocks is not None and int(num_blocks) > 0:
+            return int(num_blocks)
+        stride = int(
+            getattr(self.runner, "_mamba_slot_stride", self.num_speculative_tokens + 1)
+        )
+        return int(self.runner.max_num_reqs) * stride + 1
+
+    def _get_draft_mamba_loop_read_offsets(
+        self, mamba_num_blocks: int, stride: int
+    ) -> torch.Tensor:
+        key = (int(mamba_num_blocks), int(stride))
+        if (
+            self._draft_mamba_loop_read_offsets_dev is None
+            or self._draft_mamba_loop_read_offsets_key != key
+        ):
+            arr = build_draft_mamba_loop_read_offsets(*key)
+            self._draft_mamba_loop_read_offsets_dev = torch.from_numpy(arr).to(
+                self.runner.device
+            )
+            self._draft_mamba_loop_read_offsets_key = key
+        return self._draft_mamba_loop_read_offsets_dev
+
     def _build_draft_attn_metadata(
         self,
         *,
@@ -673,6 +766,8 @@ class DraftModelProposer:
         seq_lens_dev: torch.Tensor,
         query_start_loc_dev: torch.Tensor,
         request_distribution_dev: torch.Tensor,
+        mamba_state_indices_dev: torch.Tensor | None = None,
+        mamba_slot_read_offsets_dev: torch.Tensor | None = None,
     ) -> dict[str, AttentionMetadata]:
         assert self._draft_attn_layer_names is not None
         md = AttentionMetadata(
@@ -681,8 +776,11 @@ class DraftModelProposer:
             seq_lens=seq_lens_dev,
             query_start_loc=query_start_loc_dev,
             request_distribution=request_distribution_dev,
+            mamba_state_indices=mamba_state_indices_dev,
+            mamba_slot_read_offsets=mamba_slot_read_offsets_dev,
         )
-        return {name: md for name in self._draft_attn_layer_names}
+        all_names = self._draft_attn_layer_names | self._draft_mamba_layer_names
+        return {name: md for name in all_names}
 
     def _run_draft_forward(
         self,
@@ -854,6 +952,7 @@ class DraftModelProposer:
         active_req_indices: list[int] = []
         active_req_ids: list[str] = []
         catchup_slices: list[tuple[int, int]] = []
+        prev_committed_list: list[int | None] = []
         n_now_list: list[int] = []
 
         for req_idx in range(num_reqs):
@@ -863,9 +962,10 @@ class DraftModelProposer:
             n_now = int(ib.num_tokens_no_spec[req_idx])
             if n_now <= 0 or n_now >= max_model_len:
                 continue
+            prev_committed = self._last_committed_len.get(req_id)
             start, end = compute_draft_catchup_slice(
                 n_now=n_now,
-                prev_committed_len=self._last_committed_len.get(req_id),
+                prev_committed_len=prev_committed,
                 prev_kv_written_len=self._draft_kv_written_len.get(req_id, 0),
                 max_model_len=max_model_len,
             )
@@ -874,6 +974,7 @@ class DraftModelProposer:
             active_req_indices.append(req_idx)
             active_req_ids.append(req_id)
             catchup_slices.append((start, end))
+            prev_committed_list.append(prev_committed)
             n_now_list.append(end)
 
         if not active_req_indices:
@@ -887,6 +988,34 @@ class DraftModelProposer:
         )
         attn_nr = self._draft_attn_num_reqs()
         dev = runner.device
+
+        has_draft_mamba = bool(self._draft_mamba_layer_names)
+        base_slots_list: list[int] = []
+        step0_mamba_offsets: list[int] = []
+        base_slots_cpu: np.ndarray | None = None
+        mamba_num_blocks = 0
+        mamba_stride = int(
+            getattr(runner, "_mamba_slot_stride", self.num_speculative_tokens + 1)
+        )
+        if has_draft_mamba:
+            slot_map = getattr(runner, "_mamba_slot_by_req_id", {})
+            mamba_num_blocks = self._get_draft_mamba_num_blocks()
+            base_slots_cpu = np.zeros(attn_nr, dtype=np.int32)
+            for row, (req_id, (st, _), pcl) in enumerate(
+                zip(active_req_ids, catchup_slices, prev_committed_list)
+            ):
+                base_slot = slot_map.get(req_id)
+                if base_slot is None:
+                    raise RuntimeError(
+                        f"DraftModelProposer: missing Mamba slot for req_id={req_id!r}."
+                    )
+                base_slots_list.append(int(base_slot))
+                base_slots_cpu[row] = int(base_slot)
+                step0_mamba_offsets.append(
+                    compute_draft_mamba_read_offset(
+                        start=st, prev_committed_len=pcl, stride=mamba_stride
+                    )
+                )
         all_greedy = bool(ib.all_greedy)
         sampling_generator = None if all_greedy else runner._get_sampling_generator()
         temps_dev = top_k_dev = top_p_dev = None
@@ -951,6 +1080,18 @@ class DraftModelProposer:
                     int(self.stats["step0_mixed_calls"]) + 1
                 )
 
+            mamba_si_dev = None
+            mamba_ro_dev = None
+            if has_draft_mamba:
+                assert base_slots_cpu is not None
+                mamba_ro_cpu = np.zeros(mamba_num_blocks, dtype=np.int32)
+                for b_slot, r_off in zip(base_slots_list, step0_mamba_offsets):
+                    mamba_ro_cpu[b_slot] = r_off
+                mamba_si_dev = torch.from_numpy(base_slots_cpu).to(
+                    dev, non_blocking=True
+                )
+                mamba_ro_dev = torch.from_numpy(mamba_ro_cpu).to(dev, non_blocking=True)
+
             attn_md = self._build_draft_attn_metadata(
                 positions_dev=torch.from_numpy(pos_cpu).to(dev, non_blocking=True),
                 block_tables_dev=bt_all_dev,
@@ -961,6 +1102,8 @@ class DraftModelProposer:
                 request_distribution_dev=torch.from_numpy(req_dist_cpu).to(
                     dev, non_blocking=True
                 ),
+                mamba_state_indices_dev=mamba_si_dev,
+                mamba_slot_read_offsets_dev=mamba_ro_dev,
             )
             step0_last_hidden = self._run_draft_forward(
                 torch.from_numpy(ids_cpu).to(dev, non_blocking=True),
@@ -1010,6 +1153,24 @@ class DraftModelProposer:
                         qsl_c = np.zeros(attn_nr + 1, dtype=np.int32)
                         qsl_c[1:] = q_len
                         rd_c = np.array([0, 0, 1], dtype=np.int32)
+                        mamba_si_c_dev = None
+                        mamba_ro_c_dev = None
+                        if has_draft_mamba:
+                            b_slot = base_slots_list[row]
+                            mamba_si_c = np.zeros(attn_nr, dtype=np.int32)
+                            mamba_si_c[0] = b_slot
+                            mamba_ro_c = np.zeros(mamba_num_blocks, dtype=np.int32)
+                            # Reset rollback offset to 0 on chunks >= 1 so each
+                            # continuation chunk reads base + 0 from the prior chunk.
+                            mamba_ro_c[b_slot] = (
+                                step0_mamba_offsets[row] if chunk_start == start else 0
+                            )
+                            mamba_si_c_dev = torch.from_numpy(mamba_si_c).to(
+                                dev, non_blocking=True
+                            )
+                            mamba_ro_c_dev = torch.from_numpy(mamba_ro_c).to(
+                                dev, non_blocking=True
+                            )
                         pos_d = torch.from_numpy(pos_c).to(dev, non_blocking=True)
                         md_c = self._build_draft_attn_metadata(
                             positions_dev=pos_d,
@@ -1023,6 +1184,8 @@ class DraftModelProposer:
                             request_distribution_dev=torch.from_numpy(rd_c).to(
                                 dev, non_blocking=True
                             ),
+                            mamba_state_indices_dev=mamba_si_c_dev,
+                            mamba_slot_read_offsets_dev=mamba_ro_c_dev,
                         )
                         h_c = self._run_draft_forward(
                             torch.from_numpy(ids_c).to(dev, non_blocking=True),
@@ -1067,6 +1230,21 @@ class DraftModelProposer:
                         cur += ql
                     qsl_c[sub_n:] = cur
                     rd_c = np.array([0, 0, sub_n], dtype=np.int32)
+                    mamba_si_sub_dev = None
+                    mamba_ro_sub_dev = None
+                    if has_draft_mamba:
+                        mamba_si_sub = np.zeros(attn_nr, dtype=np.int32)
+                        mamba_ro_sub = np.zeros(mamba_num_blocks, dtype=np.int32)
+                        for local_r, global_r in enumerate(sub_rows):
+                            b_slot = base_slots_list[global_r]
+                            mamba_si_sub[local_r] = b_slot
+                            mamba_ro_sub[b_slot] = step0_mamba_offsets[global_r]
+                        mamba_si_sub_dev = torch.from_numpy(mamba_si_sub).to(
+                            dev, non_blocking=True
+                        )
+                        mamba_ro_sub_dev = torch.from_numpy(mamba_ro_sub).to(
+                            dev, non_blocking=True
+                        )
                     bt_sub = self._stage_block_tables(
                         [active_req_indices[r] for r in sub_rows], attn_nr
                     )
@@ -1081,6 +1259,8 @@ class DraftModelProposer:
                         request_distribution_dev=torch.from_numpy(rd_c).to(
                             dev, non_blocking=True
                         ),
+                        mamba_state_indices_dev=mamba_si_sub_dev,
+                        mamba_slot_read_offsets_dev=mamba_ro_sub_dev,
                     )
                     h_c = self._run_draft_forward(
                         torch.from_numpy(ids_c).to(dev, non_blocking=True),
@@ -1149,6 +1329,12 @@ class DraftModelProposer:
             prev_tok_dev = d0_dev
             max_pos = max_model_len - 1
 
+            loop_mamba_ro_dev = (
+                self._get_draft_mamba_loop_read_offsets(mamba_num_blocks, mamba_stride)
+                if has_draft_mamba
+                else None
+            )
+
             for _step in range(1, k):
                 if use_compiled_adv:
                     (
@@ -1178,12 +1364,23 @@ class DraftModelProposer:
                         max_pos,
                         loop_padded_tokens,
                     )
+                loop_mamba_si_dev = None
+                if has_draft_mamba:
+                    assert base_slots_cpu is not None
+                    step_si_cpu = np.where(
+                        base_slots_cpu > 0, base_slots_cpu + _step, 0
+                    ).astype(np.int32)
+                    loop_mamba_si_dev = torch.from_numpy(step_si_cpu).to(
+                        dev, non_blocking=True
+                    )
                 loop_md = self._build_draft_attn_metadata(
                     positions_dev=loop_pos_dev,
                     block_tables_dev=bt_all_dev,
                     seq_lens_dev=cur_sl_dev,
                     query_start_loc_dev=loop_qsl_dev,
                     request_distribution_dev=loop_rd_dev,
+                    mamba_state_indices_dev=loop_mamba_si_dev,
+                    mamba_slot_read_offsets_dev=loop_mamba_ro_dev,
                 )
                 loop_hidden = self._run_draft_forward(
                     loop_ids_dev, loop_pos_dev, loop_md
@@ -1305,6 +1502,17 @@ class DraftModelProposer:
         sl_dev = torch.zeros(attn_nr, dtype=torch.int32, device=dev)
         qsl_dev = torch.zeros(attn_nr + 1, dtype=torch.int32, device=dev)
         rd_dev = torch.tensor([0, 0, 0], dtype=torch.int32, device=dev)
+        pre_mamba_si_dev = None
+        pre_mamba_ro_dev = None
+        if self._draft_mamba_layer_names:
+            mamba_stride = int(
+                getattr(runner, "_mamba_slot_stride", self.num_speculative_tokens + 1)
+            )
+            mamba_num_blocks = self._get_draft_mamba_num_blocks()
+            pre_mamba_si_dev = torch.zeros(attn_nr, dtype=torch.int32, device=dev)
+            pre_mamba_ro_dev = self._get_draft_mamba_loop_read_offsets(
+                mamba_num_blocks, mamba_stride
+            )
         for num_tokens in runner.num_tokens_paddings:
             ids_dev = torch.zeros(num_tokens, dtype=torch.int32, device=dev)
             pos_dev = torch.zeros(num_tokens, dtype=torch.int32, device=dev)
@@ -1314,6 +1522,8 @@ class DraftModelProposer:
                 seq_lens_dev=sl_dev,
                 query_start_loc_dev=qsl_dev,
                 request_distribution_dev=rd_dev,
+                mamba_state_indices_dev=pre_mamba_si_dev,
+                mamba_slot_read_offsets_dev=pre_mamba_ro_dev,
             )
             out = self._run_draft_forward(ids_dev, pos_dev, md)
             synchronize_tensors([out])

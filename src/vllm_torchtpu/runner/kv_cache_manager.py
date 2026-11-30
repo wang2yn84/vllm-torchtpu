@@ -261,6 +261,14 @@ class _CompactMambaSizing:
     num_mamba_groups: int
     group_size: int
     mamba_num_blocks: int
+    attn_per_tensor_bytes_override: int | None = None
+
+    @property
+    def attn_per_tensor_bytes(self) -> int:
+        """Attention block bytes per layer region across all attention groups."""
+        if self.attn_per_tensor_bytes_override is not None:
+            return self.attn_per_tensor_bytes_override
+        return self.num_attn_groups * self.attn_page_size_bytes
 
     @property
     def mamba_per_tensor_bytes(self) -> int:
@@ -275,7 +283,7 @@ class _CompactMambaSizing:
         """Attention blocks per layer that fit in `avail` next to the mamba
         slots; zero or negative when none do."""
         return (avail // self.group_size - self.mamba_per_tensor_bytes) // (
-            self.num_attn_groups * self.attn_page_size_bytes
+            self.attn_per_tensor_bytes
         )
 
 
@@ -1046,12 +1054,32 @@ class KVCacheManager:
                 "Attention layers in one model (e.g. an MLA target with a "
                 "plain-attention drafter)."
             )
-        if len(set(attn_pages)) > 1:
-            raise NotImplementedError(
-                "Hybrid (Mamba) KV cache sizing needs one attention page size; "
-                f"the attention layers have pages {sorted(set(attn_pages))} "
-                f"bytes at block size {block_size}."
-            )
+        multi_attn_pages = len(set(attn_pages)) > 1
+        if multi_attn_pages:
+            # Allow distinct physical attention page sizes only when every
+            # attention layer shares the same vLLM KV-cache grouping key
+            # (e.g. Zero-TIM presliced target FA + BF16 self-draft FA, where
+            # `is_draft` is excluded from spec equality and layers differ only
+            # by their TPU backing layout). Mixed geometries (different
+            # head_size, num_kv_heads, dtype, or sliding_window) stay rejected.
+            attn_grouping_keys = {
+                (
+                    isinstance(m, MLAAttention),
+                    isinstance(m, ChunkedLocalAttention),
+                    getattr(m, "num_kv_heads", 1),
+                    m.head_size,
+                    self._layer_kv_cache_dtype(m),
+                    getattr(m, "sliding_window", None),
+                )
+                for m in attn_modules
+            }
+            if len(attn_grouping_keys) > 1:
+                raise NotImplementedError(
+                    "Hybrid (Mamba) KV cache sizing needs one attention page size; "
+                    f"the attention layers have pages {sorted(set(attn_pages))} "
+                    f"bytes at block size {block_size}."
+                )
+            attn_page_size_bytes = max(attn_pages)
 
         # Compute the unpadded mamba page size from an actual mamba module's
         # spec (shapes × dtype-size), ignoring any existing padding.
@@ -1097,10 +1125,23 @@ class KVCacheManager:
         num_attn_groups = (num_attn + group_size - 1) // group_size
         num_mamba_groups = (num_mamba + group_size - 1) // group_size
 
-        uniform_page_size_bytes = (
-            num_attn_groups * attn_page_size_bytes
-            + num_mamba_groups * unpadded_mamba_page_size
-        )
+        if multi_attn_pages:
+            # Charge exact physical attention bytes across all layers (e.g.
+            # target Zero-TIM presliced FA + BF16 draft FA) spread across the
+            # `group_size` layer regions, while keeping `uniform_page_size_bytes`
+            # at least as large as the largest individual attention page.
+            attn_per_tensor_bytes = (sum(attn_pages) + group_size - 1) // group_size
+            uniform_page_size_bytes = (
+                max(attn_page_size_bytes, attn_per_tensor_bytes)
+                + num_mamba_groups * unpadded_mamba_page_size
+            )
+            attn_per_tensor_override: int | None = attn_per_tensor_bytes
+        else:
+            uniform_page_size_bytes = (
+                num_attn_groups * attn_page_size_bytes
+                + num_mamba_groups * unpadded_mamba_page_size
+            )
+            attn_per_tensor_override = None
 
         logger.info(
             "Hybrid KV cache: padding every layer spec to %d bytes "
@@ -1131,6 +1172,7 @@ class KVCacheManager:
             num_attn_groups,
             num_mamba_groups,
             group_size,
+            attn_per_tensor_bytes_override=attn_per_tensor_override,
         )
 
         # Fallback (compact layout not selected, e.g. a KV connector or
@@ -1175,6 +1217,8 @@ class KVCacheManager:
         num_attn_groups: int,
         num_mamba_groups: int,
         group_size: int,
+        *,
+        attn_per_tensor_bytes_override: int | None = None,
     ) -> None:
         """Cap mamba layers at `max_num_reqs + 1` recurrent slots so the freed
         HBM grows the attention pool.
@@ -1272,6 +1316,7 @@ class KVCacheManager:
             mamba_num_blocks=(
                 self.runner.max_num_reqs * self.runner._mamba_slot_stride + 1
             ),
+            attn_per_tensor_bytes_override=attn_per_tensor_bytes_override,
         )
         if pinned_blocks is not None:
             # The worker skips its profile run for a pinned count, and there
@@ -1323,10 +1368,7 @@ class KVCacheManager:
         # Total HBM = group_size regions, each holding num_attn_groups
         # attention blocks + num_mamba_groups mamba slots.
         attn_bytes = (
-            sizing.group_size
-            * sizing.num_attn_groups
-            * attn_num_blocks
-            * sizing.attn_page_size_bytes
+            sizing.group_size * attn_num_blocks * sizing.attn_per_tensor_bytes
         )
         mamba_bytes = sizing.group_size * sizing.mamba_per_tensor_bytes
         logger.info(

@@ -459,3 +459,112 @@ def test_propose_probabilistic_draft_probs_leviathan_exact():
     )
     assert out[0].tolist() == drafts[0] + [9]
     assert out[1].tolist() == drafts[1] + [10]
+
+
+def test_draft_mamba_rollback_offsets_and_loop_checkpoints():
+    """Verify Step 0 rollback offsets, loop -1 reads, null slot 0, and chunked reset."""
+    from vllm_torchtpu.spec_decode.draft_model import (
+        build_draft_mamba_loop_read_offsets,
+        compute_draft_mamba_read_offset,
+    )
+
+    # Pure helper checks (stride = K + 1 = 4)
+    assert compute_draft_mamba_read_offset(start=0, prev_committed_len=None, stride=4) == 0
+    assert compute_draft_mamba_read_offset(start=10, prev_committed_len=10, stride=4) == 0
+    assert compute_draft_mamba_read_offset(start=11, prev_committed_len=10, stride=4) == 1
+    assert compute_draft_mamba_read_offset(start=12, prev_committed_len=10, stride=4) == 2
+    with pytest.raises(ValueError, match="Invalid draft Mamba rollback offset"):
+        compute_draft_mamba_read_offset(start=14, prev_committed_len=10, stride=4)
+
+    loop_ro = build_draft_mamba_loop_read_offsets(mamba_num_blocks=9, stride=4)
+    assert loop_ro.tolist() == [0, 0, -1, -1, -1, 0, -1, -1, -1]
+
+    # Full proposer wiring with draft Mamba layers + compact slot pool
+    proposer, _, _ = _make_stub_proposer(
+        k=3, vocab=16, max_num_reqs=4, max_model_len=64, all_greedy=True
+    )
+    proposer._draft_mamba_layer_names = {"draft.mamba.0"}
+    proposer.runner._mamba_slot_stride = 4
+    proposer.runner._mamba_num_blocks = 17  # 4 * 4 + 1
+    proposer.runner.mamba_slot_read_offsets = torch.zeros(17, dtype=torch.int32)
+    proposer.runner._mamba_slot_by_req_id = {"r0": 1, "r1": 5}
+    proposer.runner.num_tokens_paddings = [8, 16]  # force chunked prefill if > 16
+
+    mamba_calls: list[dict] = []
+
+    def _recording_mamba_forward(input_ids_dev, positions_dev, attn_metadata):
+        assert "draft.mamba.0" in attn_metadata
+        md = attn_metadata["draft.mamba.0"]
+        mamba_calls.append(
+            {
+                "si": md.mamba_state_indices.tolist(),
+                "ro": md.mamba_slot_read_offsets.tolist(),
+                "ro_id": id(md.mamba_slot_read_offsets),
+                "seq_lens": md.seq_lens.tolist(),
+                "qsl": md.query_start_loc.tolist(),
+            }
+        )
+        return proposer.draft_model(input_ids_dev, positions_dev)
+
+    proposer._run_draft_forward = _recording_mamba_forward  # type: ignore[method-assign]
+    ib = proposer.runner.input_batch
+
+    # 1. Fresh prefill (r0 len 5, r1 len 4) -> Step 0 offsets=0, loop s=1,2 read -1
+    ib.num_reqs = 2
+    ib.req_ids[:2] = ["r0", "r1"]
+    ib.token_ids_cpu[0, :5] = [1, 2, 3, 4, 5]
+    ib.num_tokens_no_spec[0] = 5
+    ib.token_ids_cpu[1, :4] = [7, 8, 9, 10]
+    ib.num_tokens_no_spec[1] = 4
+    proposer.propose([[5], [10]])
+    assert len(mamba_calls) == 3
+    # Step 0: base slots [1, 5, 0, 0], offsets all 0
+    assert mamba_calls[0]["si"] == [1, 5, 0, 0]
+    assert mamba_calls[0]["ro"][0] == 0
+    assert mamba_calls[0]["ro"][1] == 0 and mamba_calls[0]["ro"][5] == 0
+    # Loop step 1: slots [2, 6, 0, 0], loop ro[0]==0, ro[2]==-1, ro[6]==-1
+    assert mamba_calls[1]["si"] == [2, 6, 0, 0]
+    assert mamba_calls[1]["ro"][0] == 0
+    assert mamba_calls[1]["ro"][2] == -1 and mamba_calls[1]["ro"][6] == -1
+    # Loop step 2: slots [3, 7, 0, 0], same immutable loop offset buffer
+    assert mamba_calls[2]["si"] == [3, 7, 0, 0]
+    assert mamba_calls[2]["ro_id"] == mamba_calls[1]["ro_id"]
+    assert mamba_calls[2]["ro"][3] == -1 and mamba_calls[2]["ro"][7] == -1
+
+    # 2. Mixed acceptance: r0 accepts a=2 (n_now=8 -> start=7, off=2), r1 accepts a=0 (n_now=5 -> start=4, off=0)
+    mamba_calls.clear()
+    ib.token_ids_cpu[0, 5:8] = [6, 7, 12]
+    ib.num_tokens_no_spec[0] = 8
+    ib.token_ids_cpu[1, 4:5] = [14]
+    ib.num_tokens_no_spec[1] = 5
+    proposer.propose([[6, 7, 12], [14]])
+    assert mamba_calls[0]["si"] == [1, 5, 0, 0]
+    assert mamba_calls[0]["ro"][1] == 2
+    assert mamba_calls[0]["ro"][5] == 0
+    assert mamba_calls[0]["ro"][0] == 0
+
+    # 3. Full accept a=K=3 on r0 (n_now=12 -> start=10, q_len=2, off=2) and a=1 on r1 (n_now=7 -> start=6, off=1)
+    mamba_calls.clear()
+    ib.token_ids_cpu[0, 8:12] = [13, 14, 15, 2]
+    ib.num_tokens_no_spec[0] = 12
+    ib.token_ids_cpu[1, 5:7] = [15, 3]
+    ib.num_tokens_no_spec[1] = 7
+    proposer.propose([[13, 14, 15, 2], [15, 3]])
+    assert mamba_calls[0]["ro"][1] == 2
+    assert mamba_calls[0]["ro"][5] == 1
+
+    # 4. Single long-prompt chunked prefill (> max_step_tokens=16): chunk 0 & chunk 1 both offset 0
+    proposer.discard_requests(["r0", "r1"])
+    mamba_calls.clear()
+    proposer.runner._mamba_slot_by_req_id["r_long"] = 9
+    ib.num_reqs = 1
+    ib.req_ids[0] = "r_long"
+    ib.token_ids_cpu[0, :20] = np.arange(20, dtype=np.int32)
+    ib.num_tokens_no_spec[0] = 20
+    proposer.propose([[19]])
+    # 2 prefill chunks + 2 loop steps = 4 forwards
+    assert len(mamba_calls) == 4
+    assert mamba_calls[0]["si"] == [9, 0, 0, 0] and mamba_calls[0]["ro"][9] == 0
+    assert mamba_calls[1]["si"] == [9, 0, 0, 0] and mamba_calls[1]["ro"][9] == 0
+    assert mamba_calls[2]["si"] == [10, 0, 0, 0] and mamba_calls[2]["ro"][10] == -1
+    assert mamba_calls[3]["si"] == [11, 0, 0, 0] and mamba_calls[3]["ro"][11] == -1

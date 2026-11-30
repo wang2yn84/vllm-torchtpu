@@ -3227,6 +3227,77 @@ class TestDenseAttentionBackend:
         with pytest.raises(NotImplementedError, match="one attention page size"):
             manager._update_mamba_page_size_padded(layers, 128)
 
+    def test_mamba_padding_rejects_different_sliding_window(self):
+        a = self._attn(num_kv_heads=2, head_size=256)
+        b = self._attn(num_kv_heads=2, head_size=256)
+        a.sliding_window = None
+        b.sliding_window = 512
+        layers = {
+            "a": a,
+            "b": b,
+            **{f"m{i}": DummyMamba() for i in range(3)},
+        }
+        for name in ("a", "b"):
+            layers[name].get_attn_backend.return_value = PallasAttentionBackend
+        manager = KVCacheManager(self._stub(layers))
+        with patch.object(
+            manager, "_attention_page_sizes", return_value=[1024, 2048]
+        ):
+            with pytest.raises(NotImplementedError, match="one attention page size"):
+                manager._update_mamba_page_size_padded(layers, 128)
+
+    def test_mamba_padding_allows_same_geometry_different_layout_pages(self):
+        # Qwen3.5 Zero-TIM presliced target FA + BF16 self-draft FA: identical
+        # vLLM grouping key, differing only by backing TPU layout page size.
+        layers = {
+            **{f"target.fa.{i}": self._attn(num_kv_heads=2, head_size=256) for i in range(10)},
+            **{f"draft.fa.{i}": self._attn(num_kv_heads=2, head_size=256) for i in range(10)},
+            **{f"m{i}": DummyMamba() for i in range(60)},
+        }
+        for name, mod in layers.items():
+            if name.startswith("target.fa."):
+                mod.is_draft_layer = False
+                mod.sliding_window = None
+                mod.get_attn_backend.return_value = PallasAttentionBackend
+            elif name.startswith("draft.fa."):
+                mod.is_draft_layer = True
+                mod.sliding_window = None
+                mod.get_attn_backend.return_value = PallasAttentionBackend
+        stub = self._stub(layers)
+        manager = KVCacheManager(stub)
+        target_page = 655360
+        draft_page = 131072
+        fake_pages = [target_page] * 10 + [draft_page] * 10
+        mamba_unpadded = DummyMamba().get_kv_cache_spec(stub.vllm_config).page_size_bytes
+        with (
+            patch.object(manager, "_attention_page_sizes", return_value=fake_pages),
+            patch.object(manager, "_maybe_select_compact_mamba_layout") as compact,
+            patch.object(manager, "_maybe_set_num_blocks_override"),
+        ):
+            manager._update_mamba_page_size_padded(layers, 128)
+
+        # group_size = 20, num_attn_groups = 1, num_mamba_groups = 3
+        expected_avg_attn = (10 * target_page + 10 * draft_page + 19) // 20
+        assert stub._hybrid_uniform_page_size_bytes == (
+            max(target_page, expected_avg_attn) + 3 * mamba_unpadded
+        )
+        compact.assert_called_once()
+        assert compact.call_args.kwargs["attn_per_tensor_bytes_override"] == expected_avg_attn
+        # Verify _CompactMambaSizing uses exact override rather than max_page.
+        from vllm_torchtpu.runner.kv_cache_manager import _CompactMambaSizing
+
+        sizing_exact = _CompactMambaSizing(
+            attn_page_size_bytes=target_page,
+            unpadded_mamba_page_size_bytes=mamba_unpadded,
+            num_attn_groups=1,
+            num_mamba_groups=3,
+            group_size=20,
+            mamba_num_blocks=257,
+            attn_per_tensor_bytes_override=expected_avg_attn,
+        )
+        avail = 20 * (3 * 257 * mamba_unpadded + 100 * expected_avg_attn)
+        assert sizing_exact.attn_blocks_that_fit(avail) == 100
+
 
 def test_get_kv_cache_spec_propagates_is_draft_layer_cpu(monkeypatch):
     monkeypatch.setattr(

@@ -627,10 +627,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         local_num_kq_heads = self.tp_head_geometry.local_num_kq_heads
         has_conv_bias = self.conv1d.bias is not None
         vllm_context = get_vllm_model_wrapper_context()
-        # The non-PCP op uses num_spec_tokens for verify/rollback. PCP is a
-        # prefill-only path admitted at the platform boundary; its widened
-        # conv-state tail is preserved by gdn_attention_core_tpu_pcp_prefill.
-        num_spec_tokens = self.num_spec
+        # The non-PCP op uses num_spec_tokens for verify/rollback. Draft-model
+        # GDN layers run 1-token / catchup forwards with explicit per-slot
+        # rollback offsets and write a single checkpoint per call (`window=1`).
+        # Check `runner_type == "draft"` rather than `is_draft_layer` because
+        # `__init__` constructs `self.gdn_op` before `DraftModelProposer` stamps
+        # `is_draft_layer = True`, while keeping `self.num_spec` intact so draft
+        # and target declare identical `MambaSpec` shapes.
+        model_config = getattr(vllm_context.vllm_config, "model_config", None)
+        is_draft_runner = getattr(model_config, "runner_type", None) == "draft"
+        num_spec_tokens = 0 if is_draft_runner else self.num_spec
 
         def _fake_gdn(mixed_qkv, _b, _a, conv_state, recurrent_state, *args, **kwargs):
             num_tokens = mixed_qkv.size(0)
@@ -785,7 +791,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # mode with one state checkpoint per window position kept inside
         # the request's state block; rejected drafts are rolled back by
         # checkpoint selection (see TPUModelRunner.mamba_slot_read_offsets).
-        num_spec_tokens = self.num_spec
+        # Draft-model GDN layers always write a single checkpoint (`window=1`).
+        model_config = getattr(vllm_config, "model_config", None)
+        is_draft_runner = getattr(model_config, "runner_type", None) == "draft"
+        num_spec_tokens = 0 if is_draft_runner else self.num_spec
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a

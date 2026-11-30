@@ -801,6 +801,144 @@ def canon_moe_combine_f32(
     return OZ.ftz_f32(s[:, 0, :])
 
 
+# ==================== Fixed-Point EP Pre-Combine (0-ULP) =====================
+
+
+def _fixed_combine_q_bits(topk: int) -> int:
+    """Fractional bits relative to 2^e_raw guaranteeing |sum_k q_k| <= 2^30.
+
+    Each weighted slot satisfies |wy| < 2^(e_raw + 1), so scaling by
+    2^(q_bits - e_raw) yields |q_slot| <= 2^(q_bits + 1), and summing at most
+    `topk <= 2^ceil_log2` slots yields |q_sum| <= 2^(q_bits + 1 + ceil_log2)
+    <= 2^30 < INT32_MAX (zero int32 overflow across all EP splits).
+    """
+    ceil_log2 = max(1, (int(topk) - 1).bit_length())
+    return 29 - ceil_log2
+
+
+def _two_step_pow2_scale(x: jax.Array, shift_i32: jax.Array) -> jax.Array:
+    """Multiply `x` by `2**shift_i32` without intermediate overflow/FTZ.
+
+    Splitting `shift` in `[-152, +152]` into `s1 = shift >> 1` and
+    `s2 = shift - s1` keeps both exponents inside `[-76, +76]`, strictly within
+    normal IEEE-754 float32 power-of-2 range even for `e_raw = -126` rows.
+    """
+    s1 = jnp.right_shift(shift_i32, jnp.int32(1))
+    s2 = shift_i32 - s1
+    return (x * OZ.pow2_f32(s1)) * OZ.pow2_f32(s2)
+
+
+def _decode_fixed_scale(
+    scale_global: jax.Array, *, q_bits: int, per_channel: bool
+) -> tuple[jax.Array, jax.Array]:
+    """Decode `AllReduce(MAX)` scale into `(nz_mask, shift_i32)`."""
+    if per_channel:
+        e_biased = scale_global.astype(jnp.int32)
+    else:
+        bits = lax.bitcast_convert_type(scale_global.astype(jnp.float32), jnp.int32)
+        e_biased = jnp.bitwise_and(
+            jnp.right_shift(bits, jnp.int32(23)), jnp.int32(0xFF)
+        )
+    nz = e_biased > jnp.int32(0)
+    e_raw = jnp.where(nz, e_biased - jnp.int32(127), jnp.int32(0))
+    shift = jnp.where(nz, jnp.int32(q_bits) - e_raw, jnp.int32(0))
+    return nz, shift
+
+
+def fixed_moe_ep_local_scale_f32(
+    ye_slots_i32: jax.Array,
+    topk_weights_f32: jax.Array,
+    *,
+    per_channel: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """EP fixed-point combine stage 1: weight local slots + local scale max.
+
+    Returns `(wy_local [M, K, H] f32, scale_local)` where `scale_local` is
+    `[M]` float32 (`per_channel=False`) or `[M, H]` bfloat16 biased IEEE
+    exponents `0..255` (`per_channel=True`; every integer in `[0, 255]` is
+    represented exactly in bfloat16 and avoids XLA TPU `uint8` `pmax`).
+    """
+    ye_f32 = lax.bitcast_convert_type(ye_slots_i32, jnp.float32)
+    wy = OZ.ftz_f32(ye_f32 * topk_weights_f32[:, :, None])
+    if per_channel:
+        amax = jnp.max(jnp.abs(wy), axis=1)  # [M, H]
+        eb = jnp.bitwise_and(
+            jnp.right_shift(lax.bitcast_convert_type(amax, jnp.int32), jnp.int32(23)),
+            jnp.int32(0xFF),
+        )
+        return wy, eb.astype(jnp.bfloat16)
+    return wy, jnp.max(jnp.abs(wy), axis=(1, 2))
+
+
+def fixed_moe_ep_quantize_local_i32(
+    wy_local_f32: jax.Array,
+    scale_global: jax.Array,
+    *,
+    per_channel: bool = False,
+) -> jax.Array:
+    """EP fixed-point combine stage 2: quantize & pre-sum local slots -> `[M, H]` int32."""
+    topk = wy_local_f32.shape[1]
+    q_bits = _fixed_combine_q_bits(topk)
+    nz, shift = _decode_fixed_scale(
+        scale_global, q_bits=q_bits, per_channel=per_channel
+    )
+    shift_3d = shift[:, None, :] if per_channel else shift[:, None, None]
+    nz_3d = nz[:, None, :] if per_channel else nz[:, None, None]
+    scaled = _two_step_pow2_scale(wy_local_f32, shift_3d)
+    q_slots = jnp.where(nz_3d, jnp.rint(scaled).astype(jnp.int32), jnp.int32(0))
+    return jnp.sum(q_slots, axis=1, dtype=jnp.int32)
+
+
+def fixed_moe_ep_dequant_f32(
+    q_global_i32: jax.Array,
+    scale_global: jax.Array,
+    *,
+    topk: int,
+    per_channel: bool = False,
+) -> jax.Array:
+    """EP fixed-point combine stage 3: dequantize summed `[M, H]` int32 -> `[M, H]` f32."""
+    q_bits = _fixed_combine_q_bits(topk)
+    nz, shift = _decode_fixed_scale(
+        scale_global, q_bits=q_bits, per_channel=per_channel
+    )
+    shift_2d = shift if per_channel else shift[:, None]
+    nz_2d = nz if per_channel else nz[:, None]
+    out = _two_step_pow2_scale(q_global_i32.astype(jnp.float32), -shift_2d)
+    return jnp.where(nz_2d, OZ.ftz_f32(out), jnp.float32(0.0))
+
+
+def canon_moe_combine_fixed_f32(
+    ye_slots_f32: jax.Array,
+    topk_weights_f32: jax.Array,
+    *,
+    per_channel: bool = False,
+) -> jax.Array:
+    """Single-rank fixed-point MoE combine (0-ULP identical to EP>1 fixed combine)."""
+    ye_i32 = lax.bitcast_convert_type(OZ.ftz_f32(ye_slots_f32), jnp.int32)
+    wy, scale = fixed_moe_ep_local_scale_f32(
+        ye_i32, topk_weights_f32, per_channel=per_channel
+    )
+    q_sum = fixed_moe_ep_quantize_local_i32(wy, scale, per_channel=per_channel)
+    return fixed_moe_ep_dequant_f32(
+        q_sum, scale, topk=ye_slots_f32.shape[1], per_channel=per_channel
+    )
+
+
+def _dispatch_moe_combine_f32(
+    ye_slots_f32: jax.Array,
+    topk_weights_f32: jax.Array,
+    *,
+    fixed_combine: str = "0",
+) -> jax.Array:
+    if fixed_combine == "0":
+        return canon_moe_combine_f32(ye_slots_f32, topk_weights_f32)
+    if fixed_combine in ("1", "2"):
+        return canon_moe_combine_fixed_f32(
+            ye_slots_f32, topk_weights_f32, per_channel=(fixed_combine == "2")
+        )
+    raise ValueError(f"Unknown fixed_combine={fixed_combine!r}")
+
+
 # ==================== End-to-End MoE Forward Building Blocks =================
 
 
@@ -819,6 +957,7 @@ def ozaki_moe_forward_tp1(
     w13_bias: jax.Array | None = None,
     w2_bias: jax.Array | None = None,
     pallas_silu: bool = False,
+    fixed_combine: str = "0",
 ) -> jax.Array:
     """Fused TP=1 non-EP Zero-TIM MoE forward returning `[M, H]` float32."""
     m = x_bf16.shape[0]
@@ -908,7 +1047,9 @@ def ozaki_moe_forward_tp1(
         .set(ye_sorted)
         .reshape(m, topk, ye_sorted.shape[-1])
     )
-    return canon_moe_combine_f32(ye_slots, topk_weights_f32)
+    return _dispatch_moe_combine_f32(
+        ye_slots, topk_weights_f32, fixed_combine=fixed_combine
+    )
 
 
 def ozaki_moe_w13_act_tp(
@@ -1021,6 +1162,7 @@ def ozaki_moe_epilogue_combine_tp(
     topk_weights_f32: jax.Array,
     *,
     w2_bias: jax.Array | None = None,
+    fixed_combine: str = "0",
 ) -> jax.Array:
     """TP > 1 stage 3: exact FP32 epilogue on summed int32 partials + combine."""
     m, topk = topk_weights_f32.shape
@@ -1038,7 +1180,9 @@ def ozaki_moe_epilogue_combine_tp(
         .set(ye_sorted)
         .reshape(m, topk, ye_sorted.shape[-1])
     )
-    return canon_moe_combine_f32(ye_slots, topk_weights_f32)
+    return _dispatch_moe_combine_f32(
+        ye_slots, topk_weights_f32, fixed_combine=fixed_combine
+    )
 
 
 def ozaki_moe_forward_ep_local(
@@ -2835,6 +2979,8 @@ def hybrid_moe_forward_tp1_jax(
     w2_main: tuple[jax.Array, ...],
     w2_desc: jax.Array,
     w2_fb_mx: jax.Array,
+    *,
+    fixed_combine: str = "0",
     **kwargs,
 ) -> jax.Array:
     """TP=1 non-EP Hybrid Zero-TIM 2.0 MoE -> `[M, H]` float32 (P87 contract)."""
@@ -2842,4 +2988,7 @@ def hybrid_moe_forward_tp1_jax(
         x_bf16, topk_ids_i32, jnp.int32(0), w13_main, w13_desc, w13_fb_mx,
         w2_main, w2_desc, w2_fb_mx, **kwargs,
     )
-    return ozaki_moe_ep_combine_f32(ye_i32, topk_weights_f32)
+    ye_f32 = lax.bitcast_convert_type(ye_i32, jnp.float32)
+    return _dispatch_moe_combine_f32(
+        ye_f32, topk_weights_f32, fixed_combine=fixed_combine
+    )

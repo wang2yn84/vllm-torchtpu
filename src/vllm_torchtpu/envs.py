@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     TPU_ZERO_TIM_PALLAS_SILU: bool = False
     TPU_ZERO_TIM_CERTISUM_DEDUP: bool = False
     TPU_ZERO_TIM_CERTISUM_COLFB: bool = False
+    TPU_ZERO_TIM_EP_FIXED_COMBINE: str = "0"
     VLLM_TPU_DRAFT_SYNC_TIMING: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
@@ -1400,6 +1401,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # failing element lies outside it). Bitwise identical; default False.
     "TPU_ZERO_TIM_CERTISUM_COLFB": env_bool(
         "TPU_ZERO_TIM_CERTISUM_COLFB", default=False
+    ),
+    # Zero-TIM MoE only: fixed-point EP pre-combine reducing the EP AllReduce
+    # payload from [M, topk, H] int32 to [M, H] int32 while staying 0-ULP
+    # across TP=1 / EP=1 / EP>1 and Prefill == Decode:
+    #   "0" (default): legacy bitcast [M, topk, H] int32 AllReduce + binary-tree FP32 combine.
+    #   "1": token-scalar AllReduce(MAX, f32) [M] + fixed-point AllReduce(SUM, int32) [M, H] (8x smaller).
+    #   "2": per-channel AllReduce(MAX, bf16) [M, H] + fixed-point AllReduce(SUM, int32) [M, H] (5.33x smaller, outlier-immune).
+    "TPU_ZERO_TIM_EP_FIXED_COMBINE": env_with_choices(
+        "TPU_ZERO_TIM_EP_FIXED_COMBINE", "0", ["0", "1", "2"]
     ),
     # DraftModelProposer only: insert TPU sync barriers around step0/loop/d2h
     # timing breakdown counters (profiling opt-in; default False).
