@@ -1936,6 +1936,9 @@ def ozaki_moe_ep_combine(
 #   Var A (BF16 weight cache):   w_a = decoded bf16 [E, K, N], w_b = dummy [1] u32
 #   Var B (4.25-bit packed HBM): w_a = wp u32 [E, K_pad//8, N_pad],
 #                                w_b = ws u32 [E, K_pad//32, N_pad]
+#     TPU_ZERO_TIM_MXFP4_WS_PACK=1:  w_b = ws4 u32 [E, K_pad//128, N_pad]
+#                                (4 E8M0 bytes per word; kernels detect the
+#                                layout from the shapes, outputs bitwise equal)
 # so every hybrid op has one signature for both variants and never copies
 # weights per call.
 
@@ -1953,15 +1956,33 @@ def _hyb_w_main(w_a: jax.Array, w_b: jax.Array, packed: bool) -> tuple[jax.Array
     return (w_a, w_b) if packed else (w_a,)
 
 
-def _ensure_hyb_prep_op(packed: bool, scale_mode: str, had32: bool) -> Any:
-    key = ("hyb_prep", packed, scale_mode, had32)
+def _hyb_ws_pack4(packed: bool) -> bool:
+    """Var B only: store 4 E8M0 scale bytes per uint32 (TPU_ZERO_TIM_MXFP4_WS_PACK)."""
+    return bool(packed and envs.TPU_ZERO_TIM_MXFP4_WS_PACK)
+
+
+def _hyb_ws_rows(k_pad: int, ws_pack4: bool) -> int:
+    return k_pad // (PM.MXFP4_BLOCK * (PM.MXFP4_WS_PACK if ws_pack4 else 1))
+
+
+def _ensure_hyb_prep_op(
+    packed: bool, scale_mode: str, had32: bool, ws_pack4: bool = False
+) -> Any:
+    key = ("hyb_prep", packed, scale_mode, had32, ws_pack4)
     if key in _ops:
         return _ops[key]
-    tag = f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}"
+    tag = (
+        f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}"
+        f"{'_ws4' if ws_pack4 else ''}"
+    )
 
     def _fn(w_ekn: jax.Array) -> tuple[jax.Array, ...]:
         w_main, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(
-            w_ekn, scale_mode=scale_mode, use_fwht32=had32, packed=packed
+            w_ekn,
+            scale_mode=scale_mode,
+            use_fwht32=had32,
+            packed=packed,
+            ws_pack4=ws_pack4,
         )
         if packed:
             return w_main[0], w_main[1], blk, fbmx
@@ -1974,7 +1995,11 @@ def _ensure_hyb_prep_op(packed: bool, scale_mode: str, had32: bool) -> Any:
             kp = -(-k // PM.MXFP4_K_ALIGN) * PM.MXFP4_K_ALIGN
             np_ = -(-n // PM.MXFP4_N_ALIGN) * PM.MXFP4_N_ALIGN
             wa = torch.empty((e, kp // 8, np_), device=w.device, dtype=torch.uint32)
-            wb = torch.empty((e, kp // 32, np_), device=w.device, dtype=torch.uint32)
+            wb = torch.empty(
+                (e, _hyb_ws_rows(kp, ws_pack4), np_),
+                device=w.device,
+                dtype=torch.uint32,
+            )
         else:
             wa = torch.empty((e, k, n), device=w.device, dtype=torch.bfloat16)
             wb = torch.empty((1,), device=w.device, dtype=torch.uint32)
@@ -2274,11 +2299,15 @@ def _hyb_all_gather(t: torch.Tensor, dim: int, grp: Any) -> torch.Tensor:
 
 
 def _hyb_prep_cpu(
-    w_ekn: torch.Tensor, packed: bool, scale_mode: str, had32: bool
+    w_ekn: torch.Tensor,
+    packed: bool,
+    scale_mode: str,
+    had32: bool,
+    ws_pack4: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     w_j = jnp.asarray(w_ekn.float().cpu().numpy(), dtype=jnp.bfloat16)
     w_main, blk, fbmx = PM.prepare_mxfp4_expert_weights_jax(
-        w_j, scale_mode=scale_mode, use_fwht32=had32, packed=packed
+        w_j, scale_mode=scale_mode, use_fwht32=had32, packed=packed, ws_pack4=ws_pack4
     )
 
     def _t(a: jax.Array) -> torch.Tensor:
@@ -2319,14 +2348,19 @@ def preslice_moe_hybrid_mxfp4_weights(
     per-expert descriptor is AllReduced (MAX); w2 is row-parallel (K-sharded),
     so its block descriptors are AllGathered along K and its fallback column
     amax is AllReduced (MAX). The certificate is thus identical to TP=1.
+
+    Var B HBM per local expert (K_pad = ceil(K/256)*256, N_pad = ceil(N/128)*128):
+    wp = K_pad*N_pad/2 bytes; ws = K_pad*N_pad/8 bytes (one E8M0 per uint32) or
+    K_pad*N_pad/32 bytes with TPU_ZERO_TIM_MXFP4_WS_PACK=1 (5 -> 4.25 bit/weight).
     """
     spec = _active_spec()
     packed, scale_mode, had32, _ = _hyb_flags(spec)
+    ws_pack4 = _hyb_ws_pack4(packed)
 
     def _prep(w: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if _is_tpu(w):
-            return _ensure_hyb_prep_op(packed, scale_mode, had32)(w)
-        return _hyb_prep_cpu(w, packed, scale_mode, had32)
+            return _ensure_hyb_prep_op(packed, scale_mode, had32, ws_pack4)(w)
+        return _hyb_prep_cpu(w, packed, scale_mode, had32, ws_pack4)
 
     w13_a, w13_b, blk13, fb13 = _prep(w13_ekn)
     w2_a, w2_b, blk2, fb2 = _prep(w2_ekn)
@@ -2361,7 +2395,7 @@ def preslice_moe_hybrid_mxfp4_weights(
 def prebuild_zero_tim_hybrid_moe_ops(*, topk: int, n13: int, h: int) -> None:
     spec = _active_spec()
     packed, scale_mode, had32, use_pallas = _hyb_flags(spec)
-    _ensure_hyb_prep_op(packed, scale_mode, had32)
+    _ensure_hyb_prep_op(packed, scale_mode, had32, _hyb_ws_pack4(packed))
     _ensure_hyb_desc_op()
     _ensure_hyb_local_op(packed, scale_mode, had32, use_pallas, n13, h)
     _ensure_hyb_w13_act_op(packed, scale_mode, had32, use_pallas, n13)
