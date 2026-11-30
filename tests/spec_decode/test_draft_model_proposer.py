@@ -158,7 +158,8 @@ def _make_moe_layer(e: int, inter: int, hidden: int, *, meta: bool):
     layer.w2_weight = nn.Parameter(
         torch.randn(e, hidden, inter, dtype=torch.bfloat16, device=dev), requires_grad=False
     )
-    layer.register_buffer("_experts_start", torch.zeros((), dtype=torch.int32, device=dev))
+    if not meta:
+        layer.register_buffer("_experts_start", torch.zeros((), dtype=torch.int32, device=dev))
     layer.moe_config = SimpleNamespace(
         experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
     )

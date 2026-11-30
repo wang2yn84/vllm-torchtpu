@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     TPU_ZERO_TIM_PRESLICED_KV: bool = False
     TPU_ZERO_TIM_FREE_BF16: bool = False
     TPU_ZERO_TIM_MXFP4_WS_PACK: bool = False
+    TPU_ZERO_TIM_MXFP4_LARGE_TILE: bool = False
     TPU_ZERO_TIM_PALLAS_SILU: bool = False
     TPU_ZERO_TIM_CERTISUM_DEDUP: bool = False
     TPU_ZERO_TIM_CERTISUM_COLFB: bool = False
@@ -1376,6 +1377,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of [E, K_pad//32, N]): 4x less scale HBM (5 -> 4.25 bit/weight).
     # Bitwise identical outputs.
     "TPU_ZERO_TIM_MXFP4_WS_PACK": env_bool("TPU_ZERO_TIM_MXFP4_WS_PACK", default=False),
+    # Hybrid MXFP4 Var B (hybrid_mxfp4_b*) only: use bk=512 (when K_pad % 512 == 0)
+    # and tn=512 (when N_pad % 512 == 0) tiles in pallas_mxfp4_gmm (1.47-1.72x faster
+    # on v7x; 0-ULP identical on all CertiSum-certified rows). Default False.
+    "TPU_ZERO_TIM_MXFP4_LARGE_TILE": env_bool(
+        "TPU_ZERO_TIM_MXFP4_LARGE_TILE", default=False
+    ),
     # Zero-TIM MoE only: run the canonical SwiGLU (ozaki_ops.silu_mul_sw) as the
     # fused Mosaic Pallas kernel pallas_ozaki.pallas_silu_mul_sw instead of the
     # XLA optimization_barrier chain. Bitwise identical; default False.

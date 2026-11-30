@@ -2205,6 +2205,7 @@ def mxfp4_fast_gmm_jax(
     packed: bool,
     use_pallas: bool,
     n_dim: int,
+    large_tile: bool = False,
 ) -> jax.Array:
     """CertiSum fast path: exact for certified rows on any FP32-accumulating MXU."""
     k_dim = a_dec_bf16.shape[1]
@@ -2212,12 +2213,17 @@ def mxfp4_fast_gmm_jax(
         wp, ws = w_main
         if use_pallas:
             k_pad = wp.shape[1] * 8
+            n_pad = wp.shape[2]
             a_in = (
                 jnp.pad(a_dec_bf16, ((0, 0), (0, k_pad - k_dim)))
                 if k_pad != k_dim
                 else a_dec_bf16
             )
-            return pallas_mxfp4_gmm(a_in, wp, ws, group_sizes)[:, :n_dim]
+            bk = 512 if (large_tile and k_pad % 512 == 0) else None
+            tn = 512 if (large_tile and n_pad % 512 == 0) else None
+            return pallas_mxfp4_gmm(
+                a_in, wp, ws, group_sizes, bk=bk, tn=tn
+            )[:, :n_dim]
         w_dec = unpack_mxfp4_u32_ekn_jax(wp, ws, k_dim, n_dim)
     else:
         (w_dec,) = w_main
@@ -2409,6 +2415,7 @@ def certisum_mxfp4_gmm_jax(
     bias_en: jax.Array | None = None,
     certisum_dedup: bool = False,
     colfb: tuple[jax.Array, jax.Array] | None = None,
+    large_tile: bool = False,
 ) -> jax.Array:
     """Full-K grouped CertiSum MXFP4 GEMM (TP=1, EP, or column-parallel shards).
 
@@ -2424,6 +2431,7 @@ def certisum_mxfp4_gmm_jax(
             *q, w_main, exp_desc, w_fb_mx, sorted_eids, group_sizes, n_valid,
             n_dim=n_dim, packed=packed, use_pallas=use_pallas,
             out_bf16=out_bf16, bias_en=bias_en, colfb=colfb,
+            large_tile=large_tile,
         )
     r_dim = a_bf16.shape[0]
     _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(
@@ -2436,7 +2444,8 @@ def certisum_mxfp4_gmm_jax(
     row_pass = certisum_row_pass_jax(a_blk, exp_desc, sorted_eids)
     fail = valid & (~row_pass)
     y_fast = mxfp4_fast_gmm_jax(
-        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
+        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas,
+        n_dim=n_dim, large_tile=large_tile,
     )
     mx_a = jnp.max(jnp.abs(OZ.ftz_f32(a_f32)), axis=-1)
 
@@ -2493,6 +2502,7 @@ def _certisum_mxfp4_gmm_from_quant(
     bias_en: jax.Array | None,
     a_f32_idx: jax.Array | None = None,
     colfb: tuple[jax.Array, jax.Array] | None = None,
+    large_tile: bool = False,
 ) -> jax.Array:
     """`certisum_mxfp4_gmm_jax` body on pre-quantized sorted rows.
 
@@ -2512,7 +2522,8 @@ def _certisum_mxfp4_gmm_from_quant(
     row_pass = certisum_row_pass_from_desc_jax(a_desc, exp_desc, sorted_eids)
     fail = valid & (~row_pass)
     y_fast = mxfp4_fast_gmm_jax(
-        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
+        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas,
+        n_dim=n_dim, large_tile=large_tile,
     )
 
     def _full_fb(_):
@@ -2570,6 +2581,7 @@ def certisum_mxfp4_rowpar_stage_a_jax(
     use_fwht32: bool = False,
     use_pallas: bool = True,
     certisum_dedup: bool = False,
+    large_tile: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Local K-shard: fast partial `[R, N]` f32, block desc `[4, R, nb_loc]`, amax `[R]`.
 
@@ -2586,7 +2598,8 @@ def certisum_mxfp4_rowpar_stage_a_jax(
     else:
         _, _, a_f32, a_bf, a_blk = mxfp4_quantize_blocks_jax(a_bf16_loc, **qkw)
     y_fast = mxfp4_fast_gmm_jax(
-        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas, n_dim=n_dim
+        a_bf, w_main, group_sizes, packed=packed, use_pallas=use_pallas,
+        n_dim=n_dim, large_tile=large_tile,
     )
     mx_a = jnp.max(jnp.abs(OZ.ftz_f32(a_f32)), axis=-1)
     return y_fast, a_blk, mx_a
@@ -2702,6 +2715,7 @@ def hybrid_moe_w13_act_jax(
     pallas_silu: bool = False,
     certisum_dedup: bool = False,
     w13_colfb: tuple[jax.Array, jax.Array] | None = None,
+    large_tile: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Local experts: CertiSum w13 -> canonical SwiGLU.
 
@@ -2725,6 +2739,7 @@ def hybrid_moe_w13_act_jax(
             w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
             n_dim=n13, packed=packed, use_pallas=use_pallas, out_bf16=True,
             bias_en=w13_bias, a_f32_idx=tok_idx, colfb=w13_colfb,
+            large_tile=large_tile,
         )
     else:
         a_sorted = OZ.ftz_bf16(x_bf16)[tok_idx]
@@ -2732,6 +2747,7 @@ def hybrid_moe_w13_act_jax(
             a_sorted, w13_main, w13_desc, w13_fb_mx, sorted_e, group_sizes, n_local,
             n_dim=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
             use_pallas=use_pallas, out_bf16=True, bias_en=w13_bias, colfb=w13_colfb,
+            large_tile=large_tile,
         )
     act = PO.silu_mul_sw_dispatch(gu, use_pallas=pallas_silu)
     valid = jnp.arange(act.shape[0], dtype=jnp.int32) < n_local
@@ -2783,6 +2799,7 @@ def hybrid_moe_forward_local_jax(
     certisum_dedup: bool = False,
     w13_colfb: tuple[jax.Array, jax.Array] | None = None,
     w2_colfb: tuple[jax.Array, jax.Array] | None = None,
+    large_tile: bool = False,
 ) -> jax.Array:
     """Full-K local-expert Hybrid MoE (TP=1 or EP) -> disjoint int32 `[M, topk, H]`.
 
@@ -2796,12 +2813,14 @@ def hybrid_moe_forward_local_jax(
         n13=n13, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
         use_pallas=use_pallas, w13_bias=w13_bias, pallas_silu=pallas_silu,
         certisum_dedup=certisum_dedup, w13_colfb=w13_colfb,
+        large_tile=large_tile,
     )
     ye = certisum_mxfp4_gmm_jax(
         act, w2_main, w2_desc, w2_fb_mx, sorted_e, group_sizes, n_local,
         n_dim=h_dim, packed=packed, scale_mode=scale_mode, use_fwht32=use_fwht32,
         use_pallas=use_pallas, out_bf16=False, bias_en=w2_bias,
         certisum_dedup=certisum_dedup, colfb=w2_colfb,
+        large_tile=large_tile,
     )
     return hybrid_scatter_slots_i32(ye, order, is_local, num_tokens=m, topk=topk)
 

@@ -2010,6 +2010,11 @@ def _hyb_ws_pack4(packed: bool) -> bool:
     return bool(packed and envs.TPU_ZERO_TIM_MXFP4_WS_PACK)
 
 
+def _hyb_large_tile(packed: bool) -> bool:
+    """Var B only: bk=512/tn=512 Pallas GMM tiles (TPU_ZERO_TIM_MXFP4_LARGE_TILE)."""
+    return bool(packed and envs.TPU_ZERO_TIM_MXFP4_LARGE_TILE)
+
+
 def _hyb_ws_rows(k_pad: int, ws_pack4: bool) -> int:
     return k_pad // (PM.MXFP4_BLOCK * (PM.MXFP4_WS_PACK if ws_pack4 else 1))
 
@@ -2083,17 +2088,19 @@ def _ensure_hyb_local_op(
 ) -> Any:
     psilu, dedup = _l5_flags(dedup=True)
     colfb = _l5_colfb()
+    ltile = _hyb_large_tile(packed)
     key = ("hyb_local", packed, scale_mode, had32, use_pallas, n13, h) + _l5_key(
         psilu, dedup
     )
     key += ("colfb",) if colfb else ()
+    key += ("ltile",) if ltile else ()
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_n{n13}_h{h}"
     )
-    tag += _l5_tag(psilu, dedup) + ("_cf" if colfb else "")
+    tag += _l5_tag(psilu, dedup) + ("_cf" if colfb else "") + ("_lt" if ltile else "")
 
     def _impl(
         x: jax.Array,
@@ -2130,6 +2137,7 @@ def _ensure_hyb_local_op(
             certisum_dedup=dedup,
             w13_colfb=w13_colfb,
             w2_colfb=w2_colfb,
+            large_tile=ltile,
         )
 
     if colfb:
@@ -2193,17 +2201,19 @@ def _ensure_hyb_w13_act_op(
 ) -> Any:
     psilu, dedup = _l5_flags(dedup=True)
     colfb = _l5_colfb()
+    ltile = _hyb_large_tile(packed)
     key = ("hyb_w13_act", packed, scale_mode, had32, use_pallas, n13) + _l5_key(
         psilu, dedup
     )
     key += ("colfb",) if colfb else ()
+    key += ("ltile",) if ltile else ()
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_n{n13}"
     )
-    tag += _l5_tag(psilu, dedup) + ("_cf" if colfb else "")
+    tag += _l5_tag(psilu, dedup) + ("_cf" if colfb else "") + ("_lt" if ltile else "")
 
     def _impl(
         x: jax.Array,
@@ -2230,6 +2240,7 @@ def _ensure_hyb_w13_act_op(
             pallas_silu=psilu,
             certisum_dedup=dedup,
             w13_colfb=w13_colfb,
+            large_tile=ltile,
         )
 
     def _fake(x, topi, experts_start, w13_a, w13_b, w13_desc, w13_fbmx, *extra):
@@ -2289,14 +2300,16 @@ def _ensure_hyb_w2_a_op(
     packed: bool, scale_mode: str, had32: bool, use_pallas: bool, h: int
 ) -> Any:
     _, dedup = _l5_flags(dedup=True)
+    ltile = _hyb_large_tile(packed)
     key = ("hyb_w2_a", packed, scale_mode, had32, use_pallas, h) + _l5_key(False, dedup)
+    key += ("ltile",) if ltile else ()
     if key in _ops:
         return _ops[key]
     tag = (
         f"{'p' if packed else 'a'}_{scale_mode}{'_h32' if had32 else ''}_"
         f"{'pal' if use_pallas else 'xla'}_h{h}"
     )
-    tag += _l5_tag(False, dedup)
+    tag += _l5_tag(False, dedup) + ("_lt" if ltile else "")
 
     def _fn(
         act: jax.Array, gs: jax.Array, w2_a: jax.Array, w2_b: jax.Array
@@ -2311,6 +2324,7 @@ def _ensure_hyb_w2_a_op(
             use_fwht32=had32,
             use_pallas=use_pallas,
             certisum_dedup=dedup,
+            large_tile=ltile,
         )
 
     def _fake(act, gs, w2_a, w2_b):

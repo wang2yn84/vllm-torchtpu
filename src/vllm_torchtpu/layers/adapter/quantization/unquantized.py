@@ -664,6 +664,14 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 synchronize_tensors([target_layer.w13_weight, target_layer.w2_weight])
         draft_layer.w13_weight = target_layer.w13_weight
         draft_layer.w2_weight = target_layer.w2_weight
+        if "_experts_start" in target_layer._buffers:
+            draft_layer.register_buffer(
+                "_experts_start", target_layer._buffers["_experts_start"]
+            )
+        else:
+            moe_routing.register_experts_start_buffer(
+                draft_layer, device=target_layer.w13_weight.device
+            )
         prebuild_fused_moe_kernel(
             topk_weights_float32=self._tpu_topk_weights_float32,
             topk=draft_layer.moe_config.experts_per_token,
