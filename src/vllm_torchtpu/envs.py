@@ -122,6 +122,8 @@ if TYPE_CHECKING:
     TPU_ZERO_TIM_PRESLICED_KV: bool = False
     TPU_ZERO_TIM_FREE_BF16: bool = False
     TPU_ZERO_TIM_MXFP4_WS_PACK: bool = False
+    TPU_ZERO_TIM_PALLAS_SILU: bool = False
+    TPU_ZERO_TIM_CERTISUM_DEDUP: bool = False
     VLLM_TPU_DRAFT_SYNC_TIMING: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
@@ -1374,6 +1376,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Bitwise identical outputs.
     "TPU_ZERO_TIM_MXFP4_WS_PACK": env_bool(
         "TPU_ZERO_TIM_MXFP4_WS_PACK", default=False
+    ),
+    # Zero-TIM MoE only: run the canonical SwiGLU (ozaki_ops.silu_mul_sw) as the
+    # fused Mosaic Pallas kernel pallas_ozaki.pallas_silu_mul_sw instead of the
+    # XLA optimization_barrier chain. Bitwise identical; default False.
+    "TPU_ZERO_TIM_PALLAS_SILU": env_bool("TPU_ZERO_TIM_PALLAS_SILU", default=False),
+    # Zero-TIM hybrid MXFP4 MoE only: quantize/certify the M token rows once
+    # before the top-k gather (instead of M * topk gathered rows) with the
+    # gather-free live quantizer. Bitwise identical; default False.
+    "TPU_ZERO_TIM_CERTISUM_DEDUP": env_bool(
+        "TPU_ZERO_TIM_CERTISUM_DEDUP", default=False
     ),
     # DraftModelProposer only: insert TPU sync barriers around step0/loop/d2h
     # timing breakdown counters (profiling opt-in; default False).
