@@ -1328,6 +1328,8 @@ MXFP4_FB_CFG = (3, 3, 2)
 MXFP4_FB_EXPERT_CHUNK = 4
 # Packed padding scale (E8M0 127 == 2^0) for zero code blocks.
 _MXFP4_PAD_SCALE_U8 = 127
+# Optional Var B ws layout: E8M0 bytes of 4 consecutive K-blocks per uint32.
+MXFP4_WS_PACK = 4
 _E2M1_HI_POS = (0, 1, 2, 3, 4, 6, 8, 12)
 _E2M1_VAL_POS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -1506,14 +1508,57 @@ def _round_up(v: int, m: int) -> int:
     return ((v + m - 1) // m) * m
 
 
+def pack_mxfp4_ws4_u32_jax(ws: jax.Array) -> jax.Array:
+    """`[..., K_pad//32, N]` one-E8M0-per-word scales -> `[..., K_pad//128, N]`.
+
+    Byte `j` (bits `8j..8j+7`) of word row `i` holds K-block `4*i + j`.
+    """
+    nb = ws.shape[-2]
+    assert nb % MXFP4_WS_PACK == 0, f"K_pad//32={nb} not divisible by 4"
+    ws4 = ws[..., 0::MXFP4_WS_PACK, :]
+    for j in range(1, MXFP4_WS_PACK):
+        ws4 = jnp.bitwise_or(
+            ws4, jnp.left_shift(ws[..., j::MXFP4_WS_PACK, :], jnp.uint32(8 * j))
+        )
+    return ws4
+
+
+def unpack_mxfp4_ws4_u32_jax(ws4: jax.Array) -> jax.Array:
+    """Exact inverse of `pack_mxfp4_ws4_u32_jax` (one E8M0 byte per uint32)."""
+    planes = [
+        jnp.bitwise_and(jnp.right_shift(ws4, jnp.uint32(8 * j)), jnp.uint32(0xFF))
+        for j in range(MXFP4_WS_PACK)
+    ]
+    out = jnp.stack(planes, axis=-2)
+    return out.reshape(
+        ws4.shape[:-2] + (ws4.shape[-2] * MXFP4_WS_PACK, ws4.shape[-1])
+    )
+
+
+def mxfp4_ws_blocks_per_word(wp: jax.Array, ws: jax.Array) -> int:
+    """E8M0 per ws word: 1 (`[.., K_pad//32, N]`) or 4 (`[.., K_pad//128, N]`)."""
+    k_pad = wp.shape[-2] * 8
+    rows = ws.shape[-2]
+    if rows * MXFP4_BLOCK == k_pad:
+        return 1
+    if rows * MXFP4_BLOCK * MXFP4_WS_PACK == k_pad:
+        return MXFP4_WS_PACK
+    raise ValueError(
+        f"MXFP4 ws rows={rows} match neither K_pad//32 nor K_pad//128 (K_pad={k_pad})"
+    )
+
+
 def pack_mxfp4_u32_ekn_jax(
-    codes_enk: jax.Array, scale_u8_enb: jax.Array
+    codes_enk: jax.Array, scale_u8_enb: jax.Array, *, ws_pack4: bool = False
 ) -> tuple[jax.Array, jax.Array]:
     """Pack `[E, N, K]` codes + `[E, N, K//32]` scales into Var B HBM layout.
 
     Returns wp `[E, K_pad//8, N_pad]` uint32 (8 nibbles per word along K) and
     ws `[E, K_pad//32, N_pad]` uint32, with `K_pad = ceil(K/256)*256` and
-    `N_pad = ceil(N/128)*128` (zero codes, scale 2^0 padding).
+    `N_pad = ceil(N/128)*128` (zero codes, scale 2^0 padding). With
+    `ws_pack4`, ws is `[E, K_pad//128, N_pad]` holding 4 consecutive K-block
+    E8M0 bytes per word (see `pack_mxfp4_ws4_u32_jax`); every consumer
+    detects the layout from the shapes (`mxfp4_ws_blocks_per_word`).
     """
     e_cnt, n_dim, k_dim = codes_enk.shape
     k_pad = _round_up(k_dim, MXFP4_K_ALIGN)
@@ -1534,6 +1579,8 @@ def pack_mxfp4_u32_ekn_jax(
             wp, jnp.left_shift(c_ekn[:, s_i::8, :], jnp.uint32(4 * s_i))
         )
     ws = jnp.transpose(sc, (0, 2, 1))
+    if ws_pack4:
+        ws = pack_mxfp4_ws4_u32_jax(ws)
     return wp, ws
 
 
@@ -1563,6 +1610,8 @@ def unpack_mxfp4_u32_ekn_jax(
     """Inverse of `pack_mxfp4_u32_ekn_jax` -> decoded bf16 `[E, K, N]`."""
     e_cnt, k8, n_pad = wp.shape
     k_pad = k8 * 8
+    if mxfp4_ws_blocks_per_word(wp, ws) != 1:
+        ws = unpack_mxfp4_ws4_u32_jax(ws)
     nibbles = [
         _mxfp4_decode_nibble_f32(
             jnp.bitwise_and(jnp.right_shift(wp, jnp.uint32(4 * s)), jnp.uint32(0xF))
@@ -1581,6 +1630,7 @@ def _prepare_mxfp4_expert_chunk_jax(
     scale_mode: str,
     use_fwht32: bool,
     packed: bool,
+    ws_pack4: bool = False,
 ) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array]:
     e_cnt, k_dim, n_dim = w_ekn.shape
     w_enk = jnp.transpose(w_ekn.astype(jnp.bfloat16), (0, 2, 1)).reshape(
@@ -1599,7 +1649,9 @@ def _prepare_mxfp4_expert_chunk_jax(
     ).reshape(e_cnt, n_dim)
     if packed:
         wp, ws = pack_mxfp4_u32_ekn_jax(
-            codes.reshape(e_cnt, n_dim, k_dim), scale_u8.reshape(e_cnt, n_dim, nb)
+            codes.reshape(e_cnt, n_dim, k_dim),
+            scale_u8.reshape(e_cnt, n_dim, nb),
+            ws_pack4=ws_pack4,
         )
         w_main: tuple[jax.Array, ...] = (wp, ws)
     else:
@@ -1615,6 +1667,7 @@ def prepare_mxfp4_expert_weights_jax(
     scale_mode: str = "noclip",
     use_fwht32: bool = False,
     packed: bool = False,
+    ws_pack4: bool = False,
 ) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array]:
     """Quantize `[E, K, N]` bf16 expert weights to CertiSum MXFP4.
 
@@ -1622,7 +1675,8 @@ def prepare_mxfp4_expert_weights_jax(
     temporaries stay bounded (< 2 GiB) even at TP=1 (E=256).
 
     Returns:
-        w_main: `(w_dec_bf16 [E, K, N],)` for Var A or `(wp, ws)` for Var B.
+        w_main: `(w_dec_bf16 [E, K, N],)` for Var A or `(wp, ws)` for Var B
+            (ws `[E, K_pad//128, N_pad]` 4-bytes-per-word when `ws_pack4`).
         blk_w: weight block descriptors `[4, E, N, K//32]` int32.
         w_fb_mx: `[E, N]` float32 amax over K of decoded weights (Ozaki fallback).
     """
@@ -1630,7 +1684,8 @@ def prepare_mxfp4_expert_weights_jax(
     chunk = 8
     if e_cnt <= chunk:
         w_main, blk_e, w_fb_mx = _prepare_mxfp4_expert_chunk_jax(
-            w_ekn, scale_mode=scale_mode, use_fwht32=use_fwht32, packed=packed
+            w_ekn, scale_mode=scale_mode, use_fwht32=use_fwht32, packed=packed,
+            ws_pack4=ws_pack4,
         )
         return w_main, jnp.transpose(blk_e, (1, 0, 2, 3)), w_fb_mx
 
@@ -1644,7 +1699,8 @@ def prepare_mxfp4_expert_weights_jax(
 
     def _scan_body(_, w_c):
         return None, _prepare_mxfp4_expert_chunk_jax(
-            w_c, scale_mode=scale_mode, use_fwht32=use_fwht32, packed=packed
+            w_c, scale_mode=scale_mode, use_fwht32=use_fwht32, packed=packed,
+            ws_pack4=ws_pack4,
         )
 
     _, (w_main_c, blk_c, fb_c) = lax.scan(_scan_body, None, w_chunks)
@@ -1664,19 +1720,35 @@ def pallas_mxfp4_gmm(
     group_sizes: jax.Array,
     *,
     tm: int | None = None,
+    bk: int | None = None,
+    tn: int | None = None,
+    interpret: bool = False,
 ) -> jax.Array:
-    """Grouped Mosaic Pallas 4.25-bit MXFP4 VMEM-unpack GMM (1x BF16 MXU).
+    """Grouped Mosaic Pallas MXFP4 VMEM-unpack GMM (1x BF16 MXU).
 
     a_bf16 `[R, K_pad]` (decoded MXFP4 activations), wp `[E, K_pad//8, N_pad]`,
-    ws `[E, K_pad//32, N_pad]` -> `[R, N_pad]` float32. Rows outside
+    ws `[E, K_pad//32, N_pad]` (one E8M0 per word) or `[E, K_pad//128, N_pad]`
+    (4 E8M0 bytes per word, 4.25 bit/weight) -> `[R, N_pad]` float32. Both ws
+    layouts decode to the same f32 scales `bitcast(u8 << 23)` and run the
+    same per-k-tile dots, so their outputs are bitwise identical. Rows outside
     `sum(group_sizes)` are unspecified; callers mask them.
+
+    `bk` / `tn` override the K / N tile (defaults 256 / 256-or-128). They
+    change the f32 accumulation order, which is exact only for CertiSum
+    certified rows (the only rows callers keep from this kernel).
     """
     m_orig, k_pad = a_bf16.shape
     e_cnt, k8, n_pad = wp.shape
     assert k8 * 8 == k_pad and k_pad % MXFP4_K_ALIGN == 0
     assert n_pad % MXFP4_N_ALIGN == 0 and group_sizes.shape == (e_cnt,)
-    bk = MXFP4_K_ALIGN
-    tn = 256 if n_pad % 256 == 0 else 128
+    ws_pack = mxfp4_ws_blocks_per_word(wp, ws)
+    bk = MXFP4_K_ALIGN if bk is None else int(bk)
+    if tn is None:
+        tn = 256 if n_pad % 256 == 0 else 128
+    assert bk % MXFP4_K_ALIGN == 0 and k_pad % bk == 0, (bk, k_pad)
+    assert tn % MXFP4_N_ALIGN == 0 and n_pad % tn == 0, (tn, n_pad)
+    nb_tile = bk // MXFP4_BLOCK
+    ws_rows_tile = nb_tile // ws_pack
     tm_val = _pick_gmm_tm(m_orig) if tm is None else tm
     m_min = max(m_orig, 2 * tm_val)
     m_pad_tot = _round_up(m_min, tm_val)
@@ -1699,7 +1771,6 @@ def pallas_mxfp4_gmm(
                 acc_ref[...] = jnp.zeros((tm_val, tn), dtype=jnp.float32)
 
             wp_tile = wp_ref[...]
-            ws_tile = ws_ref[...]
             nibbles = [
                 _mxfp4_decode_nibble_f32(
                     jnp.bitwise_and(
@@ -1708,11 +1779,29 @@ def pallas_mxfp4_gmm(
                 )
                 for s in range(8)
             ]
-            w_q = jnp.stack(nibbles, axis=1).reshape(bk // 32, 32, tn)
-            sc = lax.bitcast_convert_type(
-                jnp.left_shift(ws_tile, jnp.uint32(23)), jnp.float32
-            )
-            w_bf16 = (w_q * sc[:, None, :]).reshape(bk, tn).astype(jnp.bfloat16)
+            w_q = jnp.stack(nibbles, axis=1).reshape(nb_tile, 32, tn)
+            if ws_pack == 1:
+                sc = lax.bitcast_convert_type(
+                    jnp.left_shift(ws_ref[...], jnp.uint32(23)), jnp.float32
+                )[:, None, :]
+            else:
+                # ws_ref holds the full-K packed column of this expert / N
+                # tile; word row k_i * ws_rows_tile + r, byte j -> block 4r + j.
+                sc_rows = []
+                for r in range(ws_rows_tile):
+                    word = ws_ref[pl.ds(k_i * ws_rows_tile + r, 1), :]
+                    for j in range(ws_pack):
+                        byte = jnp.bitwise_and(
+                            jnp.right_shift(word, jnp.uint32(8 * j)),
+                            jnp.uint32(0xFF),
+                        )
+                        sc_rows.append(
+                            lax.bitcast_convert_type(
+                                jnp.left_shift(byte, jnp.uint32(23)), jnp.float32
+                            )
+                        )
+                sc = jnp.stack(sc_rows, axis=0)
+            w_bf16 = (w_q * sc).reshape(bk, tn).astype(jnp.bfloat16)
             acc_ref[...] = acc_ref[...] + jnp.dot(
                 a_ref[...], w_bf16, preferred_element_type=jnp.float32
             )
@@ -1744,9 +1833,21 @@ def pallas_mxfp4_gmm(
         def wp_idx(n_i, grid_id, k_i, gm):
             return gm[1][grid_id], k_i, n_i
 
+        def ws_full_k_idx(n_i, grid_id, k_i, gm):
+            # Constant across k_i: the pipeline fetches it once per (n, m) tile.
+            del k_i
+            return gm[1][grid_id], 0, n_i
+
         def o_idx(n_i, grid_id, k_i, gm):
             del k_i
             return gm[2][grid_id], n_i
+
+        if ws_pack == 1:
+            ws_spec = pl.BlockSpec((None, nb_tile, tn), wp_idx)
+        else:
+            # (bk//128, tn) uint32 blocks violate the (8, 128) tiling, so the
+            # whole K_pad//128 column (full dim) is the block instead.
+            ws_spec = pl.BlockSpec((None, ws.shape[1], tn), ws_full_k_idx)
 
         return pl.pallas_call(
             kernel,
@@ -1756,7 +1857,7 @@ def pallas_mxfp4_gmm(
                 in_specs=[
                     pl.BlockSpec((tm_val, bk), a_idx),
                     pl.BlockSpec((None, bk // 8, tn), wp_idx),
-                    pl.BlockSpec((None, bk // 32, tn), wp_idx),
+                    ws_spec,
                 ],
                 out_specs=pl.BlockSpec((tm_val, tn), o_idx),
                 grid=(tiles_n, num_active_tiles, tiles_k),
@@ -1766,6 +1867,7 @@ def pallas_mxfp4_gmm(
                 dimension_semantics=("parallel", "arbitrary", "arbitrary"),
                 vmem_limit_bytes=VMEM_LIMIT_BYTES,
             ),
+            interpret=interpret,
         )(group_metadata, a_pad, wp, ws)
 
     out = lax.cond(

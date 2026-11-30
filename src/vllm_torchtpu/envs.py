@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     TPU_ZERO_TIM_MODE: str = "off"
     TPU_ZERO_TIM_PRESLICED_KV: bool = False
     TPU_ZERO_TIM_FREE_BF16: bool = False
+    TPU_ZERO_TIM_MXFP4_WS_PACK: bool = False
     VLLM_TPU_DRAFT_SYNC_TIMING: bool = False
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
@@ -1367,6 +1368,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keeps in-place RL weight reloads zero-allocation; when True, callers use
     # prepare_for_reload_zero_tim / finalize_reload_zero_tim around reloads.
     "TPU_ZERO_TIM_FREE_BF16": env_bool("TPU_ZERO_TIM_FREE_BF16", default=False),
+    # Hybrid MXFP4 Var B (hybrid_mxfp4_b*) only: pack the E8M0 scales of 4
+    # consecutive 32-element K-blocks into each uint32 (ws [E, K_pad//128, N]
+    # instead of [E, K_pad//32, N]): 4x less scale HBM (5 -> 4.25 bit/weight).
+    # Bitwise identical outputs.
+    "TPU_ZERO_TIM_MXFP4_WS_PACK": env_bool(
+        "TPU_ZERO_TIM_MXFP4_WS_PACK", default=False
+    ),
     # DraftModelProposer only: insert TPU sync barriers around step0/loop/d2h
     # timing breakdown counters (profiling opt-in; default False).
     "VLLM_TPU_DRAFT_SYNC_TIMING": env_bool("VLLM_TPU_DRAFT_SYNC_TIMING", default=False),

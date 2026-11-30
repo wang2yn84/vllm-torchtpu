@@ -1238,20 +1238,27 @@ def _hybrid_problem(seed: int, *, force_fallback: bool):
     return x, w13, w2, tw, ti
 
 
-def _prep(w_ekn, packed, had32):
+def _prep(w_ekn, packed, had32, ws4=False):
     w_main, blk, fbmx = pallas_ozaki_moe.prepare_mxfp4_expert_weights_jax(
-        w_ekn, use_fwht32=had32, packed=packed
+        w_ekn, use_fwht32=had32, packed=packed, ws_pack4=ws4
     )
     return w_main, blk, fbmx, pallas_ozaki_moe.certisum_expert_desc_jax(blk)
 
 
-@pytest.mark.parametrize("packed", [False, True])
+_HYB_LAYOUTS = pytest.mark.parametrize(
+    "packed,ws4", [(False, False), (True, False), (True, True)], ids=["a", "b", "b_ws4"]
+)
+
+
+@_HYB_LAYOUTS
 @pytest.mark.parametrize("had32", [False, True])
 @pytest.mark.parametrize("force_fallback", [False, True])
-def test_hybrid_mxfp4_tp1_matches_p87_reference_0ulp(packed, had32, force_fallback):
+def test_hybrid_mxfp4_tp1_matches_p87_reference_0ulp(
+    packed, ws4, had32, force_fallback
+):
     x, w13, w2, tw, ti = _hybrid_problem(907, force_fallback=force_fallback)
-    w13_main, _, fb13, d13 = _prep(w13, packed, had32)
-    w2_main, _, fb2, d2 = _prep(w2, packed, had32)
+    w13_main, _, fb13, d13 = _prep(w13, packed, had32, ws4)
+    w2_main, _, fb2, d2 = _prep(w2, packed, had32, ws4)
     y = pallas_ozaki_moe.hybrid_moe_forward_tp1_jax(
         x, tw, ti, w13_main, d13, fb13, w2_main, d2, fb2,
         n13=w13.shape[2], h_dim=w2.shape[2], packed=packed,
@@ -1279,9 +1286,136 @@ def test_mxfp4_pack_unpack_matches_var_a_decoded():
     np.testing.assert_array_equal(np.asarray(fb_a), np.asarray(fb_b))
 
 
-@pytest.mark.parametrize("packed", [False, True])
+# ---- P112 L4: 4 x E8M0 scale bytes per uint32 (TPU_ZERO_TIM_MXFP4_WS_PACK) ----
+
+
+def _bits_f32(a):
+    return np.asarray(a, np.float32).view(np.int32)
+
+
+def test_mxfp4_ws4_pack_unpack_roundtrip_and_byte_order():
+    PMX = pallas_ozaki_moe
+    rng = np.random.default_rng(1120)
+    ws_np = rng.integers(0, 256, size=(3, 64, 256), dtype=np.uint32)
+    ws_np[0, :8, :4] = np.array([0, 127, 254, 255], np.uint32)  # edge bytes
+    ws = jnp.asarray(ws_np)
+    ws4 = PMX.pack_mxfp4_ws4_u32_jax(ws)
+    assert ws4.dtype == jnp.uint32 and ws4.shape == (3, 16, 256)
+    ws4_np = np.asarray(ws4)
+    for j in range(4):
+        np.testing.assert_array_equal((ws4_np >> (8 * j)) & 0xFF, ws_np[:, j::4, :])
+    np.testing.assert_array_equal(np.asarray(PMX.unpack_mxfp4_ws4_u32_jax(ws4)), ws_np)
+
+    wp = jnp.zeros((3, 2048 // 8, 256), jnp.uint32)
+    assert PMX.mxfp4_ws_blocks_per_word(wp, ws) == 1
+    assert PMX.mxfp4_ws_blocks_per_word(wp, ws4) == 4
+    with pytest.raises(ValueError):
+        PMX.mxfp4_ws_blocks_per_word(wp, ws[:, :32])
+
+
+@pytest.mark.parametrize("k,n", [(128, 256), (512, 2048), (320, 200)])
+def test_mxfp4_ws4_prepare_and_unpack_bitwise_equal(k, n):
+    """ws4 is exactly pack4(ws) (incl. K/N padding) and decodes to the same bf16."""
+    PMX = pallas_ozaki_moe
+    rng = np.random.default_rng(k * 7 + n)
+    w = jnp.asarray(rng.standard_normal((3, k, n)) * 0.05, dtype=jnp.bfloat16)
+    (wp1, ws1), blk1, fb1 = PMX.prepare_mxfp4_expert_weights_jax(w, packed=True)
+    (wp4, ws4), blk4, fb4 = PMX.prepare_mxfp4_expert_weights_jax(
+        w, packed=True, ws_pack4=True
+    )
+    k_pad = -(-k // 256) * 256
+    assert ws1.shape[1] == k_pad // 32 and ws4.shape[1] == k_pad // 128
+    np.testing.assert_array_equal(np.asarray(wp4), np.asarray(wp1))
+    np.testing.assert_array_equal(
+        np.asarray(ws4), np.asarray(PMX.pack_mxfp4_ws4_u32_jax(ws1))
+    )
+    np.testing.assert_array_equal(np.asarray(blk4), np.asarray(blk1))
+    np.testing.assert_array_equal(np.asarray(fb4), np.asarray(fb1))
+    d1 = PMX.unpack_mxfp4_u32_ekn_jax(wp1, ws1, k, n)
+    d4 = PMX.unpack_mxfp4_u32_ekn_jax(wp4, ws4, k, n)
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(d4, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(d1, jnp.uint16)),
+    )
+    ex = jnp.asarray([2, 0], jnp.int32)
+    dec = [
+        jax.lax.bitcast_convert_type(
+            PMX._mxfp4_decoded_expert_weights(wm, ex, packed=True, k_dim=k, n_dim=n),
+            jnp.uint16,
+        )
+        for wm in ((wp4, ws4), (wp1, ws1))
+    ]
+    np.testing.assert_array_equal(np.asarray(dec[0]), np.asarray(dec[1]))
+
+
+@pytest.mark.parametrize(
+    "k,n,bk,tn",
+    [
+        (256, 128, None, None),
+        (512, 256, None, None),  # 35B w2-like: K_pad//128 = 4 rows (full-dim block)
+        (1024, 256, None, None),
+        (1024, 256, 512, None),
+        (512, 512, None, 512),
+    ],
+)
+def test_pallas_mxfp4_gmm_ws4_matches_ws1_interpret(k, n, bk, tn):
+    """Packed-scale Pallas GMM == one-scale-per-word Pallas GMM, bitwise (interpret)."""
+    PMX = pallas_ozaki_moe
+    rng = np.random.default_rng(k + n)
+    e_cnt, r = 3, 48
+    w = jnp.asarray(rng.standard_normal((e_cnt, k, n)) * 0.05, dtype=jnp.bfloat16)
+    (wp, ws1), _, _ = PMX.prepare_mxfp4_expert_weights_jax(w, packed=True)
+    ws4 = PMX.pack_mxfp4_ws4_u32_jax(ws1)
+    x = jnp.asarray(rng.standard_normal((r, k)), dtype=jnp.bfloat16)
+    _, _, _, a_bf, _ = PMX.mxfp4_quantize_blocks_jax(x)
+    gs = jnp.asarray([19, 0, 23], jnp.int32)  # 42 valid rows, empty group, tail
+    kw = dict(bk=bk, tn=tn, interpret=True)
+    y1 = PMX.pallas_mxfp4_gmm(a_bf, wp, ws1, gs, **kw)
+    y4 = PMX.pallas_mxfp4_gmm(a_bf, wp, ws4, gs, **kw)
+    np.testing.assert_array_equal(_bits_f32(y4), _bits_f32(y1))
+    # Sanity vs XLA ragged_dot on the decoded weights (valid rows only).
+    w_dec = PMX.unpack_mxfp4_u32_ekn_jax(wp, ws1, k, n)
+    y_ref = jax.lax.ragged_dot(a_bf, w_dec, gs, preferred_element_type=jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(y4)[:42, :n], np.asarray(y_ref)[:42], rtol=1e-5, atol=1e-5
+    )
+
+
 @pytest.mark.parametrize("force_fallback", [False, True])
-def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, force_fallback):
+@pytest.mark.parametrize("use_pallas", [False, True])
+def test_certisum_mxfp4_gmm_ws4_fast_and_fallback_bitwise(
+    force_fallback, use_pallas, monkeypatch
+):
+    """Full CertiSum GEMM (fast + Ozaki fallback) is bitwise equal for ws vs ws4."""
+    PMX = pallas_ozaki_moe
+    if use_pallas:
+        orig_mx = PMX.pallas_mxfp4_gmm
+        monkeypatch.setattr(
+            PMX, "pallas_mxfp4_gmm", lambda *a, **kw: orig_mx(*a, **kw, interpret=True)
+        )
+        # The Ozaki fallback kernel has no interpret switch; its XLA reference
+        # is what the CPU tests pin, and it consumes the same decoded weights.
+        monkeypatch.setattr(PMX, "pallas_oz_gmm_row_raw", PMX.oz_ragged_dot_row_raw_ref)
+    x, w13, _, _, ti = _hybrid_problem(1121, force_fallback=force_fallback)
+    e_loc = w13.shape[0]
+    n13 = w13.shape[2]
+    m1, blk, fb, d = _prep(w13, True, False)
+    m4, blk4, fb4, d4 = _prep(w13, True, False, ws4=True)
+    assert m4[1].shape[1] * 4 == m1[1].shape[1]
+    order, se, gs, nl, tok, _ = PMX._hybrid_sort_local(ti, jnp.int32(0), e_loc)
+    a = x[tok]
+    kw = dict(n_dim=n13, packed=True, use_pallas=use_pallas, out_bf16=False)
+    y1 = PMX.certisum_mxfp4_gmm_jax(a, m1, d, fb, se, gs, nl, **kw)
+    y4 = PMX.certisum_mxfp4_gmm_jax(a, m4, d4, fb4, se, gs, nl, **kw)
+    if force_fallback:
+        _, _, _, _, a_blk = PMX.mxfp4_quantize_blocks_jax(a)
+        assert not bool(np.all(np.asarray(PMX.certisum_row_pass_jax(a_blk, d, se))))
+    np.testing.assert_array_equal(_bits_f32(y4), _bits_f32(y1))
+
+
+@_HYB_LAYOUTS
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, ws4, force_fallback):
     """EP=2, TP_moe=2 (K-sharded w2, K_loc=64) and 2D EP=2 x TP_moe=2 == TP=1 bitwise."""
     PMX = pallas_ozaki_moe
     had32 = False
@@ -1291,8 +1425,8 @@ def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, force_fallback):
     m, topk = ti.shape
     kw = dict(packed=packed, use_fwht32=had32, use_pallas=False)
 
-    w13_main, _, fb13, d13 = _prep(w13, packed, had32)
-    w2_main, _, fb2, d2 = _prep(w2, packed, had32)
+    w13_main, _, fb13, d13 = _prep(w13, packed, had32, ws4)
+    w2_main, _, fb2, d2 = _prep(w2, packed, had32, ws4)
     y_ref = PMX.hybrid_moe_forward_tp1_jax(
         x, tw, ti, w13_main, d13, fb13, w2_main, d2, fb2, n13=n13, h_dim=h, **kw
     )
@@ -1305,8 +1439,8 @@ def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, force_fallback):
     ye = jnp.zeros((m, topk, h), jnp.int32)
     for r in range(2):
         sl = slice(r * e_loc, (r + 1) * e_loc)
-        a13, _, f13, dd13 = _prep(w13[sl], packed, had32)
-        a2, _, f2, dd2 = _prep(w2[sl], packed, had32)
+        a13, _, f13, dd13 = _prep(w13[sl], packed, had32, ws4)
+        a2, _, f2, dd2 = _prep(w2[sl], packed, had32, ws4)
         ye = ye + PMX.hybrid_moe_forward_local_jax(
             x, ti, jnp.int32(r * e_loc), a13, dd13, f13, a2, dd2, f2,
             n13=n13, h_dim=h, **kw,
@@ -1324,8 +1458,8 @@ def test_hybrid_mxfp4_ep2_tp2_and_2d_invariance_0ulp(packed, force_fallback):
                 axis=2,
             )
             w2_s = w2[e_lo:e_hi, c, :]
-            m13, b13, f13s, _ = _prep(w13_s, packed, had32)
-            m2s, b2s, f2s, _ = _prep(w2_s, packed, had32)
+            m13, b13, f13s, _ = _prep(w13_s, packed, had32, ws4)
+            m2s, b2s, f2s, _ = _prep(w2_s, packed, had32, ws4)
             shards.append((m13, b13, f13s, m2s, b2s, f2s))
         # Load-time global descriptors (identical to unquantized.py collectives)
         d13_g = jnp.max(
