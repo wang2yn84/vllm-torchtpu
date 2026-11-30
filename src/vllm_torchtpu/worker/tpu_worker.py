@@ -282,7 +282,9 @@ class TPUWorker(WorkerBase):
                 pc.data_parallel_size = dp_size
                 pc.data_parallel_rank = dp_rank
                 if pc.data_parallel_rank_local is None:
-                    pc.data_parallel_rank_local = dp_rank
+                    pc.data_parallel_rank_local = (
+                        binding.native_local_rank // per_engine_world
+                    )
             else:
                 pc.data_parallel_size = 1
                 # ParallelConfig's own validator requires

@@ -62,6 +62,7 @@ instantiating.
 """
 
 import os
+import socket
 import time
 from datetime import timedelta
 
@@ -76,6 +77,7 @@ logger = init_logger(__name__)
 _DONE_SENTINEL = "_TORCH_TPU_MP_MULTIHOST_ENV_PREPARED"
 _DP_DONE_SENTINEL = "_TORCH_TPU_MP_MULTIHOST_DP_ENV_PREPARED"
 _RENDEZVOUS_TIMEOUT_S = 300
+_DNS_RETRY_INTERVAL_S = 1.0
 
 # The master's TCPStore server thread stops as soon as the TCPStore object is
 # garbage-collected. Other hosts may still be reading keys from it after this
@@ -94,6 +96,39 @@ def _rendezvous_port(base_port: int) -> int:
     return int(base_port) + 1
 
 
+def _wait_for_host_resolution(
+    host: str, timeout_s: float = _RENDEZVOUS_TIMEOUT_S
+) -> str:
+    """Wait until `host` resolves (for K8s JobSet headless DNS) and return an IP.
+
+    IP literals resolve immediately without network traffic; hostnames retry
+    on `socket.gaierror` up to `timeout_s` so pods starting under JobSet
+    `AnyOrder` do not fail before CoreDNS publishes the leader's A-record.
+    """
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return host
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + timeout_s
+    last_err: OSError | None = None
+    while True:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            if infos:
+                return str(infos[0][4][0])
+        except OSError as exc:
+            last_err = exc
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout_s}s resolving rendezvous master "
+                f"host {host!r}: {last_err}"
+            ) from last_err
+        time.sleep(_DNS_RETRY_INTERVAL_S)
+
+
 def _rendezvous_host_ips(
     *, num_peers: int, peer_index: int, master_addr: str, port: int, key_prefix: str
 ) -> tuple[list[str], str]:
@@ -101,9 +136,10 @@ def _rendezvous_host_ips(
 
     Returns (host_ips ordered by peer_index, xprof_session_id).
     """
+    resolved_master = _wait_for_host_resolution(master_addr)
     is_master = peer_index == 0
     store = dist.TCPStore(
-        host_name=master_addr,
+        host_name=resolved_master,
         port=port,
         world_size=num_peers,
         is_master=is_master,
@@ -288,15 +324,32 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
 
     topology = get_tpu_multihost_topology(total_chips)
     os.environ["TORCH_TPU_TOPOLOGY"] = topology
+    os.environ["TPU_NUM_HOSTS"] = str(num_hosts)
+    os.environ["NODE_RANK"] = str(node_index)
+    # Deterministic cross-host TorchTPU slice rendezvous endpoint derived from
+    # the CLI-identical data_parallel_rpc_port (disjoint from +1 rendezvous and
+    # +100..+104 vLLM DP port list). Respect an explicit caller override if set.
+    dp_master_addr = host_ips[0] if host_ips else (master_addr or "localhost")
+    dp_master_port = os.environ.get("TORCH_TPU_DP_MASTER_PORT") or str(
+        dp_rpc_port + 110
+    )
+    os.environ["TORCH_TPU_DP_MASTER_ADDR"] = dp_master_addr
+    os.environ["TORCH_TPU_DP_MASTER_PORT"] = dp_master_port
+    os.environ["MASTER_ADDR"] = dp_master_addr
+    os.environ["MASTER_PORT"] = dp_master_port
     os.environ["TORCH_TPU_XPROF_SESSION_ID"] = xprof_session_id
     os.environ[_DP_DONE_SENTINEL] = str(dp_size)
 
     logger.info(
-        "TPU mp multihost DP: node_index=%d host_ips=%s "
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES=%s TORCH_TPU_TOPOLOGY=%s",
+        "TPU mp multihost DP: node_index=%d/%d host_ips=%s "
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES=%s TORCH_TPU_TOPOLOGY=%s "
+        "TORCH_TPU_DP_MASTER=%s:%s",
         node_index,
+        num_hosts,
         host_ips,
         os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"],
         topology,
+        dp_master_addr,
+        dp_master_port,
     )
     return True

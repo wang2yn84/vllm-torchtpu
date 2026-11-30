@@ -453,3 +453,32 @@ def test_executor_slice_binding_rejects_pcp():
 
     with pytest.raises(NotImplementedError, match="context parallelism"):
         binding.get_tpu_worker_binding(pc, rank=1, local_rank=1, env=env)
+
+
+def test_multihost_mp_dp_ep_sets_per_host_local_world_size():
+    """Under multi-host mp DP+EP, LOCAL_WORLD_SIZE must equal local host chips,
+    not global world_size, even when EngineCoreProc collapses dp_size to 1.
+    """
+    env = {
+        "TORCH_TPU_DP_SIZE": "2",
+        "TPU_NUM_HOSTS": "2",
+    }
+    pc = _parallel_config(
+        world_size=8,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_index=1,
+        data_parallel_rank_local=None,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=True,
+    )
+    b = binding.get_tpu_worker_binding(pc, rank=3, local_rank=3, env=env)
+    assert b.as_env() == {
+        "RANK": "11",
+        "LOCAL_RANK": "3",
+        "WORLD_SIZE": "16",
+        "LOCAL_WORLD_SIZE": "8",
+    }
+    assert b.native_local_rank == 3
+    assert b.dp_rank == 1
+    assert b.dp_size == 2
