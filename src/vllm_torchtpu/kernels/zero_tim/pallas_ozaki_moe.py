@@ -856,7 +856,7 @@ def fixed_moe_ep_local_scale_f32(
     Returns `(wy_local [M, K, H] f32, scale_local)` where `scale_local` is
     `[M]` float32 (`per_channel=False`) or `[M, H]` bfloat16 biased IEEE
     exponents `0..255` (`per_channel=True`; every integer in `[0, 255]` is
-    represented exactly in bfloat16 and avoids XLA TPU `uint8` `pmax`).
+    represented exactly in bfloat16 for portable reduction).
     """
     ye_f32 = lax.bitcast_convert_type(ye_slots_i32, jnp.float32)
     wy = OZ.ftz_f32(ye_f32 * topk_weights_f32[:, :, None])
