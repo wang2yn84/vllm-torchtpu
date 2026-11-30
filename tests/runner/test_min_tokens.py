@@ -791,7 +791,7 @@ def test_draft_less_chunk_of_a_spec_step_masks_below_min_tokens(num_output, expe
     runner.speculative_config = SimpleNamespace(
         method="ngram", num_speculative_tokens=1
     )
-    runner._sample_spec_verify_chunk = lambda *_args: torch.tensor([[7, -1]])
+    runner._sample_spec_verify_chunk = lambda *_args, **_kwargs: torch.tensor([[7, -1]])
 
     with (
         patch(

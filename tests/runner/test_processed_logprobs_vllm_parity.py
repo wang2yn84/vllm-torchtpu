@@ -48,6 +48,13 @@ MODES = ("processed_logprobs", "processed_logits")
 ALL_MODES = ("raw_logprobs", "raw_logits", "processed_logprobs", "processed_logits")
 
 
+@pytest.fixture(autouse=True)
+def _eager_kernels():
+    """Run ``@torch.compile(backend="tpu")`` helpers (including vLLM's) eagerly on CPU."""
+    with torch.compiler.set_stance("force_eager"):
+        yield
+
+
 def _requests(params: list[dict], vocab: int) -> SimpleNamespace:
     """Per-row temperature/top_k/top_p as vLLM stores them in InputBatch."""
     sampling_params = [SamplingParams(**p) for p in params]
@@ -1207,8 +1214,11 @@ def test_rejection_sampler_bf16_draft_probs_and_eps_greedy_guard() -> None:
     """BF16 draft_probs upcasts to FP32 and T<=SAMPLING_EPS keeps unmasked FP32 logits."""
     sampler = RejectionSampler()
     vocab = 32
-    logits_bf16 = (25.0 + 3.0 * torch.randn(2, vocab)).to(torch.bfloat16)
-    draft_probs_bf16 = torch.softmax(torch.randn(2, vocab), dim=-1).to(torch.bfloat16)
+    gen = torch.Generator().manual_seed(0)
+    logits_bf16 = (25.0 + 3.0 * torch.randn(2, vocab, generator=gen)).to(torch.bfloat16)
+    draft_probs_bf16 = torch.softmax(
+        torch.randn(2, vocab, generator=gen), dim=-1
+    ).to(torch.bfloat16)
     temps = torch.tensor([[SAMPLING_EPS * 0.5], [0.7]], dtype=torch.float32)
     top_k = torch.tensor([[4], [4]], dtype=torch.int32)
     top_p = torch.tensor([[0.5], [1.0]], dtype=torch.float32)

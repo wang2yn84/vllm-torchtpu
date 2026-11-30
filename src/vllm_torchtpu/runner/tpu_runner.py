@@ -748,6 +748,7 @@ class TPUModelRunner(GPUModelRunner):
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
     # Default for a runner built without __init__.
+    drafter: Any = None
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
@@ -3048,8 +3049,9 @@ class TPUModelRunner(GPUModelRunner):
             slot = self._mamba_slot_by_req_id.pop(req_id, None)
             if slot is not None:
                 self._free_mamba_slots.append(slot)
-        if isinstance(self.drafter, DraftModelProposer) and invalidated_req_ids:
-            self.drafter.discard_requests(invalidated_req_ids)
+        drafter = getattr(self, "drafter", None)
+        if isinstance(drafter, DraftModelProposer) and invalidated_req_ids:
+            drafter.discard_requests(invalidated_req_ids)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
         if self._pre_async_results is not None and invalidated_req_ids:
             # These results belong to freed KV state, including a finished ID
@@ -5528,7 +5530,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         min_p = (
             None
-            if getattr(self.input_batch, "no_min_p", True)
+            if getattr(getattr(self, "input_batch", None), "no_min_p", True)
             else self._build_padded_min_p(cur_start_idx, cur_end_idx, logits)
         )
         params = _ChunkSamplingParams(
@@ -5871,9 +5873,10 @@ class TPUModelRunner(GPUModelRunner):
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
         draft_probs: torch.Tensor | None = None
+        drafter = getattr(self, "drafter", None)
         if (
             do_sampling
-            and isinstance(self.drafter, DraftModelProposer)
+            and isinstance(drafter, DraftModelProposer)
             and md.segment_ids_cpu is not None
             and md.group_indices_cpu is not None
         ):
@@ -5881,7 +5884,7 @@ class TPUModelRunner(GPUModelRunner):
                 cast(str, self.input_batch.req_ids[i])
                 for i in range(cur_start_idx, cur_end_idx)
             ]
-            draft_probs = self.drafter.get_verify_draft_probs(
+            draft_probs = drafter.get_verify_draft_probs(
                 chunk_req_ids,
                 md.segment_ids_cpu,
                 md.group_indices_cpu,
@@ -6713,7 +6716,7 @@ class TPUModelRunner(GPUModelRunner):
                 if self._is_async_drafter
                 else (
                     self.drafter.draft_model
-                    if isinstance(self.drafter, DraftModelProposer)
+                    if isinstance(getattr(self, "drafter", None), DraftModelProposer)
                     else None
                 )
             )
@@ -8171,7 +8174,7 @@ class TPUModelRunner(GPUModelRunner):
                             dtype=torch.float32,
                         ).to(self.device),
                     )
-                    if isinstance(self.drafter, DraftModelProposer)
+                    if isinstance(getattr(self, "drafter", None), DraftModelProposer)
                     else (None,)
                 )
                 for topk_candidates, apply_topk_topp in random_sampler_variants(
@@ -8422,11 +8425,11 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
-            elif isinstance(self.drafter, DraftModelProposer):
+            elif isinstance(getattr(self, "drafter", None), DraftModelProposer):
                 self.drafter.precompile()
                 self._precompile_rejection_sampler()
                 self._precompile_spec_logprobs()
-            elif self.rejection_sampler is not None:
+            elif getattr(self, "rejection_sampler", None) is not None:
                 self._precompile_rejection_sampler()
                 self._precompile_spec_logprobs()
 
@@ -8440,7 +8443,7 @@ class TPUModelRunner(GPUModelRunner):
         ``PiecewiseBackend`` on the first live step that pads to it. The
         warmup drives only the smallest bucket and cannot catch that.
         """
-        if not isinstance(self.drafter, Eagle3Proposer):
+        if not isinstance(getattr(self, "drafter", None), Eagle3Proposer):
             return
         draft_sizes = sorted(
             int(size)
@@ -8663,7 +8666,8 @@ class TPUModelRunner(GPUModelRunner):
                 envs.USE_MOE_TP_DECODE_KERNEL or envs.FUSED_MOE_DECODE_KERNEL
             ),
             has_speculative=(
-                self.speculative_config is not None or self.drafter is not None
+                self.speculative_config is not None
+                or getattr(self, "drafter", None) is not None
             ),
             has_lora=self.lora_config is not None,
             is_unquantized_model=isinstance(
