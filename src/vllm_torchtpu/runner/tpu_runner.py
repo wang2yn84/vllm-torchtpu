@@ -146,6 +146,7 @@ from vllm_torchtpu.layers.adapter.sample import (
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     RejectionSampler,
     gather_spec_sampling_params,
+    gather_spec_sampling_params_with_min_p,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
@@ -306,6 +307,7 @@ class _ChunkSamplingParams:
     top_k: torch.Tensor
     top_p: torch.Tensor
     topk_candidates: int
+    min_p: torch.Tensor | None = None
 
 
 # Per-step mamba read-offset operations, consolidated into single cached
@@ -5517,11 +5519,17 @@ class TPUModelRunner(GPUModelRunner):
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, logits
         )
+        min_p = (
+            None
+            if getattr(self.input_batch, "no_min_p", True)
+            else self._build_padded_min_p(cur_start_idx, cur_end_idx, logits)
+        )
         params = _ChunkSamplingParams(
             temperatures,
             top_k,
             top_p,
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
+            min_p=min_p,
         )
         apply_topk_topp = self._sampler_applies_topk_topp()
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
@@ -5534,6 +5542,7 @@ class TPUModelRunner(GPUModelRunner):
                 top_p,
                 topk_candidates=params.topk_candidates,
                 apply_topk_topp=apply_topk_topp,
+                min_p=min_p,
             )
             return token_ids, params, processed_logits
         token_ids = self.sample_from_logits_func(
@@ -5545,6 +5554,7 @@ class TPUModelRunner(GPUModelRunner):
             all_greedy=False,
             topk_candidates=params.topk_candidates,
             apply_topk_topp=apply_topk_topp,
+            min_p=min_p,
         )
         return token_ids, params, None
 
@@ -5679,6 +5689,7 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
         *,
+        rep_pen: bool = False,
         processed_out: list[spec_logprobs.SpecVerifyLogprobs] | None = None,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
@@ -5722,6 +5733,19 @@ class TPUModelRunner(GPUModelRunner):
                     max_draft_tokens,
                 )
         else:
+            if rep_pen:
+                draft_lengths_list = md.draft_lengths_cpu[
+                    : cur_end_idx - cur_start_idx
+                ].tolist()
+                logits = self._repetition_penalty.apply_verify(
+                    logits,
+                    self.input_batch,
+                    self.requests,
+                    cur_start_idx,
+                    cur_end_idx,
+                    draft_lengths_list,
+                    draft_token_ids.cpu().numpy(),
+                )
             min_toks = min_toks or {}
             min_tokens_rows = None
             if min_toks and any(cur_start_idx <= i < cur_end_idx for i in min_toks):
@@ -5815,14 +5839,25 @@ class TPUModelRunner(GPUModelRunner):
                 device=logits.device,
                 generator=sampling_generator,
             )
-        temperatures = top_k = top_p = recover_u = None
+        temperatures = top_k = top_p = min_p = recover_u = None
         topk_candidates = 0
         apply_topk_topp = True
         if do_sampling:
             assert params is not None and target_logits is not None
-            temperatures, top_k, top_p = gather_spec_sampling_params(
-                params.temperatures, params.top_k, params.top_p, md.segment_ids
-            )
+            if params.min_p is not None:
+                temperatures, top_k, top_p, min_p = (
+                    gather_spec_sampling_params_with_min_p(
+                        params.temperatures,
+                        params.top_k,
+                        params.top_p,
+                        params.min_p,
+                        md.segment_ids,
+                    )
+                )
+            else:
+                temperatures, top_k, top_p = gather_spec_sampling_params(
+                    params.temperatures, params.top_k, params.top_p, md.segment_ids
+                )
             topk_candidates = params.topk_candidates
             apply_topk_topp = self._sampler_applies_topk_topp()
             recover_u = torch.rand_like(
@@ -5839,6 +5874,7 @@ class TPUModelRunner(GPUModelRunner):
             temperatures=temperatures,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=do_sampling,
@@ -6029,6 +6065,7 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
+                            rep_pen=rep_pen,
                             **verify_kwargs,
                         )
                     combined_selected_tokens.append(next_tokens)
@@ -7749,10 +7786,13 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_repetition_penalty(self) -> None:
         if not self._repetition_penalty.supported:
             return
+        paddings = list(self.num_reqs_paddings)
+        if getattr(self, "speculative_config", None) is not None:
+            for n in getattr(self, "num_tokens_paddings", ()):
+                if n not in paddings:
+                    paddings.append(n)
         with self._precompile_timed("repetition_penalty"):
-            for num_rows in _rotate_precompile_sweep(
-                self.num_reqs_paddings, "repetition_penalty"
-            ):
+            for num_rows in _rotate_precompile_sweep(paddings, "repetition_penalty"):
                 out = self._repetition_penalty.warmup(self._dummy_logits(num_rows))
                 synchronize_tensors(out)
                 logger.info("  -- num_rows: %d", num_rows)
@@ -9884,10 +9924,26 @@ class TPUModelRunner(GPUModelRunner):
         model's vocabulary."""
         return topk_candidate_blocks(envs.TPU_SAMPLER_TOPK_CANDIDATES, self.vocab_size)
 
+    def _build_padded_min_p(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        logits: torch.Tensor,
+    ) -> torch.Tensor:
+        padded_num_reqs = logits.shape[0]
+        num_active_reqs = cur_end_idx - cur_start_idx
+        min_p_cpu = torch.zeros(padded_num_reqs, dtype=torch.float32)
+        min_p_cpu[:num_active_reqs].copy_(
+            self.input_batch.min_p_cpu_tensor[cur_start_idx:cur_end_idx]
+        )
+        return min_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
+
     def _sampler_applies_topk_topp(self) -> bool:
         """`should_apply_top_k_top_p` for the running requests."""
         return should_apply_top_k_top_p(
-            self.input_batch.no_top_k, self.input_batch.no_top_p
+            self.input_batch.no_top_k,
+            self.input_batch.no_top_p,
+            getattr(self.input_batch, "no_min_p", True),
         )
 
     def _sampler_topk_candidates(
@@ -10182,6 +10238,7 @@ class TPUModelRunner(GPUModelRunner):
         all_greedy: bool = False,
         topk_candidates: int = 0,
         apply_topk_topp: bool = True,
+        min_p: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Sample with xla-friendly function. This function is to be traced
@@ -10198,6 +10255,7 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             topk_candidates,
             apply_topk_topp,
+            min_p=min_p,
         )
         return tokens
 
@@ -10211,6 +10269,7 @@ class TPUModelRunner(GPUModelRunner):
         top_p: torch.Tensor,
         topk_candidates: int = 0,
         apply_topk_topp: bool = True,
+        min_p: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample a batch and return processed logits for processed_* logprobs modes."""
         scaled_logits = apply_temperature_fp32(logits, temperatures)
@@ -10223,6 +10282,7 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             topk_candidates,
             apply_topk_topp,
+            min_p=min_p,
         )
         processed = reconstruct_processed_logits(
             scaled_logits, masked_logits, apply_topk_topp, temperatures

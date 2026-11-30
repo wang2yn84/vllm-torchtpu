@@ -441,7 +441,7 @@ class TestRunnerIntegration:
         assert out[1, 0].item() == pytest.approx(2.0)
 
     @pytest.mark.parametrize(
-        ("async_scheduling", "spec"), [(True, None), (False, object())]
+        ("async_scheduling", "spec"), [(True, None), (True, object())]
     )
     def test_unsupported_modes_skip_penalty_with_warning(self, async_scheduling, spec):
         """An unsupported mode logs warning_once, applies nothing and keeps the
@@ -466,7 +466,11 @@ class TestRunnerIntegration:
                 [(8, 12, torch.bfloat16, (8, 1)), (16, 12, torch.bfloat16, (16, 1))],
             ),
             (True, None, []),
-            (False, object(), []),
+            (
+                False,
+                object(),
+                [(8, 12, torch.bfloat16, (8, 1)), (16, 12, torch.bfloat16, (16, 1))],
+            ),
         ],
     )
     def test_precompile_covers_supported_buckets_only(

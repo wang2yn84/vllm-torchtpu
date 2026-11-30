@@ -79,6 +79,56 @@ def _gather_spec_sampling_params_compiled(
     return _gather_spec_sampling_params_impl(temperatures, top_k, top_p, segment_ids)
 
 
+def _gather_spec_sampling_params_with_min_p_impl(
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    segment_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    tok_temps, tok_top_k, tok_top_p = _gather_spec_sampling_params_impl(
+        temperatures, top_k, top_p, segment_ids
+    )
+    num_reqs = temperatures.shape[0]
+    valid = ((segment_ids >= 0) & (segment_ids < num_reqs)).unsqueeze(-1)
+    safe_ids = segment_ids.to(torch.int64).clamp(min=0, max=num_reqs - 1)
+    tok_min_p = torch.where(
+        valid,
+        torch.index_select(min_p, 0, safe_ids),
+        torch.zeros(1, 1, dtype=min_p.dtype, device=min_p.device),
+    )
+    return tok_temps, tok_top_k, tok_top_p, tok_min_p
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _gather_spec_sampling_params_with_min_p_compiled(
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    segment_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _gather_spec_sampling_params_with_min_p_impl(
+        temperatures, top_k, top_p, min_p, segment_ids
+    )
+
+
+def gather_spec_sampling_params_with_min_p(
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    segment_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch per-draft-token sampling param gather including min_p."""
+    fn = (
+        _gather_spec_sampling_params_with_min_p_compiled
+        if temperatures.device.type == "tpu"
+        else _gather_spec_sampling_params_with_min_p_impl
+    )
+    return fn(temperatures, top_k, top_p, min_p, segment_ids)
+
+
 def gather_spec_sampling_params(
     temperatures: torch.Tensor,
     top_k: torch.Tensor,
@@ -183,6 +233,7 @@ class RejectionSampler:
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
         return_processed_logits: bool = False,
+        min_p: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -203,6 +254,7 @@ class RejectionSampler:
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
             return_processed_logits=return_processed_logits,
+            min_p=min_p,
         )
 
     @overload
@@ -272,6 +324,7 @@ class RejectionSampler:
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
         return_processed_logits: bool = False,
+        min_p: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Performs rejection sampling for speculative decoding.
 
@@ -367,6 +420,7 @@ class RejectionSampler:
                     topk_candidates,
                     apply_topk_topp,
                     draft_probs,
+                    min_p,
                 )
             return _random_rejection_sample_with_segment(
                 draft_token_ids,
@@ -386,6 +440,7 @@ class RejectionSampler:
                 topk_candidates,
                 apply_topk_topp,
                 draft_probs,
+                min_p,
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -676,6 +731,7 @@ def _random_rejection_sample_with_segment(
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
     draft_probs: torch.Tensor | None = None,
+    min_p: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch."""
     selected, _ = _random_rejection_sample_impl(
@@ -696,6 +752,7 @@ def _random_rejection_sample_with_segment(
         topk_candidates,
         apply_topk_topp,
         draft_probs,
+        min_p=min_p,
         return_processed_logits=False,
     )
     return selected
@@ -720,6 +777,7 @@ def _random_rejection_sample_with_processed_logits(
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
     draft_probs: torch.Tensor | None = None,
+    min_p: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Non-greedy rejection sampling returning FP32 processed target logits."""
     selected, processed_logits = _random_rejection_sample_impl(
@@ -740,6 +798,7 @@ def _random_rejection_sample_with_processed_logits(
         topk_candidates,
         apply_topk_topp,
         draft_probs,
+        min_p=min_p,
         return_processed_logits=True,
     )
     assert processed_logits is not None
@@ -765,6 +824,7 @@ def _random_rejection_sample_impl(
     apply_topk_topp: bool,
     draft_probs: torch.Tensor | None,
     *,
+    min_p: torch.Tensor | None = None,
     return_processed_logits: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Shared FP32 speculative rejection sampler implementation.
@@ -790,7 +850,9 @@ def _random_rejection_sample_impl(
     # use the original logits' first argmax, as in the all-greedy path.
     scaled_logits = apply_temperature_fp32(target_logits, temperatures)
     if apply_topk_topp:
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
+        masked_logits = apply_top_k_top_p(
+            scaled_logits, top_k, top_p, topk_candidates, min_p=min_p
+        )
     else:
         masked_logits = scaled_logits
     target_probs = torch.softmax(masked_logits, dim=-1)

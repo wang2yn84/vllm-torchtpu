@@ -246,12 +246,40 @@ def topp_mask(
     return torch.where(probs >= threshold, logits, replace_tensor)
 
 
+def apply_min_p_mask(
+    logits: torch.Tensor,
+    min_p: torch.Tensor,
+) -> torch.Tensor:
+    """Mask logits with `p_i < min_p * max_j p_j` in FP32.
+
+    Algebraically `p_i >= min_p * max_j p_j <=> z_i >= max(z) + log(min_p)`,
+    canceling the softmax normalizer so full-vocab masking runs in O(V) without
+    `softmax` or `logsumexp` and always retains the argmax token. Rows with
+    `min_p <= 0.0` are returned unchanged.
+    """
+    logits_f32 = logits.to(torch.float32)
+    active = min_p > 0.0
+    safe_min_p = torch.where(active, min_p.to(torch.float32), 1.0)
+    max_logit = logits_f32.amax(dim=-1, keepdim=True)
+    threshold = max_logit + torch.log(safe_min_p)
+    masked = torch.where(
+        logits_f32 >= threshold,
+        logits_f32,
+        torch.full_like(logits_f32, MASKED_LOGIT_VALUE),
+    )
+    out = torch.where(active.expand(-1, logits.shape[-1]), masked, logits_f32)
+    return out.to(logits.dtype)
+
+
 def apply_top_k_top_p(
     logits: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    min_p: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if min_p is not None:
+        logits = apply_min_p_mask(logits, min_p)
     if topk_candidates > 0:
         return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
     should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
@@ -343,14 +371,16 @@ def select_topk_candidates(
     return num_blocks
 
 
-def should_apply_top_k_top_p(no_top_k: bool, no_top_p: bool) -> bool:
-    """False when no request sets top-k or top-p.
+def should_apply_top_k_top_p(
+    no_top_k: bool, no_top_p: bool, no_min_p: bool = True
+) -> bool:
+    """False when no request sets top-k, top-p, or min-p.
 
     Skipping `apply_top_k_top_p` is then bit-exact: every row reaches the
-    sampler with top_k == 0 and top_p == 1.0, where its `torch.where` calls
-    return the unmasked logits unchanged.
+    sampler with top_k == 0, top_p == 1.0, and min_p == 0.0, where its
+    `torch.where` calls return the unmasked logits unchanged.
     """
-    return not (no_top_k and no_top_p)
+    return not (no_top_k and no_top_p and no_min_p)
 
 
 def random_sampler_variants(num_blocks: int) -> list[tuple[int, bool]]:
@@ -393,11 +423,12 @@ def sample_masked(
     top_p: torch.Tensor,
     topk_candidates: int,
     apply_topk_topp: bool,
+    min_p: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample a mixed greedy/random batch with Gumbel-max and return masked logits."""
     if apply_topk_topp:
         masked_logits = apply_top_k_top_p(
-            scaled_logits, top_k, top_p, topk_candidates
+            scaled_logits, top_k, top_p, topk_candidates, min_p=min_p
         )
     else:
         masked_logits = scaled_logits
