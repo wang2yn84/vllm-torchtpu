@@ -507,8 +507,17 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
             vllm_config.speculative_config is not None
             and vllm_config.speculative_config.enable_adaptive_verification
         ),
-        # Untested.
-        "kv_transfer_config": vllm_config.kv_transfer_config is not None,
+        # Only Raiden Stage-3 P/D connectors (TPURaidenConnector and its
+        # TPUConnector alias) carry prefill routed experts across P->D.
+        "kv_transfer_config": (
+            vllm_config.kv_transfer_config is not None
+            and not (
+                getattr(vllm_config.kv_transfer_config, "kv_connector", None)
+                is not None
+                and (names := kv_connector_names(vllm_config.kv_transfer_config))
+                and all(name in RAIDEN_PD_CONNECTOR_NAMES for name in names)
+            )
+        ),
         # vLLM builds a KV transfer config from this flag only after this
         # check runs, so the check above cannot see it.
         "--kv-offloading-size": (

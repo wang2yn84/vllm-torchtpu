@@ -231,6 +231,174 @@ def test_fa_page_tokens_rejects_divergent_pool_geometry():
         rlf.fa_page_tokens(manifest)
 
 
+def _bf16_manifest(*, page_tokens=128, shape=(16, 128, 2, 2, 256), dtype_tag="bfloat16"):
+    storage = FakeTensor(shape=shape, element_size=2, dtype=f"torch.{dtype_tag}")
+    token_bytes = 2 * 2 * shape[-1] * 2
+    return rpm.PoolManifest(
+        binding=rpm.BINDING_PRIVATE_TYPED,
+        storages=[storage],
+        pools=[
+            rpm.PoolEntry(
+                tag=rpm.TAG_FA,
+                layer_name="model.layers.3.self_attn.attn",
+                storage_index=0,
+                base_offset_bytes=0,
+                block_stride_bytes=page_tokens * token_bytes,
+                num_blocks=shape[0],
+                regions=(
+                    rpm.RegionSpec(
+                        name="fa_payload",
+                        offset_bytes=0,
+                        stride_bytes=token_bytes,
+                        unit_bytes=2 * shape[-1] * 2,
+                        num_units=page_tokens,
+                        units_per_stride=2,
+                    ),
+                ),
+                dtype_tag=dtype_tag,
+            )
+        ],
+    )
+
+
+def test_measured_fa_layout_fingerprint_bf16_5d_and_zero_raw_bits(monkeypatch):
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    versions = {"torch_tpu": "0.1.1.dev20260630090312", "libtpu": "0.0.42.1"}
+    manifest = _bf16_manifest()
+    # raw_element_bits == 0 (common on TPU) must resolve from tensor.element_size() == 2
+    fp_zero, payload_zero = rlf.measured_fa_layout_fingerprint(
+        manifest,
+        layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 0),
+        package_version=versions.__getitem__,
+    )
+    fp_explicit, payload_explicit = rlf.measured_fa_layout_fingerprint(
+        manifest,
+        layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16),
+        package_version=versions.__getitem__,
+    )
+    assert fp_zero == fp_explicit
+    assert payload_zero == payload_explicit
+    assert payload_zero["element_size_in_bits"] == 16
+    assert payload_zero["tiles"] == [[2, 128], [2, 1]]
+    assert payload_zero["minor_to_major"] == [4, 3, 2, 1, 0]
+
+    # Mixed FP8 <-> BF16 peers must produce distinct fingerprints (fail closed).
+    fp_fp8, _ = rlf.measured_fa_layout_fingerprint(
+        _manifest(page_tokens=128),
+        layout_getter=lambda tensor: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 8),
+        package_version=versions.__getitem__,
+    )
+    assert fp_zero != fp_fp8
+
+
+def test_measured_fa_layout_fingerprint_bf16_block_major(monkeypatch):
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    versions = {"torch_tpu": "0.1.1.dev20260630090312", "libtpu": "0.0.42.1"}
+    bm_manifest = _bf16_manifest(shape=(16, 4, 128, 2, 2, 256))
+    fp_bm, payload_bm = rlf.measured_fa_layout_fingerprint(
+        bm_manifest,
+        block_major=True,
+        layout_getter=lambda tensor: ([5, 4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16),
+        package_version=versions.__getitem__,
+    )
+    assert payload_bm["kv_layout"] == "block-major"
+    assert payload_bm["element_size_in_bits"] == 16
+    assert payload_bm["tiles"] == [[2, 128], [2, 1]]
+    assert fp_bm
+
+
+@pytest.mark.parametrize(
+    ("manifest_kwargs", "layout", "message"),
+    [
+        # BF16 storage with FP8 tiles must fail closed on tile gate.
+        ({}, ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 16), "tile gate"),
+        # TPU_ZERO_TIM_PRESLICED_KV=1 shape (N, n_slots, 1, 128, 128) fails packing-axis gate.
+        (
+            {"shape": (16, 26, 1, 128, 128)},
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16),
+            "packing-axis gate",
+        ),
+        # raw_element_bits disagrees with tensor.element_size() (2 bytes = 16 bits).
+        ({}, ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 8), "element-size"),
+        # dtype_tag disagrees with tensor.element_size().
+        (
+            {"dtype_tag": "float8_e4m3fn"},
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 0),
+            "element-size",
+        ),
+        # Unsupported 32-bit element width fails closed.
+        (
+            {"dtype_tag": "float32"},
+            ([4, 3, 2, 1, 0], [[1, 128], [1, 1]], 32),
+            "element-size",
+        ),
+    ],
+)
+def test_measured_fa_layout_fingerprint_bf16_fails_closed(
+    manifest_kwargs, layout, message
+):
+    manifest = _bf16_manifest(**manifest_kwargs)
+    if manifest_kwargs.get("dtype_tag") == "float32":
+        manifest.storages[0] = FakeTensor(
+            shape=(16, 128, 4, 1, 256), element_size=4, dtype="torch.float32"
+        )
+    with pytest.raises(RuntimeError, match=message):
+        rlf.measured_fa_layout_fingerprint(
+            manifest,
+            layout_getter=lambda tensor: layout,
+            package_version=lambda package: "unused",
+        )
+
+
+def test_measured_fa_layout_fingerprint_private_typed_gdn_block_major_gate(monkeypatch):
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    manifest = _bf16_manifest()
+    conv_storage = FakeTensor(shape=(16, 8, 1, 8192), element_size=4, dtype="torch.float32")
+    manifest.storages.append(conv_storage)
+    manifest.pools.append(
+        rpm.PoolEntry(
+            tag="gdn.conv.g0",
+            layer_name="model.layers.0.linear_attn",
+            storage_index=1,
+            base_offset_bytes=0,
+            block_stride_bytes=8 * 8192 * 4,
+            num_blocks=16,
+            regions=(
+                rpm.RegionSpec("gdn_conv_q", 0, 8192 * 4, 512, 8, 16),
+                rpm.RegionSpec("gdn_conv_k", 16 * 512, 8192 * 4, 512, 8, 16),
+                rpm.RegionSpec("gdn_conv_v", 32 * 512, 8192 * 4, 512, 8, 32),
+            ),
+            dtype_tag="float32",
+        )
+    )
+
+    def _bad_getter(tensor):
+        if tensor is conv_storage:
+            # Unpadded taps=3 layout where dim 0 (num_blocks) is NOT major.
+            return ([3, 0, 2, 1], [[8, 128]], 32)
+        return ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16)
+
+    with pytest.raises(RuntimeError, match="block-major gate"):
+        rlf.measured_fa_layout_fingerprint(
+            manifest,
+            layout_getter=_bad_getter,
+            package_version=lambda package: "unused",
+        )
+
+    def _good_getter(tensor):
+        if tensor is conv_storage:
+            return ([3, 1, 2, 0], [[8, 128]], 32)
+        return ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16)
+
+    fp, payload = rlf.measured_fa_layout_fingerprint(
+        manifest,
+        layout_getter=_good_getter,
+        package_version=lambda package: "unused",
+    )
+    assert fp
+    assert payload["element_size_in_bits"] == 16
+
+
 # ---------------------------------------------------------------------------
 # GLM-5.2 MLA fingerprint (row-granular transfers).
 # ---------------------------------------------------------------------------

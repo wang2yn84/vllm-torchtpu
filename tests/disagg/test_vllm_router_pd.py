@@ -41,6 +41,9 @@ PREFILL_KV_PARAMS = {
     "remote_block_ids": [3, 4, 5],
     "remote_host": "10.0.0.7",
     "remote_port": 5555,
+    # ~50 KB flat ASCII routed-experts handoff payload (verifies vllm-router
+    # forwards large flat string keys inside kv_transfer_params verbatim).
+    "_tpu_pd_routed_experts": "v1:0:1024:uint8:1024,48,8:" + ("A" * 50_000),
 }
 DECODE_CHUNKS = [
     {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "4"}}]},

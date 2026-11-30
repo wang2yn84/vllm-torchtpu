@@ -535,6 +535,43 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 num_prefill_checkpoint_blocks=1,
                 prefill_checkpoint_alignment=1,
             )
+        # Under non-pooled (private_typed) Raiden P/D transfer (e.g. Zero-TIM
+        # BF16 5D KV where unified_kv_layout is disabled), XLA TPU layout
+        # assignment places dim 0 (num_blocks) into the minor-2 sublane axis
+        # whenever conv taps < 8 (e.g. taps=3 -> minor_to_major=(3,0,2,1)),
+        # interleaving 8 blocks per (8, 128) tile and breaking block-major raw
+        # byte-span transfers. Pad the conv-state tap axis to a multiple of 8
+        # so dim 0 remains major and every block is physically contiguous;
+        # gdn_attention_core_tpu already slices [:, :kernel_size - 1, :] in
+        # place on the donated buffer.
+        if (
+            vllm_config.kv_transfer_config is not None
+            and not is_conv_state_dim_first()
+            and len(spec.shapes) == 2
+        ):
+            from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+                RAIDEN_PD_CONNECTOR_NAMES,
+                kv_connector_names,
+            )
+            from vllm_torchtpu.platforms.tpu_block_size_utils import (
+                unified_kv_layout_enabled,
+            )
+
+            names = kv_connector_names(vllm_config.kv_transfer_config)
+            if (
+                names
+                and all(name in RAIDEN_PD_CONNECTOR_NAMES for name in names)
+                and not unified_kv_layout_enabled(vllm_config)
+            ):
+                conv_shape = tuple(spec.shapes[0])
+                if conv_shape and conv_shape[0] % 8 != 0:
+                    padded_taps = ((conv_shape[0] + 7) // 8) * 8
+                    padded_conv = (padded_taps, *conv_shape[1:])
+                    spec = dataclasses.replace(
+                        spec,
+                        shapes=(padded_conv, spec.shapes[1]),
+                        page_size_padded=None,
+                    )
         return spec
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:

@@ -82,6 +82,7 @@ EXEMPT_PATHS = {
 # read fails this hook with a message pointing here, which is the moment to
 # decide whether it belongs in envs.py instead.
 BOOTSTRAP_VARS = {
+    "_TPU_SUPPRESS_ZTIM_HYBRID_PREFIX_HITS",
     "LOCAL_RANK",
     "LOCAL_WORLD_SIZE",
     "MASTER_PORT",

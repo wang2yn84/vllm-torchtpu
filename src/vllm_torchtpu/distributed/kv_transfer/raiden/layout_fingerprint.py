@@ -30,6 +30,7 @@ from typing import Any
 from vllm_torchtpu import envs as tpu_envs
 
 from .pool_manifest import (
+    BINDING_PRIVATE_TYPED,
     TAG_DSA_IDX,
     TAG_FA,
     TAG_GDN_CONV,
@@ -58,6 +59,20 @@ EXPECTED_FA_MINOR_TO_MAJOR = _row_major_minor_to_major(5)
 EXPECTED_BLOCK_MAJOR_FA_MINOR_TO_MAJOR = _row_major_minor_to_major(6)
 ROW_CACHE_MINOR_TO_MAJOR = _row_major_minor_to_major(4)
 EXPECTED_FA_TILES = ((4, 128), (4, 1))
+EXPECTED_FA_TILES_BF16 = ((2, 128), (2, 1))
+EXPECTED_FA_TILES_BY_BITS: dict[int, tuple[tuple[int, int], ...]] = {
+    8: EXPECTED_FA_TILES,
+    16: EXPECTED_FA_TILES_BF16,
+}
+_FA_DTYPE_TAG_BITS: dict[str, int] = {
+    "float8_e4m3fn": 8,
+    "float8_e5m2": 8,
+    "int8": 8,
+    "uint8": 8,
+    "bfloat16": 16,
+    "float16": 16,
+    "float32": 32,
+}
 FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
@@ -117,6 +132,42 @@ def expected_fa_minor_to_major(kv_layout: str | None) -> tuple[int, ...]:
     return EXPECTED_FA_MINOR_TO_MAJOR
 
 
+def expected_fa_tiles(element_bits: int) -> tuple[tuple[int, int], ...]:
+    """Return the expected E0' physical tile shape for an FA element width."""
+    tiles = EXPECTED_FA_TILES_BY_BITS.get(int(element_bits))
+    if tiles is None:
+        supported = sorted(EXPECTED_FA_TILES_BY_BITS)
+        raise RuntimeError(
+            "FA layout failed E0' element-size gate: "
+            f"measured={element_bits} expected={supported}"
+        )
+    return tiles
+
+
+def _resolve_fa_element_bits(
+    raw_element_bits: Any, tensor: Any, dtype_tag: str
+) -> int:
+    """Resolve authoritative FA element width in bits and fail closed on drift."""
+    raw_bits = int(raw_element_bits or 0)
+    tensor_bits = (
+        8 * int(tensor.element_size()) if hasattr(tensor, "element_size") else 0
+    )
+    normalized_tag = str(dtype_tag).removeprefix("torch.")
+    tag_bits = _FA_DTYPE_TAG_BITS.get(normalized_tag, 0)
+    if raw_bits > 0 and tensor_bits > 0 and raw_bits != tensor_bits:
+        raise RuntimeError(
+            "FA layout failed E0' element-size gate: "
+            f"measured={raw_bits} tensor={tensor_bits}"
+        )
+    element_bits = raw_bits or tensor_bits or tag_bits or 8
+    if tag_bits > 0 and element_bits != tag_bits:
+        raise RuntimeError(
+            "FA layout failed E0' element-size gate: "
+            f"measured={element_bits} dtype_tag={dtype_tag!r} ({tag_bits}-bit)"
+        )
+    return element_bits
+
+
 def _default_layout_getter(tensor: Any) -> Any:
     from torch_tpu._internal.compile import tpu_torch_compile
 
@@ -159,7 +210,9 @@ def measured_fa_layout_fingerprint(
     raw_minor_to_major, raw_tiles, raw_element_bits = layout
     minor_to_major = tuple(int(dim) for dim in raw_minor_to_major)
     tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
-    element_bits = int(raw_element_bits or 8)
+    element_bits = _resolve_fa_element_bits(
+        raw_element_bits, tensor, getattr(fa_pool, "dtype_tag", "")
+    )
     kv_layout = "block-major" if block_major else "layer-major"
     expected_minor_to_major = expected_fa_minor_to_major(kv_layout)
     if minor_to_major != expected_minor_to_major:
@@ -168,15 +221,21 @@ def measured_fa_layout_fingerprint(
             f"measured={minor_to_major} "
             f"expected={expected_minor_to_major}"
         )
-    if tiles != EXPECTED_FA_TILES:
+    expected_tiles = expected_fa_tiles(element_bits)
+    expected_packing = 32 // element_bits
+    tensor_shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
+    if (
+        len(tensor_shape) == len(expected_minor_to_major)
+        and tensor_shape[-2] != expected_packing
+    ):
+        raise RuntimeError(
+            "FA layout failed E0' packing-axis gate: "
+            f"shape={tensor_shape} expected_packing={expected_packing}"
+        )
+    if tiles != expected_tiles:
         raise RuntimeError(
             "FA layout failed E0' tile gate: "
-            f"measured={tiles} expected={EXPECTED_FA_TILES}"
-        )
-    if element_bits != 8:
-        raise RuntimeError(
-            "FA layout failed E0' element-size gate: "
-            f"measured={element_bits} expected=8"
+            f"measured={tiles} expected={expected_tiles}"
         )
 
     version = package_version or importlib.metadata.version
@@ -203,6 +262,33 @@ def measured_fa_layout_fingerprint(
     unit_bytes = gdn_state_unit_bytes(manifest)
     if unit_bytes:
         payload["gdn_state_unit_bytes"] = unit_bytes
+    # When GDN states live in private_typed storages (e.g. Zero-TIM BF16 5D FA
+    # with unified_kv_layout disabled), verify each distinct GDN storage class
+    # is physically block-major (dim 0 is the most-major axis) so raw byte-span
+    # transfers cannot interleave blocks across TPU sublane tiles.
+    if manifest.binding == BINDING_PRIVATE_TYPED:
+        checked_gdn_tags: set[str] = set()
+        for pool in manifest.pools:
+            state_tag = class_tag(pool.tag)
+            if not state_tag.startswith((TAG_GDN_CONV, TAG_GDN_SSM)):
+                continue
+            if state_tag in checked_gdn_tags:
+                continue
+            checked_gdn_tags.add(state_tag)
+            state_tensor = manifest.storages[pool.storage_index]
+            if not hasattr(state_tensor, "shape"):
+                continue
+            state_layout = getter(state_tensor)
+            if state_layout is None:
+                raise RuntimeError(
+                    f"admitted {pool.tag} storage has no materialized TPU layout"
+                )
+            state_m2m = tuple(int(dim) for dim in state_layout[0])
+            if not state_m2m or state_m2m[-1] != 0:
+                raise RuntimeError(
+                    f"GDN {pool.tag} storage failed E0' block-major gate: "
+                    f"minor_to_major={state_m2m} (dim 0 must be major)"
+                )
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -211,11 +297,14 @@ __all__ = [
     "EXPECTED_BLOCK_MAJOR_FA_MINOR_TO_MAJOR",
     "EXPECTED_FA_MINOR_TO_MAJOR",
     "EXPECTED_FA_TILES",
+    "EXPECTED_FA_TILES_BF16",
+    "EXPECTED_FA_TILES_BY_BITS",
     "FA_LAYOUT_FINGERPRINT_SCHEMA",
     "GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA",
     "KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA",
     "canonical_layout_fingerprint",
     "expected_fa_minor_to_major",
+    "expected_fa_tiles",
     "fa_page_tokens",
     "measured_dsv4_layout_fingerprint",
     "measured_fa_layout_fingerprint",

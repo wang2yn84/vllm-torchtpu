@@ -155,15 +155,20 @@ def _stage3_transfer_released(exc: BaseException) -> bool:
 def _select_committed_mamba_blocks(
     block_tables: list[list[int]],
     num_speculative_blocks: int,
+    *,
+    use_first_block: bool = False,
 ) -> list[int]:
-    """Select each Mamba group's last committed state checkpoint.
+    """Select each Mamba group's committed state checkpoint block.
 
-    The final K entries are speculative, so the committed prompt-end state sits
-    at -(K + 1) for speculative depth K. Any internal prefill checkpoint block
-    reserved by the step sits earlier at -(K + 2) and is excluded because it
-    stores an intermediate prefix state rather than the prompt-end state.
+    Under unified_kv_layout=True, the state block follows (seq_len - 1) // bs:
+    the final K entries are speculative, so the committed prompt-end state sits
+    at -(K + 1). Under non-pooled private_typed GDN with a KV connector (e.g.
+    Zero-TIM BF16 5D KV where unified_kv_layout is disabled and compact-mamba
+    is skipped), extract_mamba_step_metadata pins every request's recurrent and
+    conv state to block_tables[:, 0], so ``use_first_block=True`` selects
+    block_ids[0].
     """
-    required_blocks = num_speculative_blocks + 1
+    required_blocks = 1 if use_first_block else num_speculative_blocks + 1
     committed_blocks: list[int] = []
     for ordinal, block_ids in enumerate(block_tables):
         assert len(block_ids) >= required_blocks, (
@@ -171,7 +176,9 @@ def _select_committed_mamba_blocks(
             f"speculative checkpoints: ordinal={ordinal}, "
             f"blocks={len(block_ids)}, required={required_blocks}"
         )
-        committed_blocks.append(int(block_ids[-required_blocks]))
+        committed_blocks.append(
+            int(block_ids[0] if use_first_block else block_ids[-required_blocks])
+        )
     return committed_blocks
 
 
@@ -1260,7 +1267,15 @@ class TPURaidenConnectorScheduler:
             # only on first admission — the post-async-load resume re-enters
             # with the loaded count set, and must not re-release.
             if (
-                self._stage3_prefix_aware_load_enabled
+                (
+                    self._stage3_prefix_aware_load_enabled
+                    or getattr(
+                        getattr(self.vllm_config, "aux_output_config", None),
+                        "enabled",
+                        False,
+                    )
+                    is True
+                )
                 and int(request.num_computed_tokens) == 0
             ):
                 self._enqueue_stage3_release(request)
@@ -1383,7 +1398,9 @@ class TPURaidenConnectorScheduler:
                     return
                 mamba_block_ids.append(list(grouped_block_ids[mamba_gid]))
             mamba_state_block_ids = _select_committed_mamba_blocks(
-                mamba_block_ids, self._stage3_mamba_num_speculative_blocks
+                mamba_block_ids,
+                self._stage3_mamba_num_speculative_blocks,
+                use_first_block=self._stage3_mamba_uses_first_block(),
             )
         self.reqs_to_load[request.request_id] = LoadMeta(
             uuid=uuid,
@@ -1450,6 +1467,34 @@ class TPURaidenConnectorScheduler:
         if len(normalized) != expected:
             return None
         return normalized
+
+    def _stage3_mamba_uses_first_block(self) -> bool:
+        """True when non-pooled private_typed GDN pins state to block_ids[0]."""
+        if (
+            tpu_envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL is False
+            or tpu_envs.TPU_ZERO_TIM_MODE != "off"
+        ):
+            vllm_config = getattr(self, "vllm_config", None)
+            if vllm_config is None:
+                return True
+            try:
+                from vllm_torchtpu.platforms.tpu_block_size_utils import (
+                    unified_kv_layout_enabled,
+                )
+
+                return not unified_kv_layout_enabled(vllm_config)
+            except Exception:  # noqa: BLE001 — minimal test stubs
+                return True
+        vllm_config = getattr(self, "vllm_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        arch = getattr(model_config, "architecture", None)
+        if not isinstance(arch, str) or not arch:
+            return False
+        from vllm_torchtpu.platforms.tpu_block_size_utils import (
+            unified_kv_layout_enabled,
+        )
+
+        return not unified_kv_layout_enabled(vllm_config)
 
     def _fail_load(
         self, request: "Request", local_block_ids: list[int], reason: str
@@ -1923,7 +1968,9 @@ class TPURaidenConnectorScheduler:
                     "mamba block tables were not provided"
                 )
             mamba_state_block_ids = _select_committed_mamba_blocks(
-                mamba_block_ids, self._stage3_mamba_num_speculative_blocks
+                mamba_block_ids,
+                self._stage3_mamba_num_speculative_blocks,
+                use_first_block=self._stage3_mamba_uses_first_block(),
             )
         uuid = get_uuid()
         now = time.time()
@@ -2237,9 +2284,27 @@ class TPURaidenConnectorWorker:
             return
 
         topology = self._raiden_hybrid_admission_topology()
-        head_geometry = None if self._stage3_kimi else self._gdn_head_geometry()
-        if self.is_producer and head_geometry is not None:
-            self._validate_gdn_transfer_geometry(head_geometry)
+        kv_cache_config_preview = getattr(runner, "kv_cache_config", None)
+        kv_cache_groups_preview = (
+            tuple(kv_cache_config_preview.kv_cache_groups or ())
+            if kv_cache_config_preview is not None
+            else ()
+        )
+        has_mamba = (
+            any(isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_groups_preview)
+            or any(
+                isinstance(v, (tuple, list))
+                for v in (self.named_kv_caches or {}).values()
+            )
+            or self._model_config_int("linear_num_key_heads", 0) > 0
+            or self._model_config_int("linear_num_value_heads", 0) > 0
+        )
+        head_geometry = (
+            None if (self._stage3_kimi or not has_mamba) else self._gdn_head_geometry()
+        )
+        if self.is_producer and not self._stage3_kimi:
+            if head_geometry is not None:
+                self._validate_gdn_transfer_geometry(head_geometry)
             _raiden_dst_dcp_size(self.vllm_config)
         controller_address = self._require_reshard_controller_address()
 
@@ -2297,17 +2362,26 @@ class TPURaidenConnectorWorker:
                 )
             manifest = rpm.build_kimi_k3_pool_manifest(**manifest_args)
         else:
-            assert head_geometry is not None
-            gdn_geometry = rpm.GdnHeadGeometry(
-                local_key_heads=head_geometry.local_num_kq_heads,
-                local_value_heads=head_geometry.local_num_v_heads,
-                key_head_dim=self._model_config_int("linear_key_head_dim", 1),
-                value_head_dim=self._model_config_int(
-                    "linear_value_head_dim",
-                    self._model_config_int("linear_key_head_dim", 1),
-                ),
-                conv_kernel_size=self._model_config_int("linear_conv_kernel_dim", 4),
-            )
+            if head_geometry is not None:
+                gdn_geometry = rpm.GdnHeadGeometry(
+                    local_key_heads=head_geometry.local_num_kq_heads,
+                    local_value_heads=head_geometry.local_num_v_heads,
+                    key_head_dim=self._model_config_int("linear_key_head_dim", 1),
+                    value_head_dim=self._model_config_int(
+                        "linear_value_head_dim",
+                        self._model_config_int("linear_key_head_dim", 1),
+                    ),
+                    conv_kernel_size=self._model_config_int(
+                        "linear_conv_kernel_dim", 4
+                    ),
+                )
+            else:
+                gdn_geometry = rpm.GdnHeadGeometry(
+                    local_key_heads=0,
+                    local_value_heads=0,
+                    key_head_dim=0,
+                    value_head_dim=0,
+                )
             if _raiden_seq_on_lane_layout():
                 if runner.bm_pool_layout is not None:
                     raise NotImplementedError(
@@ -4350,7 +4424,7 @@ class TPURaidenConnectorWorker:
             lower_kda_state_shard_spans,
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
-            EXPECTED_FA_TILES,
+            EXPECTED_FA_TILES_BY_BITS,
             expected_fa_minor_to_major,
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
@@ -4386,8 +4460,8 @@ class TPURaidenConnectorWorker:
             if (
                 measured_minor_to_major
                 != expected_fa_minor_to_major(payload.get("kv_layout"))
-                or measured_tiles != EXPECTED_FA_TILES
-                or measured_element_bits != 8
+                or measured_element_bits not in EXPECTED_FA_TILES_BY_BITS
+                or measured_tiles != EXPECTED_FA_TILES_BY_BITS[measured_element_bits]
             ):
                 raise RuntimeError(
                     "aliased raw GDN lowering is unsupported for the "

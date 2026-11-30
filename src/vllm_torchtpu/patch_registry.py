@@ -107,6 +107,12 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_hybrid_kv_load_failure_recovery", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
+    # Before raiden_pd_completion so prefill routed_experts attach to
+    # kv_transfer_params before send-completion snapshots them.
+    Patch(
+        "vllm_torchtpu.core.raiden_pd_routed_experts:patch_pd_routed_experts",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
