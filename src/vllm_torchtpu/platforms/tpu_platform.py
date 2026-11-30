@@ -1592,7 +1592,10 @@ class TpuPlatform(Platform):
                 )
             else:
                 is_hybrid = vllm_config.model_config.is_hybrid
-                if not is_hybrid and not cache_config.user_specified_block_size:
+                use_unified = unified_kv_layout_enabled(vllm_config)
+                if (
+                    not is_hybrid or not use_unified
+                ) and not cache_config.user_specified_block_size:
                     default = backend_cls.get_page_size(vllm_config)
                     cache_config.block_size = (  # type: ignore[assignment]
                         backend_cls.get_preferred_block_size(default)

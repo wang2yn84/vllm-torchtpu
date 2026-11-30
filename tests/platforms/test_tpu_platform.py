@@ -341,11 +341,37 @@ class TestTpuPlatform:
         self, mock_prepare_env, mock_apply_patches, vllm_config
     ):
         vllm_config.model_config.is_hybrid = True
-        # A hybrid architecture with no pooled state path runs the split
-        # layout, kv-transfer or not.
+        # Non-unified hybrid models still derive block_size from the attention
+        # backend page size unless user-specified.
         vllm_config.kv_transfer_config = MagicMock()
         vllm_config.kv_transfer_config.kv_connector = "TPUConnector"
-        vllm_config.cache_config.block_size = 123  # already set
+        vllm_config.cache_config.block_size = 123  # not user-specified
+
+        vllm_config, mock_pallas = set_mock_attn_to_vllm_config(vllm_config, 999, 16)
+        mock_pallas.get_preferred_block_size.side_effect = lambda d: d
+
+        with patch(
+            "vllm_torchtpu.platforms.tpu_platform.update_tpu_block_size_and_slot_config"
+        ) as mock_update:
+            TpuPlatform.update_block_size_for_backend(vllm_config)
+
+        mock_update.assert_not_called()
+        mock_pallas.get_page_size.assert_called_once_with(vllm_config)
+        mock_pallas.get_preferred_block_size.assert_called_once_with(999)
+        assert vllm_config.cache_config.block_size == 999
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_hybrid_unified_keeps_block_size(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("TPU_ZERO_TIM_MODE", raising=False)
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+        vllm_config.cache_config.block_size = 123
 
         vllm_config, mock_pallas = set_mock_attn_to_vllm_config(vllm_config, 999, 16)
 
@@ -354,13 +380,33 @@ class TestTpuPlatform:
         ) as mock_update:
             TpuPlatform.update_block_size_for_backend(vllm_config)
 
-        # The split-layout path must not run the block-size derivation
-        # helper.
-        mock_update.assert_not_called()
-        # Verify block_size wasn't overridden by get_page_size
-        assert vllm_config.cache_config.block_size == 123
-        # And get_page_size shouldn't even be called because is_hybrid is True
+        mock_update.assert_called_once_with(vllm_config, mock_pallas)
         mock_pallas.get_page_size.assert_not_called()
+        assert vllm_config.cache_config.block_size == 123
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_hybrid_user_specified_block_size_untouched(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.kv_transfer_config = MagicMock()
+        vllm_config.kv_transfer_config.kv_connector = "TPUConnector"
+        vllm_config.cache_config.block_size = 123
+        vllm_config.cache_config.user_specified_block_size = True
+
+        vllm_config, mock_pallas = set_mock_attn_to_vllm_config(vllm_config, 999, 16)
+
+        with patch(
+            "vllm_torchtpu.platforms.tpu_platform.update_tpu_block_size_and_slot_config"
+        ) as mock_update:
+            TpuPlatform.update_block_size_for_backend(vllm_config)
+
+        mock_update.assert_not_called()
+        mock_pallas.get_page_size.assert_not_called()
+        assert vllm_config.cache_config.block_size == 123
 
     @patch.dict("os.environ", {"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "1"})
     @patch("vllm_torchtpu.patch_registry.apply")
