@@ -103,7 +103,7 @@ def _resolve_window_bytes(window_bytes: int | None) -> int:
     """Resolve async H2D sync window budget (env VLLM_TPU_RELOAD_WINDOW_MB)."""
     if window_bytes is not None:
         return max(1, int(window_bytes))
-    raw = os.environ.get("VLLM_TPU_RELOAD_WINDOW_MB", "").strip()
+    raw = str(envs.VLLM_TPU_RELOAD_WINDOW_MB or "").strip()
     if raw:
         try:
             mb = int(raw)
@@ -116,7 +116,7 @@ def _resolve_window_bytes(window_bytes: int | None) -> int:
 
 def _resolve_arena_bytes() -> int:
     """Resolve optional pre-allocated HBM staging arena size in bytes (0 = off)."""
-    raw = os.environ.get("VLLM_TPU_RELOAD_ARENA_MB", "").strip()
+    raw = str(envs.VLLM_TPU_RELOAD_ARENA_MB or "").strip()
     if raw:
         try:
             mb = int(raw)

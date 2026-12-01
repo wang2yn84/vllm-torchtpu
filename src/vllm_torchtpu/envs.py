@@ -146,6 +146,8 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     VLLM_TPU_FAST_RELOAD: bool = True
+    VLLM_TPU_RELOAD_WINDOW_MB: str = ""
+    VLLM_TPU_RELOAD_ARENA_MB: str = ""
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -1431,6 +1433,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DRAFT_SYNC_TIMING": env_bool("VLLM_TPU_DRAFT_SYNC_TIMING", default=False),
     # Enable TPU-native batched async in-place HBM weight reload & partial/delta sync.
     "VLLM_TPU_FAST_RELOAD": env_bool("VLLM_TPU_FAST_RELOAD", default=True),
+    # Optional override (in MiB) for async H2D sync window budget in weight_reload.py.
+    "VLLM_TPU_RELOAD_WINDOW_MB": env_str("VLLM_TPU_RELOAD_WINDOW_MB", default=""),
+    # Optional pre-allocated HBM staging arena size in MiB (empty/0 disables arena).
+    "VLLM_TPU_RELOAD_ARENA_MB": env_str("VLLM_TPU_RELOAD_ARENA_MB", default=""),
 }
 
 
