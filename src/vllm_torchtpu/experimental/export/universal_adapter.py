@@ -473,6 +473,11 @@ def load_vllm_model(vllm_config: Any, *, load_format: str) -> nn.Module:
                 )
 
             model = run_model_loader(vllm_config)
+            from vllm_torchtpu.layers.adapter.quantization import (
+                validate_tpu_quantization,
+            )
+
+            validate_tpu_quantization(model, vllm_config.quant_config)
             draft = _load_mtp_draft(vllm_config, model)
             separate_draft = draft_model.load_draft_model(vllm_config, model, mesh)
             # Same step vLLM's executors run right after `load_model`: it picks
