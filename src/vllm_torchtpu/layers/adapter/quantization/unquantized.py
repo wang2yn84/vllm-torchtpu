@@ -92,10 +92,29 @@ logger = init_logger(__name__)
 _ZERO_TIM_MOE_TP_GROUPS: dict[tuple[int, int, tuple[int, ...]], Any] = {}
 
 
+def zero_tim_moe_armed(quant_method: Any) -> bool:
+    """True iff Zero-TIM is active and ``quant_method`` owns Zero-TIM MoE.
+
+    Single None-safe predicate shared by ``supports_internal_mk``,
+    ``VllmMoERunner._fused_output_is_reduced``, ``_uses_zero_tim_shared_expert``,
+    and ``_forward_monolithic_tpu`` so collective ownership and execution cannot
+    disagree across target models, BF16 self-draft/MTP layers, or CPU tests.
+    """
+    if quant_method is None:
+        return False
+    from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+
+    return is_zero_tim_active() and bool(
+        getattr(quant_method, "_zero_tim_armed", False)
+    )
+
+
 def _resolve_zero_tim_moe_tp_group(layer: Any):
     """Return the process group spanning ranks that share ``layer``'s EP shard.
 
-    - Pure TP MoE (``use_ep=False``): returns ``get_tp_group()``.
+    - Pure TP MoE (``use_ep=False``): returns ``get_tp_group()`` when
+      ``moe_tp_size <= tp_group.world_size``, or ``get_ep_group()`` when
+      ``DP > 1`` flattened ``DP x TP`` into ``moe_config.tp_size``.
     - 2D ``TP_moe x EP`` (``use_ep=True`` and ``moe_tp_size > 1``): prefers
       ``get_intra_chip_group()`` when it matches ``moe_tp_size`` (e.g.
       ``TPU_MOE_HIERARCHICAL_EP=1`` on Ironwood), and otherwise builds and
@@ -106,7 +125,12 @@ def _resolve_zero_tim_moe_tp_group(layer: Any):
     use_ep = bool(layer.moe_config.moe_parallel_config.use_ep)
     moe_tp_size = int(layer.moe_config.tp_size)
     if not use_ep:
-        return get_tp_group()
+        tp_grp = get_tp_group()
+        if moe_tp_size > int(tp_grp.world_size):
+            ep_grp = get_ep_group()
+            if int(ep_grp.world_size) == moe_tp_size:
+                return ep_grp
+        return tp_grp
 
     from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group
 
@@ -416,6 +440,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # Parent sets _is_monolithic=False on TPU and skips wiring
         # apply_monolithic.  Override both after super().__init__().
         self.apply_monolithic = self._select_monolithic()
+        self._zero_tim_armed: bool = False
         # TPUModelRunner publishes its padded-token skipping policy while it
         # builds the target and draft models. A layer built outside that scope
         # (only unit tests do) runs the stock path.
@@ -434,8 +459,13 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
 
     @property
     def supports_internal_mk(self) -> bool:
-        # We need to take control of collective communication (AllGather/ReduceScatter)
-        # to pipeline them with MoE computation when chunking is enabled.
+        # Take control of DP/SP AllGather and ReduceScatter when:
+        # - Zero-TIM MoE is armed on this layer (it performs its own bit-exact
+        #   AllGather and int32 EP ReduceScatter/AllReduce; letting vLLM's naive
+        #   combine run afterward would double-reduce by DP_SIZE); or
+        # - collective/compute chunk pipelining is enabled.
+        if zero_tim_moe_armed(self):
+            return True
         return enable_pipelined_collective_and_compute()
 
     def _select_monolithic(self):
@@ -457,6 +487,11 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             if activation_str != "silu":
                 raise NotImplementedError(
                     f"TPU_ZERO_TIM_MODE MoE requires silu activation, got {activation_str!r}."
+                )
+            if int(getattr(layer.moe_config, "pcp_size", 1)) > 1:
+                raise NotImplementedError(
+                    "TPU_ZERO_TIM_MODE MoE does not support prefill context "
+                    "parallelism (pcp_size > 1)."
                 )
             if layer.moe_config.moe_parallel_config.use_ep:
                 moe_routing.validate_linear_ep_placement(layer)
@@ -538,6 +573,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 if envs.TPU_ZERO_TIM_FREE_BF16:
                     _maybe_free_bf16_param(layer, "w13_weight", protected_ids=set())
                     _maybe_free_bf16_param(layer, "w2_weight", protected_ids=set())
+                self._zero_tim_armed = w13_ekn.device.type == "tpu"
                 return
             mx_w2 = ozaki_moe_w2_amax_ftz(w2_ekn)
             if moe_tp_size > 1:
@@ -560,7 +596,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             if envs.TPU_ZERO_TIM_FREE_BF16:
                 _maybe_free_bf16_param(layer, "w13_weight", protected_ids=set())
                 _maybe_free_bf16_param(layer, "w2_weight", protected_ids=set())
+            self._zero_tim_armed = w13_ekn.device.type == "tpu"
             return
+
+        self._zero_tim_armed = False
 
         w13_weight, w2_weight = _bf16_gmm_moe_layout(
             layer.w13_weight.data,
@@ -640,6 +679,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         `process_weights_after_loading` would have set.
         """
         target_layer = cast("TpuRoutedExperts", target_layer)
+        self._zero_tim_armed = False
         if self.moe.has_bias:
             raise NotImplementedError(
                 "BF16 self-draft of a Zero-TIM MoE does not support routed expert biases."
@@ -690,16 +730,22 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     ) -> torch.Tensor:
         """Forward pass using TPU-native GMM kernel."""
         layer = cast("TpuRoutedExperts", layer)
-        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
 
         if (
-            is_zero_tim_active()
+            zero_tim_moe_armed(self)
             and x.device.type == "tpu"
             and (hasattr(layer, "_ozaki_w13_sl") or hasattr(layer, "_hyb_w13_a"))
         ):
+            if int(getattr(layer.moe_config, "pcp_size", 1)) > 1:
+                raise NotImplementedError(
+                    "TPU_ZERO_TIM_MODE MoE does not support prefill context "
+                    "parallelism (pcp_size > 1)."
+                )
             from torch.distributed import _functional_collectives as funcol
-            from vllm.distributed import get_ep_group, get_tp_group
+            from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
             from vllm_torchtpu.layers.adapter.custom_ops.zero_tim_ops import (
+                ZeroTimTokenDispatch,
+                _ep_fixed_combine_mode,
                 hybrid_moe_forward_local,
                 hybrid_moe_forward_rowpar,
                 ozaki_bitkey_router_topk,
@@ -711,9 +757,11 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 ozaki_moe_w13_act_ep_tp,
                 ozaki_moe_w13_act_tp,
                 ozaki_moe_w2_raw_tp,
+                slice_zero_tim_token_rows,
+                zero_tim_all_gather,
             )
 
-            topk_weights, topk_ids = ozaki_bitkey_router_topk(
+            topk_weights_loc, topk_ids_loc = ozaki_bitkey_router_topk(
                 router_logits,
                 topk=layer.moe_config.experts_per_token,
                 renormalize=bool(layer.renormalize),
@@ -722,15 +770,86 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                     layer, "e_score_correction_bias", None
                 ),
             )
-            if layer.capture_fn is not None:
-                layer.capture_fn(topk_ids)
 
             use_ep = layer.moe_config.moe_parallel_config.use_ep
             moe_tp_size = int(layer.moe_config.tp_size)
             moe_tp_rank = int(layer.moe_config.tp_rank)
             ep_size = int(layer.moe_config.ep_size)
+            dp_size = int(getattr(layer.moe_config, "dp_size", 1))
+            is_sp = bool(getattr(layer.moe_config, "is_sequence_parallel", False))
+            ep_active_flag = use_ep and ep_size > 1
+            is_hyb = hasattr(layer, "_hyb_w13_a")
 
-            if hasattr(layer, "_hyb_w13_a"):
+            tok_grp = (
+                get_ep_group()
+                if is_sp
+                else (
+                    get_dp_group()
+                    if dp_size > 1 and (ep_active_flag or moe_tp_size > 1)
+                    else None
+                )
+            )
+            if tok_grp is not None and int(tok_grp.world_size) <= 1:
+                tok_grp = None
+
+            if not is_sp and layer.capture_fn is not None:
+                # Non-SP: capture this rank's local [S, K] rows before DP gather,
+                # matching TPURoutedExpertsCapturer(num_gathered_dp_ranks=1).
+                layer.capture_fn(topk_ids_loc)
+
+            local_rows = x.shape[0]
+            dispatch: ZeroTimTokenDispatch | None = None
+            topk_weights = topk_weights_loc
+            topk_ids = topk_ids_loc
+            if tok_grp is not None:
+                dispatch = ZeroTimTokenDispatch(
+                    tok_group=tok_grp,
+                    local_rows=local_rows,
+                    is_sequence_parallel=is_sp,
+                    dp_size=dp_size,
+                    tp_group=get_tp_group() if not is_sp else None,
+                )
+                x = zero_tim_all_gather(x, 0, tok_grp)
+                topk_ids = zero_tim_all_gather(topk_ids_loc, 0, tok_grp)
+                if is_sp and layer.capture_fn is not None:
+                    # SP chunks input rows by TP before MoERunner, so reconstruct
+                    # this DP engine's full [S_full, K] rows for the capturer.
+                    if dp_size > 1:
+                        tp_grp = get_tp_group()
+                        tok_ranks = tuple(getattr(tok_grp, "ranks", ()))
+                        tp_ranks = tuple(getattr(tp_grp, "ranks", ()))
+                        if (
+                            tok_ranks
+                            and tp_ranks
+                            and all(r in tok_ranks for r in tp_ranks)
+                        ):
+                            pos = [tok_ranks.index(r) for r in tp_ranks]
+                            if pos == list(range(pos[0], pos[0] + len(pos))):
+                                start = pos[0] * local_rows
+                                layer.capture_fn(
+                                    topk_ids[start : start + len(pos) * local_rows]
+                                )
+                            else:
+                                layer.capture_fn(
+                                    zero_tim_all_gather(topk_ids_loc, 0, tp_grp)
+                                )
+                        else:
+                            dp_grp = get_dp_group()
+                            s_full = topk_ids.shape[0] // dp_size
+                            dp_start = int(dp_grp.rank_in_group) * s_full
+                            layer.capture_fn(topk_ids[dp_start : dp_start + s_full])
+                    else:
+                        layer.capture_fn(topk_ids)
+                need_gathered_weights = (
+                    (not ep_active_flag and not is_hyb)
+                    or (ep_active_flag and _ep_fixed_combine_mode() != "0")
+                )
+                if need_gathered_weights:
+                    topk_weights = zero_tim_all_gather(topk_weights_loc, 0, tok_grp)
+            elif is_sp and layer.capture_fn is not None:
+                layer.capture_fn(topk_ids_loc)
+
+            if is_hyb:
                 # P87 Hybrid Zero-TIM 2.0 (CertiSum MXFP4 routed experts).
                 ep_active = use_ep and ep_size > 1
                 if ep_active:
@@ -753,7 +872,9 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 return ozaki_moe_ep_reduce_and_combine(
                     ye_i32,
                     topk_weights,
-                    ep_dev_group=get_ep_group().device_group if ep_active else None,
+                    ep_group=get_ep_group() if ep_active else None,
+                    dispatch=dispatch,
+                    local_topk_weights=topk_weights_loc,
                 )
 
             if use_ep and ep_size > 1 and moe_tp_size > 1:
@@ -792,14 +913,16 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                     layer=layer,
                 )
                 # Only moe_tp_rank==0 emits bitcast int32 for this ep_rank's
-                # experts so EP AllReduce sums strictly disjoint expert
+                # experts so EP reduction sums strictly disjoint expert
                 # contributions (0-ULP == TP=1, EP=1).
                 if moe_tp_rank != 0:
                     ye_i32 = torch.zeros_like(ye_i32)
                 return ozaki_moe_ep_reduce_and_combine(
                     ye_i32,
                     topk_weights,
-                    ep_dev_group=get_ep_group().device_group,
+                    ep_group=get_ep_group(),
+                    dispatch=dispatch,
+                    local_topk_weights=topk_weights_loc,
                 )
 
             if use_ep and ep_size > 1:
@@ -810,30 +933,38 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 return ozaki_moe_ep_reduce_and_combine(
                     ye_i32,
                     topk_weights,
-                    ep_dev_group=get_ep_group().device_group,
+                    ep_group=get_ep_group(),
+                    dispatch=dispatch,
+                    local_topk_weights=topk_weights_loc,
                 )
 
             if not use_ep and moe_tp_size > 1:
                 act_loc, mx_loc, order, sorted_e, group_sizes = (
                     ozaki_moe_w13_act_tp(x, topk_ids, layer)
                 )
-                tp_dev_group = get_tp_group().device_group
-                mx_global = funcol.all_reduce(mx_loc, "max", tp_dev_group)
+                moe_tp_dev = _resolve_zero_tim_moe_tp_group(layer).device_group
+                mx_global = funcol.all_reduce(mx_loc, "max", moe_tp_dev)
                 if isinstance(mx_global, funcol.AsyncCollectiveTensor):
                     mx_global = funcol.wait_tensor(mx_global)
 
                 g_cat_loc, eh_dn = ozaki_moe_w2_raw_tp(
                     act_loc, mx_global, group_sizes, layer
                 )
-                g_cat_global = funcol.all_reduce(g_cat_loc, "sum", tp_dev_group)
+                g_cat_global = funcol.all_reduce(g_cat_loc, "sum", moe_tp_dev)
                 if isinstance(g_cat_global, funcol.AsyncCollectiveTensor):
                     g_cat_global = funcol.wait_tensor(g_cat_global)
 
-                return ozaki_moe_epilogue_combine_tp(
+                out = ozaki_moe_epilogue_combine_tp(
                     g_cat_global, eh_dn, sorted_e, order, topk_weights, layer
                 )
+                if dispatch is not None:
+                    out = slice_zero_tim_token_rows(out, dispatch)
+                return out
 
-            return ozaki_moe_forward_tp1(x, topk_weights, topk_ids, layer)
+            out = ozaki_moe_forward_tp1(x, topk_weights, topk_ids, layer)
+            if dispatch is not None:
+                out = slice_zero_tim_token_rows(out, dispatch)
+            return out
 
         activation_str = self._tpu_activation_str
         assert activation_str is not None, (
