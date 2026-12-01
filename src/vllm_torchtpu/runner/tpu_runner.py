@@ -137,8 +137,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
-from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_config
-from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
+from vllm_torchtpu.layers.adapter.quantization import (
+    get_tpu_quantization_config,
+    validate_tpu_quantization,
+)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
@@ -6603,7 +6605,7 @@ class TPUModelRunner(GPUModelRunner):
             model = load_model(
                 vllm_config=self.vllm_config, model_config=self.model_config
             )
-        validate_online_fp8(model, self.vllm_config.quant_config)
+        validate_tpu_quantization(model, self.vllm_config.quant_config)
         self.model = model
         if self.lora_config is not None:
             self.model = self.load_lora_model(self.model, self.vllm_config, self.device)

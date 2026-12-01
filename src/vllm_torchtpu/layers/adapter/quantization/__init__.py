@@ -27,6 +27,7 @@ Flow:
 
 import copy
 
+import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers import quantization as vllm_quantization
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -44,9 +45,15 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.modelopt_mixed import (
     VllmModelOptMixedConfig,
 )
-from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmMxfp4Config
+from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+    VllmMxfp4Config,
+    validate_mxfp4_quantization,
+)
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
-from vllm_torchtpu.layers.adapter.quantization.online_fp8 import attach_online_fp8
+from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
+    attach_online_fp8,
+    validate_online_fp8,
+)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.layers.core import quant_methods
 from vllm_torchtpu.logger import init_logger
@@ -195,3 +202,12 @@ def get_tpu_quantization_config(
     config = VllmConfig.get_quantization_config(model_config, vllm_config.load_config)
     assert config is not None
     return attach_online_fp8(config, vllm_config)
+
+
+def validate_tpu_quantization(
+    model: torch.nn.Module,
+    quant_config: QuantizationConfig | None,
+) -> None:
+    """Audit a loaded target model against its TPU quantization config."""
+    validate_online_fp8(model, quant_config)
+    validate_mxfp4_quantization(model, quant_config)

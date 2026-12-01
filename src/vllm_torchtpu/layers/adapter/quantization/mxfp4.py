@@ -60,7 +60,10 @@ from vllm.model_executor.layers.quantization import (
     QuantizationMethods,
     register_quantization_config,
 )
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
@@ -362,6 +365,62 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             return pipelined_fused_moe_gmm(**kwargs)
 
         return fused_moe_gmm(**kwargs)
+
+
+def _pp_sum(value: int) -> int:
+    """Sum an integer count across pipeline-parallel ranks when initialized."""
+    from vllm.distributed import parallel_state
+
+    if not parallel_state.model_parallel_is_initialized():
+        return value
+    pp_group = parallel_state.get_pp_group()
+    if pp_group.world_size <= 1:
+        return value
+    count = torch.tensor([value], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(
+        count, op=torch.distributed.ReduceOp.SUM, group=pp_group.cpu_group
+    )
+    return int(count.item())
+
+
+def validate_mxfp4_quantization(
+    model: torch.nn.Module,
+    config: QuantizationConfig | None,
+) -> None:
+    """Fail closed if TPU MXFP4 quantized zero MoE layers on a target model.
+
+    ``VllmMxfp4Config.get_quant_method`` intentionally falls back to
+    ``VllmUnquantizedLinearMethod`` for ``LinearBase`` modules so attention and
+    shared-expert projections in MoE models stay on TPU's canonical ``(k, n)``
+    linear path. On a dense model with no ``RoutedExperts`` layers, however,
+    that fallback would silently run the entire model in unquantized BF16.
+
+    Under pipeline parallelism (``PP > 1``), individual stages of hybrid
+    dense+MoE architectures (for example, leading dense layers) may hold zero
+    local MoE modules while other stages hold quantized MoE modules, so the
+    count is summed across the PP CPU group before checking.
+    """
+    if not isinstance(config, VllmMxfp4Config):
+        return
+
+    local_mxfp4_moe_layers = 0
+    local_linear_layers = 0
+    for module in model.modules():
+        if isinstance(getattr(module, "quant_method", None), VllmMxfp4MoEMethod):
+            local_mxfp4_moe_layers += 1
+        elif isinstance(module, LinearBase):
+            local_linear_layers += 1
+
+    total_mxfp4_moe_layers = _pp_sum(local_mxfp4_moe_layers)
+    if total_mxfp4_moe_layers == 0:
+        raise ValueError(
+            "MXFP4 quantization on TPU only quantizes MoE (RoutedExperts) "
+            f"layers, but 0 MoE layers were quantized ({local_linear_layers} "
+            "LinearBase layers fell back to unquantized BF16). Refusing to "
+            "silently run an unquantized dense model under --quantization "
+            "mxfp4. Use --quantization fp8 or a modelopt_mixed checkpoint for "
+            "dense models, or omit --quantization to run BF16 explicitly."
+        )
 
 
 REQUANTIZED_BLOCK_SIZE = (
