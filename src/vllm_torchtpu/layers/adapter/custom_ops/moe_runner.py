@@ -138,18 +138,15 @@ class VllmMoERunner(MoERunner):
         ):
             return True
         # Zero-TIM unquantized MoE owns its exact AllReduce(MAX) + int32
-        # AllReduce(SUM) inside VllmUnquantizedFusedMoEMethod.
-        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+        # EP ReduceScatter/AllReduce inside VllmUnquantizedFusedMoEMethod.
+        from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+            zero_tim_moe_armed,
+        )
 
-        if is_zero_tim_active() and not getattr(
+        if zero_tim_moe_armed(self._quant_method) and not getattr(
             self.moe_config, "skip_final_all_reduce", False
         ):
-            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                VllmUnquantizedFusedMoEMethod,
-            )
-
-            if isinstance(self._quant_method, VllmUnquantizedFusedMoEMethod):
-                return True
+            return True
         if not envs.USE_MOE_FUSED_EP_KERNEL or getattr(
             self.moe_config, "skip_final_all_reduce", False
         ):
@@ -198,20 +195,16 @@ class VllmMoERunner(MoERunner):
 
     def _uses_zero_tim_shared_expert(self) -> bool:
         """Whether Zero-TIM computes and FP32-reduces the shared expert directly."""
-        from vllm_torchtpu.kernels.zero_tim.mode_spec import is_zero_tim_active
+        from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+            zero_tim_moe_armed,
+        )
 
         if (
-            not is_zero_tim_active()
+            not zero_tim_moe_armed(self._quant_method)
             or self._shared_experts is None
             or getattr(self.moe_config, "skip_final_all_reduce", False)
             or getattr(self.moe_config, "is_sequence_parallel", False)
         ):
-            return False
-        from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-            VllmUnquantizedFusedMoEMethod,
-        )
-
-        if not isinstance(self._quant_method, VllmUnquantizedFusedMoEMethod):
             return False
         mlp = getattr(self._shared_experts, "_layer", self._shared_experts)
         gate_up = getattr(mlp, "gate_up_proj", None)

@@ -20,7 +20,7 @@ exact fake-tensor shapes and dtypes.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -2098,47 +2098,251 @@ def ozaki_moe_ep_combine(
     return op(ye_slots_i32, topk_weights)
 
 
+class ZeroTimTokenDispatch(NamedTuple):
+    """Token-sharding collective plan for Zero-TIM MoE under DP>1 or SP."""
+
+    tok_group: Any
+    local_rows: Any
+    is_sequence_parallel: bool
+    dp_size: int
+    tp_group: Any | None = None
+
+
+def zero_tim_all_gather(t: torch.Tensor, dim: int, grp: Any) -> torch.Tensor:
+    """Bit-exact all-gather across ``grp`` along ``dim`` (TPU funcol or CPU)."""
+    if t.device.type == "tpu":
+        from torch.distributed import _functional_collectives as funcol
+
+        out = funcol.all_gather_tensor(t.contiguous(), dim, grp.device_group)
+        if isinstance(out, funcol.AsyncCollectiveTensor):
+            out = funcol.wait_tensor(out)
+        return out
+    if hasattr(grp, "all_gather"):
+        return grp.all_gather(t.contiguous(), dim=dim)
+    parts = [torch.empty_like(t) for _ in range(int(grp.world_size))]
+    torch.distributed.all_gather(parts, t.contiguous(), group=grp.cpu_group)
+    return torch.cat(parts, dim=dim)
+
+
+def _zero_tim_all_reduce(
+    t: torch.Tensor, op: str, grp: Any | None = None, *, dev_group: Any | None = None
+) -> torch.Tensor:
+    """All-reduce ``t`` with ``op`` (`"sum"` or `"max"`) over ``grp`` or ``dev_group``."""
+    if t.device.type == "tpu":
+        from torch.distributed import _functional_collectives as funcol
+
+        pg = dev_group if dev_group is not None else grp.device_group
+        out = funcol.all_reduce(t, op, pg)
+        if isinstance(out, funcol.AsyncCollectiveTensor):
+            out = funcol.wait_tensor(out)
+        return out
+    if grp is not None and hasattr(grp, "all_reduce_op"):
+        return grp.all_reduce_op(t, op)
+    if grp is not None and op == "sum" and hasattr(grp, "all_reduce"):
+        return grp.all_reduce(t)
+    out = t.clone()
+    red = (
+        torch.distributed.ReduceOp.MAX
+        if op == "max"
+        else torch.distributed.ReduceOp.SUM
+    )
+    pg = grp.cpu_group if grp is not None else dev_group
+    torch.distributed.all_reduce(out, op=red, group=pg)
+    return out
+
+
+def _zero_tim_reduce_scatter_sum_i32(t: torch.Tensor, grp: Any) -> torch.Tensor:
+    """Exact int32 ``reduce_scatter(SUM, dim=0)`` across ``grp``.
+
+    Flattens 3D `[G*S, K, H]` inputs to 2D `[G*S, K*H]` before the collective
+    so TPU `reduce_scatter_tensor` always lowers as a standard 2D dim-0
+    collective, then restores `[S, K, H]`.
+    """
+    orig_shape = t.shape
+    world_size = int(grp.world_size)
+    flat = t.reshape(orig_shape[0], -1).contiguous() if t.ndim > 2 else t.contiguous()
+    if flat.device.type == "tpu":
+        from torch.distributed import _functional_collectives as funcol
+
+        out = funcol.reduce_scatter_tensor(flat, "sum", 0, grp.device_group)
+        if isinstance(out, funcol.AsyncCollectiveTensor):
+            out = funcol.wait_tensor(out)
+    elif hasattr(grp, "reduce_scatter"):
+        out = grp.reduce_scatter(flat, dim=0)
+    else:
+        out = torch.empty(
+            (flat.shape[0] // world_size, *flat.shape[1:]),
+            dtype=flat.dtype,
+            device=flat.device,
+        )
+        torch.distributed.reduce_scatter_tensor(
+            out, flat, op=torch.distributed.ReduceOp.SUM, group=grp.cpu_group
+        )
+    if t.ndim > 2:
+        return out.reshape(orig_shape[0] // world_size, *orig_shape[1:])
+    return out
+
+
+def slice_zero_tim_token_rows(
+    t: torch.Tensor, dispatch: ZeroTimTokenDispatch
+) -> torch.Tensor:
+    """Slice this rank's local token rows using ``tok_group.rank_in_group``."""
+    rank = int(dispatch.tok_group.rank_in_group)
+    start = rank * dispatch.local_rows
+    return t[start : start + dispatch.local_rows]
+
+
+def _is_orthogonal_2d_ep(tok_grp: Any, tp_grp: Any, ep_grp: Any) -> bool:
+    """True when ``ep_grp`` is the exact Cartesian product ``tok_grp x tp_grp``."""
+    tok_ranks = tuple(getattr(tok_grp, "ranks", ()))
+    tp_ranks = tuple(getattr(tp_grp, "ranks", ()))
+    ep_ranks = tuple(getattr(ep_grp, "ranks", ()))
+    if not tok_ranks or not tp_ranks or not ep_ranks:
+        return False
+    if len(tok_ranks) * len(tp_ranks) != len(ep_ranks):
+        return False
+    tok_set = set(tok_ranks)
+    tp_set = set(tp_ranks)
+    ep_set = set(ep_ranks)
+    return (
+        tok_set.issubset(ep_set)
+        and tp_set.issubset(ep_set)
+        and len(tok_set & tp_set) == 1
+    )
+
+
+def _reduce_and_scatter_ep_i32(
+    t: torch.Tensor,
+    *,
+    ep_group: Any | None,
+    ep_dev_group: Any | None,
+    dispatch: ZeroTimTokenDispatch | None,
+) -> torch.Tensor:
+    """Exact int32 EP reduction returning local token rows without double-reduce.
+
+    - ``dispatch is None`` (`DP=1, not SP`): standard ``AllReduce(SUM, int32)``
+      over ``ep_group`` / ``ep_dev_group``.
+    - ``tok_group.ranks == ep_group.ranks`` (e.g. ``DP=4 TP=1 EP=4`` or SP with
+      ``EP = DP * TP``): single ``reduce_scatter_tensor(SUM, int32)`` over
+      ``ep_group`` (halves ICI bytes vs AllReduce and avoids any post-combine).
+    - Orthogonal 2D ``DP x TP == EP`` (e.g. ``DP=2 TP=2 EP=4``, ``not SP``):
+      ``reduce_scatter_tensor(SUM, int32)`` over ``dp_group`` followed by
+      ``AllReduce(SUM, int32)`` over ``tp_group`` on local rows only.
+    - Any other subgroup topology: ``AllReduce(SUM, int32)`` over ``ep_group``
+      followed by local slice via ``tok_group.rank_in_group``.
+    """
+    if dispatch is None:
+        return _zero_tim_all_reduce(t, "sum", ep_group, dev_group=ep_dev_group)
+
+    tok_grp = dispatch.tok_group
+    ep_ranks = tuple(getattr(ep_group, "ranks", ())) if ep_group is not None else ()
+    tok_ranks = tuple(getattr(tok_grp, "ranks", ()))
+    if ep_group is not None and ep_ranks and tok_ranks == ep_ranks:
+        return _zero_tim_reduce_scatter_sum_i32(t, ep_group)
+
+    tp_grp = dispatch.tp_group
+    if (
+        ep_group is not None
+        and not dispatch.is_sequence_parallel
+        and tp_grp is not None
+        and int(tp_grp.world_size) > 1
+        and _is_orthogonal_2d_ep(tok_grp, tp_grp, ep_group)
+    ):
+        local_partial = _zero_tim_reduce_scatter_sum_i32(t, tok_grp)
+        return _zero_tim_all_reduce(local_partial, "sum", tp_grp)
+
+    reduced = _zero_tim_all_reduce(t, "sum", ep_group, dev_group=ep_dev_group)
+    return slice_zero_tim_token_rows(reduced, dispatch)
+
+
 def ozaki_moe_ep_reduce_and_combine(
     ye_slots_i32: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
+    ep_group: Any | None = None,
     ep_dev_group: Any | None = None,
+    dispatch: ZeroTimTokenDispatch | None = None,
+    local_topk_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """EP AllReduce + combine honoring `TPU_ZERO_TIM_EP_FIXED_COMBINE`.
+    """EP int32 reduce/scatter + combine honoring `TPU_ZERO_TIM_EP_FIXED_COMBINE`.
 
-    - `"0"` (default): AllReduce(SUM, int32) `[M, topk, H]` + binary-tree FP32 combine.
-    - `"1"`: token-scalar AllReduce(MAX, f32) `[M]` + fixed-point AllReduce(SUM, int32) `[M, H]`.
-    - `"2"`: per-channel AllReduce(MAX, bf16) `[M, H]` + fixed-point AllReduce(SUM, int32) `[M, H]`.
+    - `"0"` (default): exact int32 EP reduction (`reduce_scatter` when token
+      rows are sharded across DP/SP, else `all_reduce`) on `[M, topk, H]` +
+      binary-tree FP32 combine on local `[S, topk, H]`.
+    - `"1"`: token-scalar AllReduce(MAX, f32) `[M]` + fixed-point int32 EP
+      reduction/scatter `[M, H] -> [S, H]` + dequant on local rows.
+    - `"2"`: per-channel AllReduce(MAX, bf16) `[M, H]` + fixed-point int32 EP
+      reduction/scatter `[M, H] -> [S, H]` + dequant on local rows.
     """
-    from torch.distributed import _functional_collectives as funcol
-
     fc_mode = _ep_fixed_combine_mode()
+    has_ep = (
+        ep_group is not None and int(ep_group.world_size) > 1
+    ) or ep_dev_group is not None
+
     if fc_mode == "0":
-        if ep_dev_group is not None:
-            ye_slots_i32 = funcol.all_reduce(ye_slots_i32, "sum", ep_dev_group)
-            if isinstance(ye_slots_i32, funcol.AsyncCollectiveTensor):
-                ye_slots_i32 = funcol.wait_tensor(ye_slots_i32)
-        return ozaki_moe_ep_combine(ye_slots_i32, topk_weights)
+        if has_ep:
+            ye_local = _reduce_and_scatter_ep_i32(
+                ye_slots_i32,
+                ep_group=ep_group,
+                ep_dev_group=ep_dev_group,
+                dispatch=dispatch,
+            )
+        elif dispatch is not None:
+            ye_local = slice_zero_tim_token_rows(ye_slots_i32, dispatch)
+        else:
+            ye_local = ye_slots_i32
+
+        if local_topk_weights is not None:
+            tw_local = local_topk_weights
+        elif dispatch is not None:
+            tw_local = slice_zero_tim_token_rows(topk_weights, dispatch)
+        else:
+            tw_local = topk_weights
+        return ozaki_moe_ep_combine(ye_local, tw_local)
 
     per_channel = fc_mode == "2"
+    if not has_ep:
+        ye_local = (
+            slice_zero_tim_token_rows(ye_slots_i32, dispatch)
+            if dispatch is not None
+            else ye_slots_i32
+        )
+        tw_local = (
+            local_topk_weights
+            if local_topk_weights is not None
+            else (
+                slice_zero_tim_token_rows(topk_weights, dispatch)
+                if dispatch is not None
+                else topk_weights
+            )
+        )
+        topk = int(tw_local.shape[1])
+        wy_loc, scale_loc = _ensure_moe_ep_fixed_scale_op(per_channel)(
+            ye_local, tw_local
+        )
+        q_loc = _ensure_moe_ep_fixed_quant_op(per_channel)(wy_loc, scale_loc)
+        return _ensure_moe_ep_fixed_dequant_op(topk, per_channel)(q_loc, scale_loc)
+
     topk = int(topk_weights.shape[1])
     wy_loc, scale_loc = _ensure_moe_ep_fixed_scale_op(per_channel)(
         ye_slots_i32, topk_weights
     )
-    if ep_dev_group is not None:
-        scale_glob = funcol.all_reduce(scale_loc, "max", ep_dev_group)
-        if isinstance(scale_glob, funcol.AsyncCollectiveTensor):
-            scale_glob = funcol.wait_tensor(scale_glob)
-    else:
-        scale_glob = scale_loc
+    scale_glob = _zero_tim_all_reduce(
+        scale_loc, "max", ep_group, dev_group=ep_dev_group
+    )
     q_loc = _ensure_moe_ep_fixed_quant_op(per_channel)(wy_loc, scale_glob)
-    if ep_dev_group is not None:
-        q_glob = funcol.all_reduce(q_loc, "sum", ep_dev_group)
-        if isinstance(q_glob, funcol.AsyncCollectiveTensor):
-            q_glob = funcol.wait_tensor(q_glob)
-    else:
-        q_glob = q_loc
-    return _ensure_moe_ep_fixed_dequant_op(topk, per_channel)(q_glob, scale_glob)
+    q_local = _reduce_and_scatter_ep_i32(
+        q_loc,
+        ep_group=ep_group,
+        ep_dev_group=ep_dev_group,
+        dispatch=dispatch,
+    )
+    scale_local = (
+        slice_zero_tim_token_rows(scale_glob, dispatch)
+        if dispatch is not None
+        else scale_glob
+    )
+    return _ensure_moe_ep_fixed_dequant_op(topk, per_channel)(q_local, scale_local)
 
 
 # ================= P87 Hybrid Zero-TIM 2.0 (CertiSum MXFP4 experts) ===========
