@@ -148,9 +148,9 @@ def test_admission_declines_silu_bf16(monkeypatch):
     assert bridge._admit(runner, 2) is None
 
 
-def test_admission_declines_topk_weights_float32(monkeypatch):
-    """The kernel rounds the top-k weights to bfloat16; under
-    tpu_moe_topk_weights_float32 the layer keeps gmm_v2's float32 combine."""
+def test_admission_keeps_topk_weights_float32(monkeypatch):
+    """The kernel combines the top-k weights in the router's dtype, so
+    tpu_moe_topk_weights_float32 no longer sends the layer back to gmm_v2."""
     import vllm.distributed
 
     monkeypatch.setattr(
@@ -158,7 +158,7 @@ def test_admission_declines_topk_weights_float32(monkeypatch):
     )
     runner = _glm_runner(DeepseekV2MLP(256, 128))
     runner._quant_method._tpu_topk_weights_float32 = True
-    assert bridge._admit(runner, 2) is None
+    assert bridge._admit(runner, 2) is not None
 
 
 def test_admission_declines_attention_narrower_than_mesh(monkeypatch):

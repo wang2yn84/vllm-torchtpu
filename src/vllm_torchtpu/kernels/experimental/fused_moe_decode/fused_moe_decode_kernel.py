@@ -610,8 +610,7 @@ def fused_moe_decode(
       routed_scale: multiplies the routed experts' sum only, never the shared
         expert, as vLLM's MoERunner applies routed_scaling_factor to the
         routed output before adding the shared one (GLM-5.2: 2.5). Folded
-        into the route weights after their rounding to the activation dtype,
-        where the GMM path rounds them.
+        into the route weights in FP32, in the dtype the router gave them.
       i_block: force blocked mode with this block width (tests); by default
         plan_weight_ring picks it for experts too large to stream whole.
 
@@ -636,7 +635,10 @@ def fused_moe_decode(
     if expert_start is not None:
         topk_ids = topk_ids - expert_start
     expert_ids = jnp.arange(experts, dtype=jnp.int32)[None, :]
-    weights = topk_weights.astype(hidden.dtype).astype(jnp.float32)
+    # The router already picked the weights' dtype (BF16, or FP32 under
+    # additional_config["tpu_moe_topk_weights_float32"]), as the GMM path
+    # takes them; widening is exact, so BF16 weights give the same coefficients.
+    weights = topk_weights.astype(jnp.float32)
     if routed_scale != 1.0:
         weights = weights * jnp.float32(routed_scale)
     coeff = jnp.zeros((m, experts), jnp.float32)
