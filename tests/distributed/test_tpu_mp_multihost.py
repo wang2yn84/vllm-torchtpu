@@ -28,6 +28,9 @@ def isolated_environment(monkeypatch):
     for key in (
         "MASTER_ADDR",
         "MASTER_PORT",
+        "TORCH_TPU_DP_MASTER_ADDR",
+        "TORCH_TPU_DP_MASTER_PORT",
+        "TORCH_TPU_DP_SIZE",
         "TORCH_TPU_MP_RENDEZVOUS_PORT",
         "TORCH_TPU_BASE_PORT",
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
@@ -183,12 +186,112 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         "10.0.0.2:8070,10.0.0.2:8071,10.0.0.2:8072,10.0.0.2:8073"
     )
     assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
+    assert os.environ["TPU_NUM_HOSTS"] == "2"
+    assert os.environ["NODE_RANK"] == str(peer)
+    assert os.environ["TORCH_TPU_DP_MASTER_ADDR"] == "10.0.0.1"
+    assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "9110"
+    assert os.environ["MASTER_ADDR"] == "10.0.0.1"
+    assert os.environ["MASTER_PORT"] == "9110"
     assert os.environ["TORCH_TPU_XPROF_SESSION_ID"] == "session"
     assert config._data_parallel_master_port_list == [9100, 9101, 9102, 9103, 9104]
     config._data_parallel_master_port_list = [42]
     assert mp.prepare_mp_multihost_dp_env(config, 8)
     assert config._data_parallel_master_port_list == [9100, 9101, 9102, 9103, 9104]
     assert rendezvous.call_count == 1
+
+
+def test_wait_for_host_resolution_retries_k8s_dns(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_getaddrinfo(host, port, type=None):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise OSError("Name or service not known")
+        return [(2, 1, 6, "", ("10.11.0.5", 0))]
+
+    monkeypatch.setattr(mp.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(mp.time, "sleep", lambda _s: None)
+    assert mp._wait_for_host_resolution("lw-p116-ro-slice-0-0.lw-p116-ro") == "10.11.0.5"
+    assert calls["n"] == 3
+
+
+def test_wait_for_host_resolution_skips_dns_for_ip_literal(monkeypatch):
+    def fail_getaddrinfo(*_args, **_kwargs):
+        raise AssertionError("getaddrinfo should not run for IP literals")
+
+    monkeypatch.setattr(mp.socket, "getaddrinfo", fail_getaddrinfo)
+    assert mp._wait_for_host_resolution("10.0.0.1") == "10.0.0.1"
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "dp_local", "tp_size", "start_rank", "expected_node"),
+    [
+        (2, 1, 8, 0, 0),
+        (2, 1, 8, 1, 1),
+        (16, 1, 8, 15, 15),
+    ],
+)
+def test_dp_ep_multihost_child_reentry_preserves_env_and_local_world(
+    monkeypatch, dp_size, dp_local, tp_size, start_rank, expected_node
+):
+    """End-to-end simulation of parent -> EngineCoreProc(dp_size=1) -> worker binding."""
+    from vllm_torchtpu.worker import tpu_rank_binding as binding
+
+    num_hosts = dp_size // dp_local
+    ips = [f"10.0.0.{i + 1}" for i in range(num_hosts)]
+    monkeypatch.setattr(mp, "_rendezvous_host_ips", Mock(return_value=(ips, "sess")))
+    monkeypatch.setattr(
+        tpu_platform, "get_tpu_multihost_topology", Mock(return_value="2,2,2,2")
+    )
+
+    parent_pc = SimpleNamespace(
+        data_parallel_size=dp_size,
+        data_parallel_size_local=dp_local,
+        data_parallel_rank=start_rank,
+        data_parallel_rpc_port=13345,
+        data_parallel_master_ip="lw-ro-slice-0-0.lw-ro",
+        world_size=tp_size,
+        world_size_across_dp=dp_size * tp_size,
+        enable_expert_parallel=True,
+    )
+    os.environ["TORCH_TPU_DP_SIZE"] = str(dp_size)
+    assert mp.prepare_mp_multihost_dp_env(parent_pc, parent_pc.world_size_across_dp)
+    assert os.environ["TPU_NUM_HOSTS"] == str(num_hosts)
+    assert os.environ["NODE_RANK"] == str(expected_node)
+    assert os.environ["TORCH_TPU_DP_MASTER_ADDR"] == "10.0.0.1"
+    assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "13455"
+    assert os.environ["MASTER_ADDR"] == "10.0.0.1"
+    assert os.environ["MASTER_PORT"] == "13455"
+
+    # Simulate EngineCoreProc child re-entry where vLLM collapses dp_size to 1.
+    singlehost_called = Mock(side_effect=AssertionError("must not clobber multihost DP env"))
+    monkeypatch.setattr(
+        tpu_platform.TpuPlatform, "_prepare_singlehost_tpu_env", singlehost_called
+    )
+    # Verify sentinel guards preserve TORCH_TPU_DP_SIZE and MASTER_ADDR/PORT.
+    assert os.environ.get(mp._DP_DONE_SENTINEL) == str(dp_size)
+    assert os.environ["TORCH_TPU_DP_SIZE"] == str(dp_size)
+
+    # Simulate WorkerProc binding on this host for every local TP rank 0..tp_size-1.
+    child_pc = SimpleNamespace(
+        world_size=tp_size,
+        local_world_size=tp_size,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_index=start_rank,
+        data_parallel_rank_local=None,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=True,
+    )
+    for local_tp in range(tp_size):
+        b = binding.get_tpu_worker_binding(
+            child_pc, rank=local_tp, local_rank=local_tp, env=os.environ
+        )
+        assert b.rank == start_rank * tp_size + local_tp
+        assert b.local_rank == local_tp
+        assert b.world_size == dp_size * tp_size
+        assert b.local_world_size == tp_size * dp_local
+        assert b.native_local_rank // tp_size == 0
 
 
 def test_failed_bootstrap_can_retry(bootstrap):

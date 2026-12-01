@@ -1373,13 +1373,6 @@ class TpuPlatform(Platform):
                 # binding no longer depends on torchrun-style
                 # RANK/LOCAL_RANK/WORLD_SIZE before vLLM distributed init.
                 os.environ["TORCH_TPU_DP_SIZE"] = str(dp_size)
-                os.environ.setdefault(
-                    "TORCH_TPU_DP_MASTER_ADDR",
-                    parallel_config.data_parallel_master_ip or "localhost",
-                )
-                os.environ.setdefault(
-                    "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
-                )
                 if parallel_config.enable_expert_parallel:
                     # EP's expert-combine collective genuinely spans every
                     # DP*TP worker, so torch_tpu needs one shared slice
@@ -1391,7 +1384,9 @@ class TpuPlatform(Platform):
                     )
                 # Genuine multi-host DP (this host only owns a slice of the
                 # DP ranks) needs a TCPStore rendezvous across hosts instead
-                # of the single-host localhost/PCI-scan bootstrap below.
+                # of the single-host localhost/PCI-scan bootstrap below. Run
+                # it before picking a random local TORCH_TPU_DP_MASTER_PORT so
+                # every host agrees on the same slice rendezvous endpoint.
                 from vllm_torchtpu.distributed.tpu_mp_multihost import (
                     prepare_mp_multihost_dp_env,
                 )
@@ -1399,23 +1394,48 @@ class TpuPlatform(Platform):
                 if not prepare_mp_multihost_dp_env(
                     parallel_config, parallel_config.world_size_across_dp
                 ):
+                    os.environ.setdefault(
+                        "TORCH_TPU_DP_MASTER_ADDR",
+                        parallel_config.data_parallel_master_ip or "localhost",
+                    )
+                    os.environ.setdefault(
+                        "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
+                    )
                     cls._prepare_singlehost_tpu_env(
                         parallel_config.world_size_across_dp
                     )
             else:
-                # vLLM hands each DP engine a ParallelConfig with
-                # data_parallel_size collapsed to 1, so the inherited
-                # TORCH_TPU_DP_SIZE is the only record of how wide the slice
-                # really is. Keep sizing the bootstrap by the whole slice.
-                dp_slice_size = int(os.environ.pop("TORCH_TPU_DP_SIZE", "1") or 1)
-                torch_tpu_world_size = parallel_config.world_size * dp_slice_size
-                if pcp_size > 1:
-                    logger.info(
-                        "Preparing TorchTPU bootstrap env for native PCP "
-                        "multiprocess world_size=%d.",
-                        torch_tpu_world_size,
-                    )
-                cls._prepare_singlehost_tpu_env(torch_tpu_world_size)
+                from vllm_torchtpu.distributed.tpu_mp_multihost import (
+                    _DONE_SENTINEL,
+                    _DP_DONE_SENTINEL,
+                )
+
+                if os.environ.get(_DP_DONE_SENTINEL) or os.environ.get(_DONE_SENTINEL):
+                    # Child engine re-entry after a parent multi-host mp
+                    # bootstrap: preserve TORCH_TPU_DP_SIZE, MASTER_ADDR/PORT,
+                    # TORCH_TPU_SLICEBUILDER_ADDRESSES, and TORCH_TPU_TOPOLOGY
+                    # instead of collapsing them to a single-host loopback env.
+                    if (
+                        os.environ.get(_DP_DONE_SENTINEL)
+                        and parallel_config.enable_expert_parallel
+                    ):
+                        cls.device_control_env_var = (
+                            "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+                        )
+                else:
+                    # vLLM hands each DP engine a ParallelConfig with
+                    # data_parallel_size collapsed to 1, so the inherited
+                    # TORCH_TPU_DP_SIZE is the only record of how wide the slice
+                    # really is. Keep sizing the bootstrap by the whole slice.
+                    dp_slice_size = int(os.environ.pop("TORCH_TPU_DP_SIZE", "1") or 1)
+                    torch_tpu_world_size = parallel_config.world_size * dp_slice_size
+                    if pcp_size > 1:
+                        logger.info(
+                            "Preparing TorchTPU bootstrap env for native PCP "
+                            "multiprocess world_size=%d.",
+                            torch_tpu_world_size,
+                        )
+                    cls._prepare_singlehost_tpu_env(torch_tpu_world_size)
             if (
                 pcp_size <= 1
                 and parallel_config.data_parallel_size == 1
