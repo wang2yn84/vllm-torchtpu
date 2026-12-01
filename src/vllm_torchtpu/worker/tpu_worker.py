@@ -1037,6 +1037,46 @@ class TPUWorker(WorkerBase):
             )
         return res
 
+    def reload_weights(
+        self,
+        weights_iterator=None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+        *,
+        only_files: list[str] | None = None,
+    ):
+        """Reload model weights in place on TPU HBM."""
+        with set_current_vllm_config(self.vllm_config):
+            return self.model_runner.reload_weights(
+                weights_iterator=weights_iterator,
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+                only_files=only_files,
+            )
+
+    def reload_safetensors(
+        self,
+        weights_path: str,
+        *,
+        is_checkpoint_format: bool = True,
+        only_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """First-class RPC to reload full or partial safetensors weights in place."""
+        t0 = time.perf_counter()
+        with set_current_vllm_config(self.vllm_config):
+            stats = self.model_runner.reload_weights(
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+                only_files=only_files,
+            )
+        out: dict[str, Any] = {
+            "rank": int(getattr(self, "rank", 0)),
+            "elapsed_s": round(time.perf_counter() - t0, 4),
+        }
+        if hasattr(stats, "as_dict"):
+            out["stats"] = stats.as_dict()
+        return out
+
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
             return None

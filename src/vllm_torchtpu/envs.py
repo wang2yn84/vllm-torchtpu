@@ -145,6 +145,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
+    VLLM_TPU_FAST_RELOAD: bool = True
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -1428,6 +1429,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DraftModelProposer only: insert TPU sync barriers around step0/loop/d2h
     # timing breakdown counters (profiling opt-in; default False).
     "VLLM_TPU_DRAFT_SYNC_TIMING": env_bool("VLLM_TPU_DRAFT_SYNC_TIMING", default=False),
+    # Enable TPU-native batched async in-place HBM weight reload & partial/delta sync.
+    "VLLM_TPU_FAST_RELOAD": env_bool("VLLM_TPU_FAST_RELOAD", default=True),
 }
 
 

@@ -6775,6 +6775,59 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._arm_hier_reduce_scatter()
 
+    def reload_weights(
+        self,
+        weights_iterator=None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+        *,
+        only_files: list[str] | None = None,
+    ):
+        """Reload model weights in place on TPU HBM.
+
+        Uses the TPU-native fast reload path (``weight_reload.reload_weights_tpu``)
+        when ``VLLM_TPU_FAST_RELOAD`` is enabled (default), eliminating layerwise
+        meta dry-runs, ``AutoWeightsLoader`` dispatch overhead, synchronous
+        staging flushes, and partial-reload / EP ``_experts_start`` corruption.
+        """
+        from vllm_torchtpu.weight_reload import (
+            fast_reload_enabled,
+            reload_weights_legacy,
+            reload_weights_tpu,
+        )
+
+        if not fast_reload_enabled():
+            if only_files is not None:
+                raise ValueError(
+                    "Partial/delta weight reload (only_files=...) requires "
+                    "VLLM_TPU_FAST_RELOAD=1."
+                )
+            reload_weights_legacy(
+                self.vllm_config,
+                self.get_model(),
+                weights_iterator=weights_iterator,
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+            )
+            stats = None
+        else:
+            stats = reload_weights_tpu(
+                self.vllm_config,
+                self.get_model(),
+                weights_iterator=weights_iterator,
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+                only_files=only_files,
+            )
+        on_replaced = getattr(self, "on_target_weights_replaced", None)
+        if callable(on_replaced):
+            on_replaced()
+        for reset_attr in ("reset_encoder_cache", "reset_mm_cache"):
+            fn = getattr(self, reset_attr, None)
+            if callable(fn):
+                fn()
+        return stats
+
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
         from vllm_torchtpu.distributed.hier_reduce_scatter import (

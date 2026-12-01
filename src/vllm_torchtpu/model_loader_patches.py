@@ -963,6 +963,24 @@ class ExpertParamStager:
         return len(self._staged)
 
 
+# Process-local hook to flush & reset the active ExpertParamStager outside
+# base_loader.process_weights_after_loading (e.g. during in-place weight reload).
+_flush_and_reset_expert_stager_fn: Callable[[], int] | None = None
+
+
+def flush_and_reset_expert_stager() -> int:
+    """Flush any pending staged expert parameters and reset the active stager.
+
+    Stock ``reload/layerwise`` invokes ``quant_method.process_weights_after_loading``
+    directly and bypasses ``base_loader.process_weights_after_loading`` where
+    the stager normally flushes. Calling this helper after a fallback reload
+    guarantees no partial stand-in buffers remain unflushed or leak across reloads.
+    """
+    if _flush_and_reset_expert_stager_fn is None:
+        return 0
+    return _flush_and_reset_expert_stager_fn()
+
+
 def patch_moe_expert_write_staging() -> None:
     """Load expert parameters through host stand-ins written to the device
     once each.
@@ -1056,6 +1074,18 @@ def patch_moe_expert_write_staging() -> None:
         stager = ExpertParamStager()
         calls[0] = 0
         return orig_process(model, model_config, target_device)
+
+    def _flush_and_reset() -> int:
+        nonlocal stager
+        flushed_before = stager.flushed
+        stager.flush_all()
+        flushed_now = stager.flushed - flushed_before
+        stager = ExpertParamStager()
+        calls[0] = 0
+        return flushed_now
+
+    global _flush_and_reset_expert_stager_fn
+    _flush_and_reset_expert_stager_fn = _flush_and_reset
 
     RoutedExperts.weight_loader = weight_loader
     RoutedExperts._tpu_expert_staging_patch = True
