@@ -105,3 +105,43 @@ def test_replace_prompt_with_rendered_token_ids_rejects_bad_response() -> None:
         assert "token_ids" in str(exc)
     else:
         raise AssertionError("malformed render response should fail")
+
+
+def test_send_request_to_prefill_sets_do_remote_decode_without_mutating_caller() -> (
+    None
+):
+    import asyncio
+
+    captured: dict = {}
+
+    async def fake_post(client_info, endpoint, req_data, headers, request_id, *, phase):
+        captured["req_data"] = req_data
+        captured["phase"] = phase
+        return {"ok": True}
+
+    orig = _toy_proxy_server._post_with_retries
+    _toy_proxy_server._post_with_retries = fake_post
+    try:
+        caller_req = {
+            "model": "test-model",
+            "prompt": "hello",
+            "max_tokens": 16,
+            "stream": True,
+        }
+        asyncio.run(
+            _toy_proxy_server.send_request_to_prefill(
+                {"client": None}, "/v1/completions", caller_req, "req-1"
+            )
+        )
+    finally:
+        _toy_proxy_server._post_with_retries = orig
+
+    assert captured["phase"] == "PREFILL"
+    assert captured["req_data"]["max_tokens"] == 1
+    assert captured["req_data"]["stream"] is False
+    assert captured["req_data"]["kv_transfer_params"] == {
+        "do_remote_decode": True,
+        "do_remote_prefill": False,
+    }
+    assert "kv_transfer_params" not in caller_req
+    assert caller_req["max_tokens"] == 16

@@ -1073,12 +1073,45 @@ class TPURaidenConnectorScheduler:
             )
         )
 
+    @staticmethod
+    def _is_stage3_pd_handoff(request: "Request") -> bool:
+        """Return whether a producer request requests a Stage-3 P->D handoff.
+
+        Explicit ``kv_transfer_params["do_remote_decode"]`` is authoritative
+        when present and non-None (matching upstream vLLM connectors and
+        vllm-router). Legacy P/D proxies (for example ``toy_proxy_server.py``
+        and single-token prefill scripts) omit ``do_remote_decode`` and send
+        ``max_tokens=1`` non-resumable requests; multi-token or resumable
+        requests without ``do_remote_decode=True`` are local non-PD requests
+        and must neither truncate their prompt nor publish a Stage-3 send.
+        """
+        params = getattr(request, "kv_transfer_params", None)
+        if isinstance(params, dict):
+            do_remote_decode = params.get("do_remote_decode")
+            if do_remote_decode is not None:
+                return bool(do_remote_decode)
+        max_tokens = getattr(request, "max_tokens", None)
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+            if max_tokens != 1:
+                return False
+            resumable = getattr(request, "resumable", False)
+            if isinstance(resumable, bool) and resumable:
+                return False
+            return True
+        # Real vLLM Request objects always set an integer max_tokens; minimal
+        # unit-test stubs that omit max_tokens keep legacy producer behavior.
+        return True
+
     def on_new_request(self, request: "Request") -> None:
         """Truncates the P-side prompt at admission, ahead of the scheduler's
         prefix-cache lookup. The lookup caps its hit at num_tokens - 1 of
         whatever length it sees, so shortening the prompt any later can leave
         zero new tokens to schedule."""
-        if self.is_producer and self._stage3_truncates_prompt():
+        if (
+            self.is_producer
+            and self._stage3_truncates_prompt()
+            and self._is_stage3_pd_handoff(request)
+        ):
             self._maybe_truncate_prompt_for_handoff(request)
         self._admit_kv_transfer_params(request)
 
@@ -1242,7 +1275,9 @@ class TPURaidenConnectorScheduler:
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        if self._stage3_register_ahead_enabled():
+        if self._stage3_register_ahead_enabled() and self._is_stage3_pd_handoff(
+            request
+        ):
             self._stage3_early_requests[request.request_id] = request
         if not self._admit_kv_transfer_params(request):
             return
@@ -1627,7 +1662,11 @@ class TPURaidenConnectorScheduler:
             request = self._stage3_early_requests.get(req_id)
             if request is None or req_id in self._stage3_finished_sends:
                 continue
-            if int(request.max_tokens) != 1 or request.resumable:
+            if (
+                not self._is_stage3_pd_handoff(request)
+                or int(request.max_tokens) != 1
+                or request.resumable
+            ):
                 continue
             computed_tokens = computed_before.get(req_id, 0) + int(num_new_tokens)
             if computed_tokens < int(request.num_prompt_tokens):
@@ -1706,6 +1745,8 @@ class TPURaidenConnectorScheduler:
                         request, report_completion=in_flight_load is not None
                     )
                     params["_remote_kv_processed"] = True
+            return False, None
+        if not self._is_stage3_pd_handoff(request):
             return False, None
         if request.status not in (
             RequestStatus.FINISHED_LENGTH_CAPPED,

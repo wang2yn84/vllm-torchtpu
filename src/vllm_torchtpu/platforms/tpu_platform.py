@@ -1012,6 +1012,38 @@ class TpuPlatform(Platform):
             )
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
+        from vllm_torchtpu.worker.tpu_rank_binding import (
+            resolve_local_rank_offset,
+            validate_local_rank_offset_bounds,
+        )
+
+        local_rank_offset = resolve_local_rank_offset(os.environ)
+        device_order = envs.VLLM_TPU_DEVICE_ORDER
+        if local_rank_offset > 0 or device_order:
+            dp_local = (
+                parallel_config.data_parallel_size_local
+                if parallel_config.data_parallel_size > 1
+                and parallel_config.data_parallel_size_local
+                else parallel_config.data_parallel_size
+            )
+            local_world = (
+                parallel_config.world_size * dp_local
+                if parallel_config.data_parallel_size > 1
+                else parallel_config.local_world_size
+            )
+            host_devices: int | None = None
+            try:
+                detected = int(cls.device_count())
+                if detected > 0:
+                    host_devices = detected
+            except Exception:  # noqa: BLE001 — CPU-only unit tests without /dev/vfio
+                host_devices = None
+            validate_local_rank_offset_bounds(
+                local_rank_offset,
+                local_world,
+                host_device_count=host_devices,
+                device_order=device_order,
+            )
         # TPU's page geometry and block-size selection depend on layout while
         # loading the model, before engine-core's post-load resolution. Resolve
         # explicitly here through vLLM's API and publish the same CacheConfig

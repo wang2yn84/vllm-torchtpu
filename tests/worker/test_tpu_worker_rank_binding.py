@@ -482,3 +482,141 @@ def test_multihost_mp_dp_ep_sets_per_host_local_world_size():
     assert b.native_local_rank == 3
     assert b.dp_rank == 1
     assert b.dp_size == 2
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, 0),
+        ({"TPU_LOCAL_RANK_OFFSET": ""}, 0),
+        ({"TPU_LOCAL_RANK_OFFSET": "4"}, 4),
+        ({"DEBUG_TPU_LOCAL_RANK_OFFSET": "4"}, 4),
+        ({"TPU_LOCAL_RANK_OFFSET": "4", "DEBUG_TPU_LOCAL_RANK_OFFSET": "4"}, 4),
+    ],
+)
+def test_resolve_local_rank_offset_accepts_consistent_values(env, expected):
+    assert binding.resolve_local_rank_offset(env) == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"TPU_LOCAL_RANK_OFFSET": "-1"}, "non-negative"),
+        ({"DEBUG_TPU_LOCAL_RANK_OFFSET": "-2"}, "non-negative"),
+        ({"TPU_LOCAL_RANK_OFFSET": "abc"}, "non-negative integer"),
+        ({"DEBUG_TPU_LOCAL_RANK_OFFSET": "3.5"}, "non-negative integer"),
+        (
+            {"TPU_LOCAL_RANK_OFFSET": "4", "DEBUG_TPU_LOCAL_RANK_OFFSET": "0"},
+            "Conflicting rank offsets",
+        ),
+    ],
+)
+def test_resolve_local_rank_offset_fails_closed_on_invalid_or_conflicting(env, match):
+    with pytest.raises(ValueError, match=match):
+        binding.resolve_local_rank_offset(env)
+    pc = _parallel_config(
+        world_size=1,
+        data_parallel_size=4,
+        data_parallel_index=0,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=True,
+    )
+    with pytest.raises(ValueError, match=match):
+        binding.get_tpu_worker_binding(pc, rank=0, local_rank=0, env=env)
+
+
+def test_parse_and_resolve_device_order_validation():
+    assert binding.parse_device_order("") == ()
+    assert binding.parse_device_order("0,1,2,3,6,7,4,5") == (0, 1, 2, 3, 6, 7, 4, 5)
+    assert (
+        binding.resolve_device_for_local_rank(
+            "0,1,2,3,6,7,4,5", 4, local_world_size=8
+        )
+        == 6
+    )
+    assert binding.resolve_device_for_local_rank("", 4, local_world_size=8) is None
+
+    for bad, match in (
+        ("0,1,,3", "empty entry"),
+        ("0,a,2", "non-negative integers"),
+        ("0,-1,2", "non-negative"),
+        ("0,1,2,1", "duplicate device"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            binding.parse_device_order(bad)
+
+    with pytest.raises(ValueError, match="only 4 entries"):
+        binding.resolve_device_for_local_rank("0,1,2,3", 4, local_world_size=8)
+    with pytest.raises(ValueError, match="only 4 entries"):
+        binding.resolve_device_for_local_rank("0,1,2,3", 2, local_world_size=8)
+
+
+def test_validate_local_rank_offset_bounds_rejects_overflow():
+    # Valid: 4 workers at offset 4 on an 8-device v7x 2x2x1 host.
+    binding.validate_local_rank_offset_bounds(
+        4, 4, host_device_count=8, device_order="0,1,2,3,6,7,4,5"
+    )
+    # Overflow host devices: offset 6 + 4 workers = 10 > 8.
+    with pytest.raises(ValueError, match="exceeding the 8 TPU devices"):
+        binding.validate_local_rank_offset_bounds(6, 4, host_device_count=8)
+    # Short VLLM_TPU_DEVICE_ORDER for offset 4 + 4 workers.
+    with pytest.raises(ValueError, match="cannot cover local ranks"):
+        binding.validate_local_rank_offset_bounds(
+            4, 4, host_device_count=8, device_order="0,1,2,3"
+        )
+    # Out-of-range device index inside VLLM_TPU_DEVICE_ORDER.
+    with pytest.raises(ValueError, match="out-of-range device"):
+        binding.validate_local_rank_offset_bounds(
+            0, 4, host_device_count=8, device_order="0,1,2,9"
+        )
+
+
+def test_validate_ep_device_order_handles_ascending_nonascending_and_duplicates(caplog):
+    # Ascending EP=4 (offset=0 or canonical VLLM_TPU_DEVICE_ORDER=0,1,2,3,6,7,4,5).
+    assert (
+        binding.validate_ep_device_order(
+            [0, 1, 2, 3], local_rank_offset=4, local_ranks=[4, 5, 6, 7], strict=True
+        )
+        is None
+    )
+
+    # Duplicate device IDs always fail closed, even when strict=False.
+    with pytest.raises(ValueError, match="Duplicate TPU global device IDs"):
+        binding.validate_ep_device_order(
+            [0, 1, 1, 3], local_rank_offset=0, strict=False
+        )
+
+    # Non-ascending v7x 2x2x1 EP=4 at offset=4: [2, 3, 0, 1] -> warns with exact
+    # VLLM_TPU_DEVICE_ORDER=0,1,2,3,6,7,4,5 when strict=False, fails closed when
+    # strict=True.
+    with caplog.at_level("WARNING"):
+        expected = binding.validate_ep_device_order(
+            [2, 3, 0, 1],
+            local_rank_offset=4,
+            local_ranks=[4, 5, 6, 7],
+            strict=False,
+        )
+    assert expected == (0, 1, 2, 3)
+    assert "VLLM_TPU_DEVICE_ORDER=0,1,2,3,6,7,4,5" in caplog.text
+
+    with pytest.raises(
+        ValueError, match="VLLM_TPU_DEVICE_ORDER=0,1,2,3,6,7,4,5"
+    ):
+        binding.validate_ep_device_order(
+            [2, 3, 0, 1],
+            local_rank_offset=4,
+            local_ranks=[4, 5, 6, 7],
+            strict=True,
+        )
+
+    # Native full-host EP=8 at offset=0 ([0,1,4,5,6,7,2,3]) stays non-fatal
+    # without emitting a warning when strict=False.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        binding.validate_ep_device_order(
+            [0, 1, 4, 5, 6, 7, 2, 3],
+            local_rank_offset=0,
+            local_ranks=list(range(8)),
+            strict=False,
+        )
+    assert not caplog.records

@@ -453,9 +453,13 @@ def _patch_vllm_compile_all_ranges() -> None:
                 get_world_group,
             )
 
+            from vllm_torchtpu.worker.tpu_rank_binding import (
+                resolve_local_rank_offset,
+            )
+
             world_size = get_world_group().world_size
             nodes = get_node_count()
-            slot = int(os.environ["LOCAL_RANK"]) - envs.TPU_LOCAL_RANK_OFFSET
+            slot = int(os.environ["LOCAL_RANK"]) - resolve_local_rank_offset(os.environ)
         except Exception:
             return None
         if nodes <= 0 or world_size % nodes:
@@ -690,7 +694,10 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
-    from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+    from vllm_torchtpu.worker.tpu_rank_binding import (
+        get_tpu_worker_binding,
+        resolve_device_for_local_rank,
+    )
 
     if getattr(WorkerProc, "_tpu_global_rank_env_patch", False):
         return
@@ -710,8 +717,12 @@ def _patch_multiproc_worker_global_rank_env() -> None:
             # different chips; TorchTPU reads TPU_VISIBLE_DEVICES at import,
             # hence set here.
             order = envs.VLLM_TPU_DEVICE_ORDER
-            if order:
-                device = [int(x) for x in order.split(",")][binding.local_rank]
+            device = resolve_device_for_local_rank(
+                order,
+                binding.local_rank,
+                local_world_size=binding.local_world_size,
+            )
+            if device is not None:
                 env["TPU_VISIBLE_CHIPS"] = str(device)
                 env["TPU_VISIBLE_DEVICES"] = str(device)
                 logger.info(

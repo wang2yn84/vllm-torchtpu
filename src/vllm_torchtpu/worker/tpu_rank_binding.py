@@ -46,7 +46,7 @@ ordering is visible rather than silent; if one ever appears, the fix belongs in
 the PCP group's rank order, not here.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from vllm_torchtpu.logger import init_logger
@@ -62,6 +62,8 @@ SLICE_RANK_ENV = "TORCH_TPU_SLICE_RANK"
 SLICE_LOCAL_RANK_ENV = "TORCH_TPU_SLICE_LOCAL_RANK"
 SLICE_WORLD_SIZE_ENV = "TORCH_TPU_SLICE_WORLD_SIZE"
 SLICE_LOCAL_WORLD_SIZE_ENV = "TORCH_TPU_SLICE_LOCAL_WORLD_SIZE"
+LOCAL_RANK_OFFSET_ENV = "TPU_LOCAL_RANK_OFFSET"
+DEBUG_LOCAL_RANK_OFFSET_ENV = "DEBUG_TPU_LOCAL_RANK_OFFSET"
 
 _SLICE_BINDING_ENV_VARS = (
     SLICE_RANK_ENV,
@@ -76,6 +78,237 @@ def _get_int_env(env: Mapping[str, str], name: str, default: int) -> int:
         return int(env.get(name, "") or default)
     except ValueError:
         return default
+
+
+def _parse_nonnegative_int_env(env: Mapping[str, str], name: str) -> int | None:
+    raw = env.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} must be a non-negative integer, got {raw!r}."
+        ) from exc
+    if value < 0:
+        raise ValueError(
+            f"{name} must be a non-negative integer, got {value}."
+        )
+    return value
+
+
+def resolve_local_rank_offset(env: Mapping[str, str]) -> int:
+    """Resolve and validate the TPU local-rank offset from env.
+
+    Both ``TPU_LOCAL_RANK_OFFSET`` and legacy ``DEBUG_TPU_LOCAL_RANK_OFFSET``
+    are parsed strictly. Non-integers, negative offsets, and conflicting values
+    when both variables are set fail closed with ``ValueError``.
+    """
+    primary = _parse_nonnegative_int_env(env, LOCAL_RANK_OFFSET_ENV)
+    debug = _parse_nonnegative_int_env(env, DEBUG_LOCAL_RANK_OFFSET_ENV)
+    if primary is not None and debug is not None and primary != debug:
+        raise ValueError(
+            f"Conflicting rank offsets: {LOCAL_RANK_OFFSET_ENV}={primary} "
+            f"and {DEBUG_LOCAL_RANK_OFFSET_ENV}={debug}. Set both to the "
+            "same value or set only TPU_LOCAL_RANK_OFFSET."
+        )
+    if primary is not None:
+        return primary
+    if debug is not None:
+        return debug
+    return 0
+
+
+def parse_device_order(order: str) -> tuple[int, ...]:
+    """Parse and validate ``VLLM_TPU_DEVICE_ORDER``."""
+    stripped = order.strip()
+    if not stripped:
+        return ()
+    parts = [part.strip() for part in stripped.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(
+            f"VLLM_TPU_DEVICE_ORDER contains an empty entry: {order!r}."
+        )
+    devices: list[int] = []
+    seen: set[int] = set()
+    for part in parts:
+        try:
+            dev = int(part)
+        except ValueError as exc:
+            raise ValueError(
+                "VLLM_TPU_DEVICE_ORDER must be a comma-separated list of "
+                f"non-negative integers, got {order!r}."
+            ) from exc
+        if dev < 0:
+            raise ValueError(
+                "VLLM_TPU_DEVICE_ORDER entries must be non-negative, got "
+                f"{dev} in {order!r}."
+            )
+        if dev in seen:
+            raise ValueError(
+                f"VLLM_TPU_DEVICE_ORDER contains duplicate device {dev}: "
+                f"{order!r}."
+            )
+        seen.add(dev)
+        devices.append(dev)
+    return tuple(devices)
+
+
+def resolve_device_for_local_rank(
+    order: str,
+    local_rank: int,
+    *,
+    local_world_size: int | None = None,
+) -> int | None:
+    """Resolve physical device index for ``local_rank`` under ``order``."""
+    devices = parse_device_order(order)
+    if not devices:
+        return None
+    if local_rank < 0:
+        raise ValueError(
+            f"local_rank must be non-negative, got {local_rank}."
+        )
+    if local_world_size is not None and local_world_size > len(devices):
+        raise ValueError(
+            f"VLLM_TPU_DEVICE_ORDER={order!r} has only {len(devices)} entries, "
+            f"but local_world_size={local_world_size} requires at least "
+            f"{local_world_size} entries."
+        )
+    if local_rank >= len(devices):
+        raise ValueError(
+            f"VLLM_TPU_DEVICE_ORDER={order!r} has only {len(devices)} entries, "
+            f"cannot index local_rank={local_rank}."
+        )
+    return devices[local_rank]
+
+
+def validate_local_rank_offset_bounds(
+    offset: int,
+    local_world: int,
+    *,
+    host_device_count: int | None = None,
+    device_order: str = "",
+) -> None:
+    """Fail closed when rank offset or device order exceeds local host bounds."""
+    if offset < 0:
+        raise ValueError(
+            f"{LOCAL_RANK_OFFSET_ENV} must be non-negative, got {offset}."
+        )
+    if local_world <= 0:
+        raise ValueError(
+            f"local_world must be positive, got {local_world}."
+        )
+    end_rank = offset + local_world
+    devices = parse_device_order(device_order) if device_order else ()
+    if devices:
+        if end_rank > len(devices):
+            raise ValueError(
+                f"VLLM_TPU_DEVICE_ORDER={device_order!r} has {len(devices)} "
+                f"entries, which cannot cover local ranks [{offset}, {end_rank}) "
+                f"(offset={offset}, local_world={local_world})."
+            )
+        if host_device_count is not None and host_device_count > 0:
+            oob = [d for d in devices if d >= host_device_count]
+            if oob:
+                raise ValueError(
+                    f"VLLM_TPU_DEVICE_ORDER={device_order!r} references "
+                    f"out-of-range device(s) {oob} for host with "
+                    f"{host_device_count} TPU devices."
+                )
+    if host_device_count is not None and host_device_count > 0:
+        if end_rank > host_device_count:
+            raise ValueError(
+                f"{LOCAL_RANK_OFFSET_ENV}={offset} with local_world="
+                f"{local_world} binds local ranks [{offset}, {end_rank}), "
+                f"exceeding the {host_device_count} TPU devices on this host."
+            )
+
+
+def _format_recommended_device_order(
+    device_ids: Sequence[int],
+    local_ranks: Sequence[int],
+    *,
+    local_rank_offset: int,
+) -> str | None:
+    """Compute a single-host VLLM_TPU_DEVICE_ORDER value that restores ascending
+    TPU global device IDs across the EP group, or None when multi-host."""
+    if len(local_ranks) != len(device_ids):
+        return None
+    if len(set(local_ranks)) != len(local_ranks):
+        return None
+    # Sort local ranks by their observed global device id so rank i opens the
+    # i-th ascending physical device.
+    ordered_slice = [
+        int(lr) for _, lr in sorted(zip(device_ids, local_ranks), key=lambda p: p[0])
+    ]
+    total = max(max(local_ranks) + 1, local_rank_offset + len(ordered_slice))
+    full_order = list(range(total))
+    for lr, phys in zip(sorted(local_ranks), ordered_slice):
+        full_order[lr] = phys
+    return ",".join(str(d) for d in full_order)
+
+
+def validate_ep_device_order(
+    device_ids: Sequence[int],
+    *,
+    local_rank_offset: int = 0,
+    local_ranks: Sequence[int] | None = None,
+    strict: bool = False,
+    log_warning: bool = True,
+) -> tuple[int, ...] | None:
+    """Validate an EP collective group's rank -> TPU global device ID order.
+
+    Duplicate device IDs always raise ``ValueError`` (two EP workers bound to
+    the same TPU core). Non-ascending device IDs (e.g. ``[2, 3, 0, 1]`` under
+    ``TPU_LOCAL_RANK_OFFSET=4`` on TPU v7x ``2x2x1``) disable XLA's N-dim
+    collective offload (``use_n_dimension_strategy=false``), shifting BF16
+    ``reduce-scatter`` reduction order and causing Layer-1+ router/logprob
+    divergence relative to ``TPU_LOCAL_RANK_OFFSET=0``:
+
+    * ``strict=True`` (``TPU_EP_STRICT_DEVICE_ORDER=1``): raises ``ValueError``.
+    * ``strict=False`` with ``local_rank_offset > 0``: logs an actionable
+      warning with the computed ``VLLM_TPU_DEVICE_ORDER`` remediation.
+    * ``strict=False`` with ``local_rank_offset == 0`` (e.g. full-host EP=8):
+      logs at debug level so native PCI cycle bindings remain undisturbed.
+
+    Returns the sorted device-id tuple if non-ascending (diagnostic), else None.
+    """
+    ids = tuple(int(d) for d in device_ids)
+    if len(ids) <= 1:
+        return None
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            f"Duplicate TPU global device IDs in EP group: {list(ids)}. "
+            "Check TPU_LOCAL_RANK_OFFSET / VLLM_TPU_DEVICE_ORDER so each "
+            "worker binds a distinct TPU device."
+        )
+    expected = tuple(sorted(ids))
+    if ids == expected:
+        return None
+
+    remediation = ""
+    if local_ranks is not None:
+        suggested = _format_recommended_device_order(
+            ids, local_ranks, local_rank_offset=local_rank_offset
+        )
+        if suggested is not None:
+            remediation = f" Set VLLM_TPU_DEVICE_ORDER={suggested} to match ascending device order."
+    msg = (
+        f"Non-ascending TPU global device IDs in EP group: observed={list(ids)} "
+        f"(expected ascending {list(expected)}) with "
+        f"{LOCAL_RANK_OFFSET_ENV}={local_rank_offset}. Non-ascending device "
+        "order disables XLA's N-dim reduce-scatter offload, changing BF16 "
+        "reduction order and causing Layer-1+ MoE routing/logprob drift vs "
+        f"{LOCAL_RANK_OFFSET_ENV}=0.{remediation}"
+    )
+    if strict:
+        raise ValueError(msg)
+    if local_rank_offset > 0:
+        if log_warning:
+            logger.warning(msg)
+    elif log_warning:
+        logger.debug(msg)
+    return expected
 
 
 @dataclass
@@ -222,7 +455,7 @@ def get_tpu_worker_binding(
     dp_size = (
         _get_int_env(env, "TORCH_TPU_DP_SIZE", 0) or parallel_config.data_parallel_size
     )
-    local_rank_offset = _get_int_env(env, "TPU_LOCAL_RANK_OFFSET", 0)
+    local_rank_offset = resolve_local_rank_offset(env)
 
     rank = int(rank)
     local_rank = int(local_rank)

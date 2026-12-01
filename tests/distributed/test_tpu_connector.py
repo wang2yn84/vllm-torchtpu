@@ -1053,6 +1053,135 @@ class TestTPURaidenConnectorScheduler:
         assert "_p_side_truncated" not in req.kv_transfer_params
 
     @pytest.mark.parametrize(
+        ("model_kind", "mamba_groups", "window_tokens"),
+        [
+            ("hybrid_mamba", [1], None),
+            ("sliding_window", [], 128),
+            ("pure_fa", [], None),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("max_tokens", "resumable", "kv_transfer_params"),
+        [
+            (16, False, None),
+            (16, False, {}),
+            (1, False, {"do_remote_decode": False}),
+            (16, False, {"do_remote_decode": False}),
+            (1, True, None),
+        ],
+    )
+    def test_stage3_non_pd_request_skips_truncation_and_send_on_producer(
+        self,
+        model_kind,
+        mamba_groups,
+        window_tokens,
+        max_tokens,
+        resumable,
+        kv_transfer_params,
+    ):
+        """Non-PD requests sent directly to a kv_producer must neither truncate
+        their prompt nor register an orphaned Stage-3 send on finish."""
+        del model_kind
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16, pcp_size=1)
+        producer._stage3_mamba_group_indices = list(mamba_groups)
+        if window_tokens is not None:
+            producer._stage3_transfer_groups = (
+                _Stage3TransferGroup(
+                    cache_group_index=0, page_tokens=16, window_tokens=window_tokens
+                ),
+            )
+        initial_params = (
+            dict(kv_transfer_params) if isinstance(kv_transfer_params, dict) else None
+        )
+        req = SimpleNamespace(
+            request_id="req-non-pd",
+            prompt_token_ids=list(range(33)),
+            _all_token_ids=list(range(33)),
+            num_prompt_tokens=33,
+            num_computed_tokens=33 + max_tokens - 1,
+            max_tokens=max_tokens,
+            resumable=resumable,
+            kv_transfer_params=initial_params,
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+
+        producer.on_new_request(req)
+        assert req.num_prompt_tokens == 33
+        assert req.prompt_token_ids == list(range(33))
+        assert req._all_token_ids == list(range(33))
+        if kv_transfer_params is None:
+            assert req.kv_transfer_params is None
+        else:
+            assert "_p_side_truncated" not in req.kv_transfer_params
+
+        delay, params = producer.request_finished(
+            req,
+            [100, 101, 102],
+            mamba_block_ids=[[10]] if mamba_groups else None,
+        )
+        assert (delay, params) == (False, None)
+        assert producer.build_connector_meta().reqs_to_send == {}
+        assert producer._stage3_finished_sends == {}
+
+    @pytest.mark.parametrize(
+        ("max_tokens", "kv_transfer_params"),
+        [
+            (1, {"do_remote_decode": True}),
+            (16, {"do_remote_decode": True}),
+            (1, None),
+            (1, {}),
+            (1, {"do_remote_decode": None}),
+        ],
+    )
+    def test_stage3_pd_request_truncates_mamba_and_publishes_send(
+        self, max_tokens, kv_transfer_params
+    ):
+        """Explicit do_remote_decode=True and legacy max_tokens=1 PD proxies
+        preserve Stage-3 truncation and send publication."""
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16, pcp_size=1)
+        producer._stage3_mamba_group_indices = [1]
+        req = SimpleNamespace(
+            request_id="req-pd",
+            prompt_token_ids=list(range(33)),
+            _all_token_ids=list(range(33)),
+            num_prompt_tokens=33,
+            num_computed_tokens=32,
+            max_tokens=max_tokens,
+            resumable=False,
+            kv_transfer_params=(
+                dict(kv_transfer_params)
+                if isinstance(kv_transfer_params, dict)
+                else None
+            ),
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+
+        producer.on_new_request(req)
+        assert req.num_prompt_tokens == 32
+        assert len(req.prompt_token_ids) == 32
+        assert req.kv_transfer_params["_p_side_truncated"] is True
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == 32
+
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+                create=True,
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1, create=True),
+            patch(f"{_MOD}.get_uuid", return_value=888),
+        ):
+            delay, params = producer.request_finished(
+                req, [100, 101], mamba_block_ids=[[11]]
+            )
+            meta = producer.build_connector_meta()
+
+        assert delay is True
+        assert params["uuid"] == 888
+        assert params["num_tokens"] == 32
+        assert meta.reqs_to_send["req-pd"].num_tokens == 32
+
+    @pytest.mark.parametrize(
         "status",
         [
             RequestStatus.RUNNING,
@@ -7181,6 +7310,7 @@ class TestPipelineParallelRegisterAhead:
         req = _stage3_request(
             "later", self.PROMPT, max_tokens=max_tokens, resumable=resumable
         )
+        req.kv_transfer_params = {"do_remote_decode": True}
         with _stage3_producer_env(777):
             meta = self._register_ahead(producer, req)
             delay, params = producer.request_finished(req, [100, 101])
@@ -7188,10 +7318,38 @@ class TestPipelineParallelRegisterAhead:
 
         assert meta.reqs_to_send == {}
         assert producer._stage3_early_sends == {}
-        # The finish registers as before.
+        # The finish registers as before when do_remote_decode=True is set.
         assert delay
         assert params["uuid"] == 777
         assert finish_meta.reqs_to_send["later"].uuid == 777
+        assert finish_meta.reqs_to_release == {}
+
+    @pytest.mark.parametrize(
+        ("max_tokens", "resumable", "kv_transfer_params"),
+        [
+            (4, False, None),
+            (1, True, None),
+            (1, False, {"do_remote_decode": False}),
+        ],
+    )
+    def test_stage3_pp_non_pd_request_skips_ahead_and_finish(
+        self, max_tokens, resumable, kv_transfer_params
+    ):
+        producer = _make_raiden_scheduler(is_producer=True, pp_size=8)
+        req = _stage3_request(
+            "non-pd", self.PROMPT, max_tokens=max_tokens, resumable=resumable
+        )
+        req.kv_transfer_params = kv_transfer_params
+        with _stage3_producer_env(777):
+            meta = self._register_ahead(producer, req)
+            delay, params = producer.request_finished(req, [100, 101])
+            finish_meta = producer.build_connector_meta(_scheduler_output())
+
+        assert meta.reqs_to_send == {}
+        assert producer._stage3_early_requests == {}
+        assert producer._stage3_early_sends == {}
+        assert (delay, params) == (False, None)
+        assert finish_meta.reqs_to_send == {}
         assert finish_meta.reqs_to_release == {}
 
     def test_stage3_pp_released_early_records_do_not_exhaust_dedup(self):

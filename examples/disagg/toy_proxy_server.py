@@ -460,6 +460,12 @@ async def send_request_to_prefill(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
+    existing_kv_params = req_data.get("kv_transfer_params")
+    req_data["kv_transfer_params"] = {
+        **(existing_kv_params if isinstance(existing_kv_params, dict) else {}),
+        "do_remote_decode": True,
+        "do_remote_prefill": False,
+    }
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",

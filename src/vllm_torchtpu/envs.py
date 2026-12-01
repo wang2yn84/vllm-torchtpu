@@ -210,6 +210,7 @@ if TYPE_CHECKING:
     TPU_LOCAL_RANK_OFFSET: int = 0
     VLLM_TPU_DEVICE_ORDER: str = ""
     DEBUG_TPU_LOCAL_RANK_OFFSET: int = 0
+    TPU_EP_STRICT_DEVICE_ORDER: bool = False
     TORCH_TPU_BASE_PORT: int = 8070
     TORCH_TPU_MP_RENDEZVOUS_PORT: int | None = None
     VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool = False
@@ -1289,6 +1290,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DEVICE_ORDER": lambda: os.getenv("VLLM_TPU_DEVICE_ORDER", ""),
     # Same offset for the legacy worker init path; debug only.
     "DEBUG_TPU_LOCAL_RANK_OFFSET": env_int("DEBUG_TPU_LOCAL_RANK_OFFSET", 0),
+    # Fail closed at worker startup when an EP collective group maps ranks onto
+    # non-ascending TPU global device IDs (which disables XLA's N-dim collective
+    # offload and shifts BF16 reduce-scatter reduction order vs offset=0).
+    "TPU_EP_STRICT_DEVICE_ORDER": env_bool("TPU_EP_STRICT_DEVICE_ORDER"),
     # First slicebuilder port; each chip on a host takes base + local rank.
     "TORCH_TPU_BASE_PORT": env_int("TORCH_TPU_BASE_PORT", 8070),
     # TCPStore port for the mp multihost rendezvous; unset means the vLLM

@@ -58,7 +58,11 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
-from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+from vllm_torchtpu.worker.tpu_rank_binding import (
+    get_tpu_worker_binding,
+    resolve_device_for_local_rank,
+    validate_ep_device_order,
+)
 
 logger = init_logger(__name__)
 
@@ -380,8 +384,16 @@ class TPUWorker(WorkerBase):
                 # chips. Both TPU_VISIBLE_CHIPS and TPU_VISIBLE_DEVICES must
                 # be set -- TorchTPU only honors the chip pin under the
                 # RANK/WORLD_SIZE distributed bootstrap when both agree.
-                os.environ["TPU_VISIBLE_CHIPS"] = str(binding.native_local_rank)
-                os.environ["TPU_VISIBLE_DEVICES"] = str(binding.native_local_rank)
+                physical_slot = binding.local_rank_offset + binding.native_local_rank
+                ordered_device = resolve_device_for_local_rank(
+                    envs.VLLM_TPU_DEVICE_ORDER,
+                    physical_slot,
+                )
+                selected_chip = (
+                    ordered_device if ordered_device is not None else physical_slot
+                )
+                os.environ["TPU_VISIBLE_CHIPS"] = str(selected_chip)
+                os.environ["TPU_VISIBLE_DEVICES"] = str(selected_chip)
                 os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size
@@ -444,20 +456,18 @@ class TPUWorker(WorkerBase):
             else:
                 local_world = os.environ.get("LOCAL_WORLD_SIZE") or pc.world_size
                 local_rank_for_init = int(self.local_rank)
-                debug_local_rank_offset = envs.DEBUG_TPU_LOCAL_RANK_OFFSET
-                tpu_local_rank_env = local_rank_for_init + debug_local_rank_offset
+                offset = binding.local_rank_offset
+                tpu_local_rank_env = local_rank_for_init + offset
                 tpu_local_world = int(local_world)
-                if debug_local_rank_offset:
-                    tpu_local_world = max(
-                        tpu_local_world, debug_local_rank_offset + pc.world_size
-                    )
+                if offset:
+                    tpu_local_world = max(tpu_local_world, offset + pc.world_size)
                     logger.info(
-                        "DEBUG TPU local rank offset applied: rank=%d "
-                        "local_rank=%d DEBUG_TPU_LOCAL_RANK_OFFSET=%d -> "
+                        "TPU local rank offset applied: rank=%d "
+                        "local_rank=%d offset=%d -> "
                         "tpu_local_rank=%d tpu_local_world=%d",
                         self.rank,
                         self.local_rank,
-                        debug_local_rank_offset,
+                        offset,
                         tpu_local_rank_env,
                         tpu_local_world,
                     )
@@ -467,13 +477,21 @@ class TPUWorker(WorkerBase):
                 _configure_tpu_process_env(
                     self.rank, tpu_local_rank_env, pc.world_size, tpu_local_world
                 )
-            if envs.TPU_LOCAL_RANK_OFFSET:
+                ordered_device = resolve_device_for_local_rank(
+                    envs.VLLM_TPU_DEVICE_ORDER,
+                    tpu_local_rank_env,
+                    local_world_size=tpu_local_world,
+                )
+                if ordered_device is not None:
+                    os.environ["TPU_VISIBLE_CHIPS"] = str(ordered_device)
+                    os.environ["TPU_VISIBLE_DEVICES"] = str(ordered_device)
+            if binding.local_rank_offset:
                 logger.info(
                     "TPU local-rank offset binding | rank=%d local_rank=%d "
                     "offset=%d -> tpu_local_rank=%d tpu_local_world=%d",
                     self.rank,
                     self.local_rank,
-                    envs.TPU_LOCAL_RANK_OFFSET,
+                    binding.local_rank_offset,
                     binding.local_rank,
                     binding.local_world_size,
                 )
@@ -524,6 +542,9 @@ class TPUWorker(WorkerBase):
                 decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
             )
 
+        if self.parallel_config.enable_expert_parallel and dist_world_size > 1:
+            self._validate_ep_device_placement(binding)
+
         pp_group = get_pp_group()
         is_first_rank = pp_group.is_first_rank
         is_last_rank = pp_group.is_last_rank
@@ -551,6 +572,49 @@ class TPUWorker(WorkerBase):
         )
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
         vllm_utils.report_usage_stats(self.vllm_config)
+
+    def _validate_ep_device_placement(self, binding) -> None:
+        """Log and validate EP rank -> TPU global device ID ordering."""
+        from vllm.distributed.parallel_state import get_ep_group
+
+        from vllm_torchtpu.distributed.mesh_utils import _get_tpu_global_device_id
+
+        try:
+            ep_group = get_ep_group()
+        except AssertionError:
+            return
+        if ep_group is None or int(ep_group.world_size) <= 1:
+            return
+        rank_in_group = int(ep_group.rank_in_group)
+        gid = _get_tpu_global_device_id()
+        gathered: list[tuple[int, int, int] | None] = [None] * int(ep_group.world_size)
+        torch.distributed.all_gather_object(
+            gathered,
+            (rank_in_group, gid, int(binding.local_rank)),
+            group=ep_group.cpu_group,
+        )
+        ordered = sorted(
+            (item for item in gathered if item is not None),
+            key=lambda item: item[0],
+        )
+        device_ids = [item[1] for item in ordered]
+        local_ranks = [item[2] for item in ordered]
+        if rank_in_group == 0:
+            logger.info(
+                "EP RANK_DEVICE_MAP | ranks=%s local_ranks=%s "
+                "global_device_ids=%s offset=%d",
+                list(ep_group.ranks),
+                local_ranks,
+                device_ids,
+                binding.local_rank_offset,
+            )
+        validate_ep_device_order(
+            device_ids,
+            local_rank_offset=binding.local_rank_offset,
+            local_ranks=local_ranks,
+            strict=envs.TPU_EP_STRICT_DEVICE_ORDER,
+            log_warning=(rank_in_group == 0),
+        )
 
     def _kv_cache_size_pinned(self) -> bool:
         """Whether every rank's KV block count is already fixed by
