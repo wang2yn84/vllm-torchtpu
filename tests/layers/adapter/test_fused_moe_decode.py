@@ -20,6 +20,7 @@ a draft model. No TPU needed: the kernels are stubs."""
 from types import SimpleNamespace
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
@@ -411,3 +412,197 @@ def test_stands_down_when_fused_ep_serves_layer(
 
     torch.testing.assert_close(out, torch.full_like(x, 20.0))
     assert (ep_calls, shared_mlp.calls, decode_calls) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("topk_weights_float32", [False, True])
+def test_fallback_forwards_topk_weights_float32(monkeypatch, topk_weights_float32):
+    """Above the token cap, _layer passes topk_weights_float32 into
+    fused_moe_func so the GMM fallback combines in the same dtype as the
+    fused kernel."""
+    seen = {}
+
+    def fake_fused_moe_func(x, *args, **kwargs):
+        seen["topk_weights_float32"] = kwargs.get("topk_weights_float32")
+        return x
+
+    monkeypatch.setattr(bridge, "fused_moe_func", fake_fused_moe_func)
+    monkeypatch.setattr(bridge, "_quantized_matmul_jax", lambda a, w, s: a @ (w * s))
+    monkeypatch.setattr(bridge, "resolve_onehot_permute_threshold", lambda: 0)
+    x = np.ones((4, H), np.float32)
+    w = np.zeros((1, 1), np.float32)
+    w1s = np.ones((H, 4), np.float32)
+    w2s = np.ones((2, H), np.float32)
+
+    def body(x):
+        return bridge._layer(
+            np.array([[0, 0]], np.int32),
+            x,
+            *([w] * 4),
+            w1s,
+            np.ones(4, np.float32),
+            w2s,
+            np.ones(H, np.float32),
+            w,
+            np.ones((4, 2), np.float32),
+            np.zeros((4, 2), np.int32),
+            n_ranks=1,
+            topk=2,
+            expert_parallel=False,
+            max_tokens=1,
+            shared_gated=False,
+            topk_weights_float32=topk_weights_float32,
+        )
+
+    jax.vmap(body, axis_name=EP_AXIS_NAME)(x[None])
+    assert seen["topk_weights_float32"] is topk_weights_float32
+
+
+def test_armed_layer_captures_routed_experts_and_preserves_fp32_weights(
+    monkeypatch, fp8_moe_runner_kit
+):
+    """An armed fused_moe_decode layer routes via moe_routing.route(): it
+    remains capturable by --enable-return-routed-experts, passes the exact
+    captured topk_ids to the op, and preserves FP32 topk_weights when
+    tpu_moe_topk_weights_float32 is enabled."""
+    import vllm.distributed
+
+    n_ranks, h, inter, i_s, e, topk = 2, 256, 128, 128, 4, 2
+    recorded = {}
+
+    def fake_decode_op(x, *args):
+        recorded["topk_weights"] = args[9]
+        recorded["topk_ids"] = args[10]
+        return torch.zeros_like(x)
+
+    monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL", True)
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
+    )
+    monkeypatch.setattr(
+        bridge, "build_ep_mesh", lambda: SimpleNamespace(shape={EP_AXIS_NAME: n_ranks})
+    )
+    monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(bridge, "_check_vmem", lambda *_a: None)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_START", 0)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_INDEX", None)
+    monkeypatch.setattr(bridge, "_check_same_arming_on_every_rank", lambda *_a: None)
+    monkeypatch.setattr(bridge, "_build_op", lambda *_a, **_k: fake_decode_op)
+
+    kit = fp8_moe_runner_kit
+    moe_cfg = kit.moe_config(
+        use_ep=True, n_ranks=n_ranks, topk=topk, hidden=h, in_dtype=torch.bfloat16
+    )
+    qm = kit.fp8_method(moe_cfg)
+    qm._tpu_topk_weights_float32 = True
+    routed = kit.routed_experts(
+        moe_cfg,
+        qm,
+        local_experts=e,
+        global_experts=e * n_ranks,
+        hidden=h,
+        inter=inter,
+        scoring_func="softmax",
+        use_grouped_topk=False,
+        random_weights=False,
+    )
+    shared_mlp = DeepseekV2MLP(h, i_s)
+    runner = kit.runner(
+        "model.layers.0.mlp.experts",
+        moe_cfg,
+        routed,
+        shared_experts=shared_mlp,
+        routed_scaling_factor=1.0,
+    )
+    model = torch.nn.Module()
+    model.add_module("moe", runner)
+
+    armed = bridge.arm_fused_moe_decode(model)
+    assert armed == 1 and bridge.fused_moe_decode_supported(qm)
+    assert runner.picks_experts_in_route is True
+    captured_ids = []
+    runner.capture_fn = lambda ids: captured_ids.append(ids.clone())
+
+    # Logits whose softmax top-2 weights differ in FP32 vs BF16 (~1/3, ~2/3).
+    x = torch.ones((4, h), dtype=torch.bfloat16)
+    logits = torch.full((4, e * n_ranks), -100.0, dtype=torch.float32)
+    for row in range(4):
+        e0 = (2 * row) % (e * n_ranks)
+        e1 = (2 * row + 1) % (e * n_ranks)
+        logits[row, e0] = 0.0
+        logits[row, e1] = float(np.log(2.0))
+
+    runner(hidden_states=x, router_logits=logits)
+    assert len(captured_ids) == 1
+    assert torch.equal(captured_ids[0], recorded["topk_ids"])
+    tw = recorded["topk_weights"]
+    assert tw.dtype == torch.float32
+    expected_fp32 = torch.tensor(
+        [[2.0 / 3.0, 1.0 / 3.0]] * 4, dtype=torch.float32
+    )
+    assert torch.max(torch.abs(tw - expected_fp32)).item() < 1e-6
+    assert torch.max(torch.abs(expected_fp32.bfloat16().float() - expected_fp32)).item() > 1e-3
+
+
+def test_kernel_coeff_preserves_router_weight_dtype(monkeypatch):
+    """fused_moe_decode widens topk_weights to FP32 without an intermediate
+    BF16 downcast: FP32 weights keep full precision and BF16 weights stay
+    bit-identical."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+        fused_moe_decode_kernel as kern,
+    )
+
+    seen = {}
+
+    def fake_pallas_call(_body, out_shape, **_kwargs):
+        def invoke(*args):
+            seen["coeff"] = np.asarray(args[3])
+            return jnp.zeros(out_shape.shape, out_shape.dtype)
+
+        return invoke
+
+    monkeypatch.setattr(pl, "pallas_call", fake_pallas_call)
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(vmem_capacity_bytes=128 * 1024 * 1024),
+    )
+
+    h, i, i_s, experts, n_ranks = 512, 128, 128, 4, 2
+    m = 16
+    x = jnp.ones((m, h), jnp.bfloat16)
+    w1 = jnp.zeros((experts, h, 2 * i), jnp.float8_e4m3fn)
+    w2 = jnp.zeros((experts, i, h), jnp.float8_e4m3fn)
+    s1 = jnp.ones((experts, 1, 1, 2 * i), jnp.float32)
+    s2 = jnp.ones((experts, 1, 1, h), jnp.float32)
+    sw1 = jnp.zeros((h, 2 * i_s), jnp.float8_e4m3fn)
+    ss1 = jnp.ones((1, 2 * i_s), jnp.float32)
+    sw2 = jnp.zeros((i_s, h), jnp.float8_e4m3fn)
+    ss2 = jnp.ones((1, h), jnp.float32)
+    ids = jnp.broadcast_to(jnp.array([[1, 2]], jnp.int32), (m, 2))
+    tw_f32 = jnp.broadcast_to(
+        jnp.array([[1.0 / 3.0, 2.0 / 3.0]], jnp.float32), (m, 2)
+    )
+
+    kern.fused_moe_decode(
+        jnp.array([0], jnp.int32),
+        x, w1, w2, s1, s2, sw1, ss1, sw2, ss2, None,
+        tw_f32, ids, n_ranks=n_ranks, expert_start=jnp.int32(0),
+    )
+    coeff_f32 = seen["coeff"][:, :experts]
+    np.testing.assert_allclose(coeff_f32[:, 1], 1.0 / 3.0, rtol=0, atol=1e-7)
+    np.testing.assert_allclose(coeff_f32[:, 2], 2.0 / 3.0, rtol=0, atol=1e-7)
+    assert abs(float(coeff_f32[0, 1]) - float(jnp.bfloat16(1.0 / 3.0))) > 5e-4
+
+    tw_bf16 = tw_f32.astype(jnp.bfloat16)
+    kern.fused_moe_decode(
+        jnp.array([0], jnp.int32),
+        x, w1, w2, s1, s2, sw1, ss1, sw2, ss2, None,
+        tw_bf16, ids, n_ranks=n_ranks, expert_start=jnp.int32(0),
+    )
+    coeff_bf16 = seen["coeff"][:, :experts]
+    assert np.array_equal(coeff_bf16[:, 1], np.asarray(tw_bf16[:, 0].astype(jnp.float32)))
+    assert np.array_equal(coeff_bf16[:, 2], np.asarray(tw_bf16[:, 1].astype(jnp.float32)))
