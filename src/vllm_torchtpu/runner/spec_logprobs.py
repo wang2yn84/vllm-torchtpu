@@ -304,10 +304,17 @@ def precompile_spec_processed_logprobs(
     k: int,
     row_tokens: torch.Tensor,
     synchronize_fn: Callable[[object], None],
+    *,
+    raw_logits_dtype: torch.dtype | None = None,
 ) -> None:
     """Warm fp32 `gather_logprobs` and target+bonus merge graphs for one bucket."""
     device = runner.device
-    if runner._hidden_states_dtype != torch.float32:
+    base_dtype = (
+        raw_logits_dtype
+        if raw_logits_dtype is not None
+        else runner._hidden_states_dtype
+    )
+    if base_dtype != torch.float32:
         fp32_logits = torch.zeros(
             (num_tokens, runner.vocab_size), dtype=torch.float32, device=device
         )

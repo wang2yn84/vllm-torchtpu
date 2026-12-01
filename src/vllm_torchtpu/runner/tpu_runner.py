@@ -5544,7 +5544,8 @@ class TPUModelRunner(GPUModelRunner):
         )
         apply_topk_topp = self._sampler_applies_topk_topp()
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
-        if need_processed_logits:
+        use_processed_mode = TPUModelRunner._use_processed_logprobs_mode(self)
+        if need_processed_logits or use_processed_mode:
             token_ids, processed_logits = self.sample_with_processed_logits(
                 logits,
                 temperatures,
@@ -5555,7 +5556,11 @@ class TPUModelRunner(GPUModelRunner):
                 apply_topk_topp=apply_topk_topp,
                 min_p=min_p,
             )
-            return token_ids, params, processed_logits
+            return (
+                token_ids,
+                params,
+                processed_logits if need_processed_logits else None,
+            )
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -5912,10 +5917,13 @@ class TPUModelRunner(GPUModelRunner):
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
         )
-        if do_sampling and need_processed_logits:
+        use_processed_mode = TPUModelRunner._use_processed_logprobs_mode(self)
+        if do_sampling and (need_processed_logits or use_processed_mode):
             next_tokens, target_processed_logits = self.rejection_sampler(
                 **rej_kwargs, return_processed_logits=True
             )
+            if not need_processed_logits:
+                target_processed_logits = None
         else:
             next_tokens = self.rejection_sampler(**rej_kwargs)
             target_processed_logits = target_logits if need_processed_logits else None
@@ -7924,13 +7932,22 @@ class TPUModelRunner(GPUModelRunner):
                 # (all_greedy, topk_candidates, apply_topk_topp): each graph the
                 # random path picks from (random_sampler_variants; per step,
                 # _sampler_topk_candidates and _sampler_applies_topk_topp
-                # choose), then the all-greedy one (_greedy_sample).
-                variants = [
-                    (False, *variant)
-                    for variant in random_sampler_variants(
-                        self._topk_candidate_blocks()
-                    )
-                ]
+                # choose), then the all-greedy one (_greedy_sample). Under
+                # PROCESSED_LOGPROBS_MODES, non-greedy sampling always routes
+                # through sample_with_processed_logits (warmed by
+                # _precompile_processed_logits), so only _greedy_sample needs
+                # warming here.
+                use_processed_logprobs = TPUModelRunner._use_processed_logprobs_mode(self)
+                variants = (
+                    []
+                    if use_processed_logprobs
+                    else [
+                        (False, *variant)
+                        for variant in random_sampler_variants(
+                            self._topk_candidate_blocks()
+                        )
+                    ]
+                )
                 variants.append((True, 0, True))
                 for all_greedy, topk_candidates, apply_topk_topp in variants:
                     out = self.sample_from_logits_func(
@@ -8030,7 +8047,8 @@ class TPUModelRunner(GPUModelRunner):
                 if row_tokens is None:
                     continue
                 synchronize_tensors(row_tokens)
-                out = self.gather_logprobs(self._dummy_logits(num_tokens), row_tokens)
+                dummy_logits = self._dummy_logits(num_tokens)
+                out = self.gather_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
                 if use_processed_logprobs:
                     spec_logprobs.precompile_spec_processed_logprobs(
@@ -8040,6 +8058,7 @@ class TPUModelRunner(GPUModelRunner):
                         k,
                         row_tokens,
                         synchronize_tensors,
+                        raw_logits_dtype=dummy_logits.dtype,
                     )
 
     def _precompile_substitute_placeholder_token(self) -> None:
@@ -8113,11 +8132,7 @@ class TPUModelRunner(GPUModelRunner):
             return
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
-        model_config = getattr(self, "model_config", None)
-        use_processed_logprobs = (
-            model_config is not None
-            and model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
-        )
+        use_processed_logprobs = TPUModelRunner._use_processed_logprobs_mode(self)
         logits_dtype = (
             torch.float32
             if envs.TPU_ZERO_TIM_MODE != "off"
@@ -8235,7 +8250,7 @@ class TPUModelRunner(GPUModelRunner):
                 for topk_candidates, apply_topk_topp in random_sampler_variants(
                     self._topk_candidate_blocks()
                 ):
-                    for ret_proc in (False, True) if use_processed_logprobs else (False,):
+                    for ret_proc in (True,) if use_processed_logprobs else (False,):
                         for warm_dp in warm_draft_probs_variants:
                             out = self.rejection_sampler(
                                 draft_token_ids=draft_token_ids,
@@ -9996,12 +10011,15 @@ class TPUModelRunner(GPUModelRunner):
         output.kv_connector_output = kv_connector_output
         return output
 
-    def _sampling_temp_dtype(self, default_dtype: torch.dtype) -> torch.dtype:
+    def _use_processed_logprobs_mode(self) -> bool:
         model_config = getattr(self, "model_config", None)
-        if (
+        return (
             model_config is not None
             and model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
-        ):
+        )
+
+    def _sampling_temp_dtype(self, default_dtype: torch.dtype) -> torch.dtype:
+        if TPUModelRunner._use_processed_logprobs_mode(self):
             return torch.float32
         return default_dtype
 

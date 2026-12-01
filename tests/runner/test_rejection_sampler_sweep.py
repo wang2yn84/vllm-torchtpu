@@ -327,7 +327,7 @@ def test_processed_logprobs_sweep_holds_no_collective(monkeypatch, is_async_draf
 
     shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
     assert shapes > 0
-    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * 2
+    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == 0
     assert (
         len(sampler_graphs["_random_rejection_sample_with_processed_logits"])
         == shapes * 2

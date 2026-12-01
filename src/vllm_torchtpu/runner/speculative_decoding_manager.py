@@ -223,12 +223,22 @@ class SpeculativeDecodingManager:
             assert isinstance(self.runner.drafter, NgramProposer)
             assert sampled_token_ids is not None
             assert scheduler_output is not None
-            self._draft_token_ids = self.runner.drafter.propose(
-                scheduler_output.num_spec_tokens_to_schedule,
-                sampled_token_ids[:num_reqs],
-                self.runner.input_batch.num_tokens_no_spec,
-                self.runner.input_batch.token_ids_cpu,
-            )
+            # Numba's OpenMP backend in NgramProposer.batch_propose() calls
+            # numba.set_num_threads() and restores Numba's initial thread count,
+            # which can mutate PyTorch's OpenMP thread count and invalidate
+            # TorchDynamo's GLOBAL_STATE: num_threads guard on every compiled
+            # TPU graph. Preserve torch's runtime thread count across propose().
+            prev_torch_threads = torch.get_num_threads()
+            try:
+                self._draft_token_ids = self.runner.drafter.propose(
+                    scheduler_output.num_spec_tokens_to_schedule,
+                    sampled_token_ids[:num_reqs],
+                    self.runner.input_batch.num_tokens_no_spec,
+                    self.runner.input_batch.token_ids_cpu,
+                )
+            finally:
+                if torch.get_num_threads() != prev_torch_threads:
+                    torch.set_num_threads(prev_torch_threads)
             return None
         elif self.runner.speculative_config.method == "draft_model":
             assert isinstance(self.runner.drafter, DraftModelProposer)

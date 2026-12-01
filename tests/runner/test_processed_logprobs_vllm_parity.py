@@ -1254,17 +1254,20 @@ def test_rejection_sampler_bf16_draft_probs_and_eps_greedy_guard() -> None:
 
 
 def test_precompile_warms_fp32_temps_and_ngram_spec_logprobs(monkeypatch) -> None:
-    """Precompile aligns temperature dtype and covers ngram + processed spec logprobs."""
+    """Precompile aligns temperature dtype, trims duplicate graphs per logprobs_mode, and covers ngram."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _x: None)
-    seen_sample_temp_dtypes: list[torch.dtype] = []
+    seen_sample_calls: list[tuple[torch.dtype, bool]] = []
     seen_gather_dtypes: list[tuple[int, torch.dtype]] = []
     seen_rej_calls: list[tuple[torch.dtype, bool]] = []
 
     for mode, expected_dtype in (
         ("raw_logprobs", torch.bfloat16),
+        ("raw_logits", torch.bfloat16),
         ("processed_logprobs", torch.float32),
+        ("processed_logits", torch.float32),
     ):
-        seen_sample_temp_dtypes.clear()
+        is_processed = mode in ("processed_logprobs", "processed_logits")
+        seen_sample_calls.clear()
         seen_gather_dtypes.clear()
         seen_rej_calls.clear()
 
@@ -1303,8 +1306,8 @@ def test_precompile_warms_fp32_temps_and_ngram_spec_logprobs(monkeypatch) -> Non
             spec_logprob_row_tokens=lambda nt, b, d, f: torch.zeros(
                 (f.shape[0], 1), dtype=torch.int64
             ),
-            sample_from_logits_func=lambda _l, t, *_a, **_kw: seen_sample_temp_dtypes.append(
-                t.dtype
+            sample_from_logits_func=lambda _l, t, *_a, **kw: seen_sample_calls.append(
+                (t.dtype, bool(kw.get("all_greedy", False)))
             ),
             gather_logprobs=lambda x, tok: (
                 seen_gather_dtypes.append((x.shape[0], x.dtype))
@@ -1318,16 +1321,133 @@ def test_precompile_warms_fp32_temps_and_ngram_spec_logprobs(monkeypatch) -> Non
         TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
         TPUModelRunner._precompile_spec_logprobs(runner)  # type: ignore[arg-type]
 
-        assert seen_sample_temp_dtypes and all(
-            dt == expected_dtype for dt in seen_sample_temp_dtypes
+        assert seen_sample_calls and all(
+            dt == expected_dtype for dt, _ in seen_sample_calls
         )
+        # Under processed_* modes, non-greedy sampling routes through
+        # sample_with_processed_logits so _precompile_sample_from_logits only
+        # warms all_greedy=True; raw_* modes warm both non-greedy and greedy.
+        non_greedy_sample_calls = [g for _, g in seen_sample_calls if not g]
+        assert (len(non_greedy_sample_calls) == 0) == is_processed
+
+        # Rejection sampler warms exactly one ret_proc family per mode:
+        # True only for processed_*, False only for raw_*.
         assert seen_rej_calls and all(dt == expected_dtype for dt, _ in seen_rej_calls)
-        has_ret_proc = any(rp for _, rp in seen_rej_calls)
-        assert has_ret_proc == (mode == "processed_logprobs")
+        assert all(rp is is_processed for _, rp in seen_rej_calls)
+
         assert (8, torch.bfloat16) in seen_gather_dtypes
-        assert ((8, torch.float32) in seen_gather_dtypes) == (
-            mode == "processed_logprobs"
-        )
+        assert ((8, torch.float32) in seen_gather_dtypes) == is_processed
+
+
+def test_processed_mode_lp_none_routes_single_graph_family() -> None:
+    """Under processed_logprobs, lp=None uses the single processed graph family and returns None."""
+    reqs = _requests([{"temperature": 0.7, "top_k": 4, "top_p": 0.9}], 16)
+    runner, _ = _spec_verify_runner(reqs, "processed_logprobs", 16, max_draft_tokens=2)
+
+    chunk_calls: list[str] = []
+    orig_swp = runner.sample_with_processed_logits
+
+    def _rec_swp(*args, **kwargs):
+        chunk_calls.append("sample_with_processed_logits")
+        return orig_swp(*args, **kwargs)
+
+    runner.sample_with_processed_logits = _rec_swp
+    runner.sample_from_logits_func = lambda *a, **kw: chunk_calls.append(
+        "sample_from_logits_func"
+    )
+
+    rej_ret_procs: list[bool] = []
+    orig_rej = runner.rejection_sampler
+
+    def _rec_rej(*args, **kwargs):
+        if kwargs.get("do_sampling"):
+            rej_ret_procs.append(bool(kwargs.get("return_processed_logits", False)))
+        return orig_rej(*args, **kwargs)
+
+    runner.rejection_sampler = _rec_rej
+    runner.rejection_sampler.synthetic_mode = False
+
+    logits = torch.randn(4, 16, dtype=torch.bfloat16)
+    md = _build_spec_verify_metadata([2], [0], 2, 4)
+    # Call with processed_out=None (need_processed_logits=False, i.e. logprobs=None).
+    next_tokens = runner._sample_spec_verify_chunk(
+        logits,
+        md,
+        None,
+        SimpleNamespace(scheduled_spec_decode_tokens={}),
+        0,
+        1,
+        False,
+        None,
+        top_tokens=False,
+        processed_out=None,
+    )
+    assert next_tokens.shape == (2, 3)
+    assert chunk_calls == ["sample_with_processed_logits"]
+    assert rej_ret_procs == [True]
+
+    # Direct _sample_chunk_logits with need_processed_logits=False discards processed_logits.
+    toks, _params, proc = runner._sample_chunk_logits(
+        logits[:1],
+        cur_start_idx=0,
+        cur_end_idx=1,
+        all_greedy=False,
+        grammar_output=None,
+        sampling_generator=None,
+        need_processed_logits=False,
+    )
+    assert toks.shape == (1, 1)
+    assert proc is None
+
+
+def test_ngram_propose_preserves_torch_num_threads() -> None:
+    """SpeculativeDecodingManager restores torch.get_num_threads() across NgramProposer.propose."""
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+    from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
+
+    class _MutatingNgram(NgramProposer):
+        def __init__(self, raise_after: bool = False):
+            self.raise_after = raise_after
+
+        def propose(self, *_args, **_kwargs):
+            torch.set_num_threads(torch.get_num_threads() + 1)
+            if self.raise_after:
+                raise RuntimeError("boom")
+            return [[1, 2]]
+
+    prev_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        for should_raise in (False, True):
+            runner = SimpleNamespace(
+                _is_async_drafter=False,
+                speculative_config=SimpleNamespace(method="ngram"),
+                drafter=_MutatingNgram(raise_after=should_raise),
+                input_batch=SimpleNamespace(
+                    num_reqs=1, num_tokens_no_spec=[1], token_ids_cpu=[[0]]
+                ),
+            )
+            mgr = SpeculativeDecodingManager.__new__(SpeculativeDecodingManager)
+            mgr.runner = runner
+            mgr._draft_token_ids = []
+            sched_out = SimpleNamespace(num_spec_tokens_to_schedule=2)
+            if should_raise:
+                with pytest.raises(RuntimeError, match="boom"):
+                    mgr.propose_draft_token_ids(
+                        sampled_token_ids=[[3]],
+                        scheduler_output=sched_out,
+                    )
+            else:
+                mgr.propose_draft_token_ids(
+                    sampled_token_ids=[[3]],
+                    scheduler_output=sched_out,
+                )
+                assert mgr._draft_token_ids == [[1, 2]]
+            assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 def test_top_tokens_with_processed_out_raises() -> None:
