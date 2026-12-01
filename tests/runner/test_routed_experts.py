@@ -585,3 +585,102 @@ def test_initialize_kv_cache_builds_capture_only_when_enabled(monkeypatch, enabl
     else:
         built.assert_not_called()
         assert runner._routed_experts is None
+
+
+def _topk_set_overlap(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean per-(token, layer) top-K set overlap |A & B| / K."""
+    hits = (a[..., :, None] == b[..., None, :]).any(-1).sum(-1)
+    return float(hits.mean() / a.shape[-1])
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_async_mtp3_multi_step_alignment_and_shift_regression(
+    capture, async_scheduling
+):
+    """Multi-step MTP (K=3) trajectory across all acceptance counts {0,1,2,3}
+    starting from a block-aligned prompt (matching mamba_cache_mode=align).
+    Verifies exact row count (prompt + output - 1), zero OOB/padding ids, 100%
+    row alignment against the accepted token stream, and that a +-1 row shift
+    or off-by-one rejection count collapses overlap."""
+    capture, model = capture
+    k = 3
+    prompt_len = 8  # 2 aligned blocks of BLOCK_SIZE=4
+
+    # Step 0: prefill (8 prompt tokens -> 1 bootstrap sampled token).
+    _begin(capture, {"req": 0})
+    prompt_rows = _forward(capture, model, prompt_len, 16, seed=10).numpy()
+    pending = capture.prepare_output(
+        ["req"], {"req": prompt_len}, {}, np.array([0], dtype=np.int32)
+    )
+    out0 = pending.process_output([[100]])["req"]
+    assert out0.token_start == 0
+    stitched_chunks = [out0.rows]
+    expected_chunks = [prompt_rows]
+
+    # Steps 1..4: verify (1 + K = 4) tokens per step with accepted in {0, 2, 1, 3}
+    # (num_sampled = accepted + 1 -> [1, 3, 2, 4], num_rejected = [3, 1, 2, 0]).
+    # Under async scheduling, step t schedules optimistically as if all K drafts
+    # of step t-1 were accepted, advancing token_starts by previous num_rejected.
+    true_pos = prompt_len
+    total_output = 1  # bootstrap token from prefill
+    prev_rejected = 0
+    for step_idx, accepted in enumerate([0, 2, 1, 3], start=1):
+        num_sampled = accepted + 1
+        _begin(capture, {"req": true_pos})
+        step_rows = _forward(capture, model, 1 + k, 16, seed=20 + step_idx).numpy()
+        scheduled_start = true_pos + (prev_rejected if async_scheduling else 0)
+        pending = capture.prepare_output(
+            ["req"],
+            {"req": 1 + k},
+            {"req": [0] * k},
+            np.array([scheduled_start], dtype=np.int32),
+        )
+        res = pending.process_output([list(range(num_sampled))])["req"]
+        assert res.token_start == true_pos
+        stitched_chunks.append(res.rows)
+        expected_chunks.append(step_rows[:num_sampled])
+        true_pos += num_sampled
+        total_output += num_sampled
+        prev_rejected = k - accepted
+
+    stitched = np.concatenate(stitched_chunks, axis=0)
+    expected = np.concatenate(expected_chunks, axis=0)
+    # Last sampled token has not run through the backbone yet: rows == P + R - 1
+    # when the final step emits a bonus token; here we verify every executed
+    # accepted token row matches 100% with 0 OOB / padding ids.
+    assert stitched.shape == expected.shape
+    assert stitched.shape[0] == prompt_len + (total_output - 1)
+    assert np.all((stitched >= 0) & (stitched < PADDING))
+    assert np.array_equal(stitched, expected)
+    assert _topk_set_overlap(stitched[prompt_len:], expected[prompt_len:]) == 1.0
+
+    # Negative control: a +-1 index shift on output rows collapses overlap.
+    out_live = stitched[prompt_len:]
+    out_exp = expected[prompt_len:]
+    assert _topk_set_overlap(out_live[:-1], out_exp[1:]) < 0.25
+    assert _topk_set_overlap(out_live[1:], out_exp[:-1]) < 0.25
+
+
+def test_fused_moe_decode_layer_is_accepted_for_routed_experts_capture(
+    monkeypatch, on_host
+):
+    """A real VllmMoERunner armed with fused_moe_decode still picks experts in
+    route(), so _reject_uncapturable_layers accepts it (unlike moe_tp_decode)."""
+    from vllm_torchtpu.layers.adapter import fused_moe_decode as fmd
+    from vllm_torchtpu.layers.adapter import moe_tp_decode
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+    qm = SimpleNamespace()
+    setattr(qm, fmd.FUSED_MOE_DECODE_OP_ATTR, object())
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.routed_experts = SimpleNamespace(quant_method=qm)
+    runner.layer_name = "model.layers.0.mlp.experts"
+    assert runner.picks_experts_in_route is True
+    routed_experts._reject_uncapturable_layers(runner)
+
+    # Negative control: moe_tp_decode picks experts inside the kernel -> refused.
+    setattr(qm, moe_tp_decode._OP_ATTR, object())
+    assert runner.picks_experts_in_route is False
+    with pytest.raises(NotImplementedError, match=r"MoE layers \[0\]"):
+        routed_experts._reject_uncapturable_layers(runner)
