@@ -1479,6 +1479,12 @@ MXFP4_FB_EXPERT_CHUNK = 4
 # threshold on per-column block exponents, and the largest subset S kept.
 MXFP4_COLFB_EMIN_THRESH = -100
 MXFP4_COLFB_MAX_COLS = 512
+# Activation row-exponent window [EA_MIN, EA_MAX] for `certisum_elem_pass_jax`:
+# EA_MIN keeps `pea = pow2_f32(ea - 7)` normal (not FTZ-clamped to +0.0), and
+# EA_MAX (scaled down by ceil(log2(K / 2048)) for K > 2048) keeps `acc * pea`
+# strictly finite so the epilogue cannot form `inf * 0 = NaN`.
+MXFP4_ELEM_EA_MIN = -119
+MXFP4_ELEM_EA_MAX_2048 = 100
 # Packed padding scale (E8M0 127 == 2^0) for zero code blocks.
 _MXFP4_PAD_SCALE_U8 = 127
 # Optional Var B ws layout: E8M0 bytes of 4 consecutive K-blocks per uint32.
@@ -1805,12 +1811,25 @@ def certisum_colfb_cols_np(
     return np.concatenate([idx, np.full((s_pad - idx.size,), idx[0], np.int32)])
 
 
+def certisum_elem_ea_max(k_dim: int) -> int:
+    """Upper bound `EA_MAX` on activation row exponent `ea` for reduction size `k_dim`.
+
+    Returns `100` for `k_dim <= 2048` and `100 - ceil(log2(k_dim / 2048))` for
+    `k_dim > 2048`.
+    """
+    if k_dim <= 2048:
+        return MXFP4_ELEM_EA_MAX_2048
+    return MXFP4_ELEM_EA_MAX_2048 - ((k_dim - 1).bit_length() - 11)
+
+
 def certisum_elem_pass_jax(
     a_desc: tuple[jax.Array, ...],
     mx_a: jax.Array,
     col_desc: jax.Array,
     w_fb_mx: jax.Array,
     sorted_eids: jax.Array,
+    *,
+    k_dim: int = 2048,
 ) -> jax.Array:
     """`[R, N]` bool: fast-path output provably equals the Ozaki (3,3,2) fallback.
 
@@ -1821,7 +1840,8 @@ def certisum_elem_pass_jax(
     is exact, plus conditions under which the fallback is exact too:
     both operands slice exactly into `na`, `nw` int8 slices with
     `na + nw <= 4` (no term dropped by `mo = 2`), no FTZ of decoded operands
-    (`e_min >= -125`), and no underflow / overflow of `acc * 2^(ea - 7)`.
+    (`e_min >= -125`), and no underflow / overflow of `pea = 2^(ea - 7)` or
+    `acc * pea` (`ea in [MXFP4_ELEM_EA_MIN, certisum_elem_ea_max(k_dim)]`).
     Every fallback partial and partial sum is a multiple of `U = u * 2^(14 -
     ea - ew)` bounded by `T * U < 2^24 * U`, so each FP32 step of the epilogue
     is exact. Both paths then return the exact dot product.
@@ -1838,6 +1858,21 @@ def certisum_elem_pass_jax(
     t = jnp.minimum(a_s[:, None] * w_m, a_m[:, None] * w_s)
     na = _oz3_slices_needed(ea - a_e2 - jnp.int32(6))
     nw = _oz3_slices_needed(ew - w_e - jnp.int32(6))
+    ea_max = certisum_elem_ea_max(k_dim)
+    # Guard `ea in [EA_MIN, EA_MAX]` for the two-stage fallback epilogue
+    # `(acc * pow2_f32(ea - 7)) * pow2_f32(ew - 7)` in `mxfp4_fb_epilogue_jax`:
+    # (a) Lower bound (`ea >= -119`): for `ea <= -120`, `ea - 7 <= -127 < -126`,
+    #     so `pea = pow2_f32(ea - 7)` FTZ-clamps to `+0.0` before `pew` is
+    #     applied (making the fallback return `+0.0`), while the fast FP32 dot
+    #     returns a nonzero normal `~2^-120` result whenever `a_e + w_e - 2 >= -126`.
+    #     Counterexample: `a_e = -125, ea = -122, w_e = ew = +5` satisfies every
+    #     other inequality (`a_e + w_e - 2 = -122`, `na + nw = 2`, `a_e + w_e - ew
+    #     + 5 = -120`), yet `pea = pow2_f32(-129) = +0.0` so fallback != fast.
+    # (b) Upper bound (`ea <= 100 - ceil(log2(max(K, 2048) / 2048))`): `a_e <= 98`
+    #     alone allows `ea` up to 124 on wide-span rows; bounding `ea` keeps
+    #     `|acc * pea| < K * 127^2 * 1.02 * 2^(ea - 7) < 2^118.1 << 2^128`
+    #     strictly finite, preventing `inf * 0 = NaN` in the epilogue when `pew`
+    #     is zero or FTZ-clamped.
     ok = (
         (~a_sf)[:, None]
         & (~w_sf)
@@ -1846,6 +1881,8 @@ def certisum_elem_pass_jax(
         & (a_e2 >= jnp.int32(-125))
         & (w_e >= jnp.int32(-125))
         & (a_e2 <= jnp.int32(98))
+        & (ea >= jnp.int32(MXFP4_ELEM_EA_MIN))
+        & (ea <= jnp.int32(ea_max))
         & (na + nw <= jnp.int32(4))
         & (a_e2 + w_e - ew + jnp.int32(5) >= jnp.int32(-126))
     )
@@ -2685,7 +2722,10 @@ def _certisum_mxfp4_gmm_from_quant(
         col_desc, cols = colfb
 
         def _with_fb(_):
-            ok = certisum_elem_pass_jax(a_desc, mx_a, col_desc, w_fb_mx, sorted_eids)
+            ok = certisum_elem_pass_jax(
+                a_desc, mx_a, col_desc, w_fb_mx, sorted_eids,
+                k_dim=a_bf.shape[1],
+            )
             need = fail[:, None] & (~ok)
             in_s = jnp.zeros((n_dim,), jnp.bool_).at[cols].set(True)
             outside = jnp.any(need & (~in_s)[None, :])

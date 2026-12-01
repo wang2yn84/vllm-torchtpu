@@ -861,3 +861,75 @@ def test_ozaki_and_hybrid_moe_tp1_vs_ep_fixed_combine_0ulp(fc_mode):
     np.testing.assert_array_equal(
         np.asarray(y_ep2).view(np.uint32), np.asarray(y_tp1).view(np.uint32)
     )
+
+
+def _synth_elem_pass(a_e: int, ea: int, w_e: int, ew: int, *, k_dim: int | None = None) -> bool:
+    """Call `certisum_elem_pass_jax` on a 1x1 synthetic descriptor."""
+    a_desc = (
+        jnp.array([a_e], dtype=jnp.int32),
+        jnp.array([True], dtype=jnp.bool_),
+        jnp.array([False], dtype=jnp.bool_),
+        jnp.array([32.0], dtype=jnp.float32),
+        jnp.array([2.0], dtype=jnp.float32),
+    )
+    # _row_exponent_from_amax(2^(e - 1)) == e for e in [-125, 127].
+    mx_a = jnp.array([2.0 ** (ea - 1)], dtype=jnp.float32)
+    col_desc = jnp.array(
+        [[[float(w_e)]], [[1.0]], [[0.0]], [[32.0]], [[2.0]]], dtype=jnp.float32
+    )
+    w_fb_mx = jnp.array([[2.0 ** (ew - 1)]], dtype=jnp.float32)
+    se = jnp.array([0], dtype=jnp.int32)
+    if k_dim is None:
+        ok = PM.certisum_elem_pass_jax(a_desc, mx_a, col_desc, w_fb_mx, se)
+    else:
+        ok = PM.certisum_elem_pass_jax(
+            a_desc, mx_a, col_desc, w_fb_mx, se, k_dim=k_dim
+        )
+    return bool(np.asarray(ok)[0, 0])
+
+
+def test_certisum_elem_pass_tiny_ea_counterexample():
+    """Counterexample a_e=-125, ea=-122, w_e=ew=+5 must be rejected (and stay 0-ULP)."""
+    # 1. Direct certificate check on the exact counterexample.
+    assert not _synth_elem_pass(a_e=-125, ea=-122, w_e=5, ew=5), (
+        "ea=-122 flushes fallback pea=pow2_f32(-129) to +0.0 while fast dot != 0"
+    )
+
+    # 2. End-to-end bitwise check: colfb vs colfb=None on a real tiny-activation row.
+    k_dim, n_dim = 256, 128
+    a_bf16 = jnp.full((1, k_dim), jnp.bfloat16(2.0 ** -123))  # a_e=-125, ea=-122
+    w_np = np.zeros((1, k_dim, n_dim), dtype=np.float32)
+    w_np[0, :, 0] = 128.0  # live col: w_e=+5, ew=+8 -> fast dot = 2^-108 != 0
+    w_np[0, :, 1] = 2.0 ** -124  # dead col: triggers row_pass failure
+    w_ekn = jnp.asarray(w_np, jnp.bfloat16)
+    w_main, fbmx, desc, colfb = _colfb_prep(w_ekn, packed=True)
+    se = jnp.array([0], dtype=jnp.int32)
+    gs = jnp.array([1], dtype=jnp.int32)
+    n_valid = jnp.int32(1)
+    kw = dict(n_dim=n_dim, packed=True, use_pallas=False, out_bf16=False)
+    ref = PM.certisum_mxfp4_gmm_jax(a_bf16, w_main, desc, fbmx, se, gs, n_valid, **kw)
+    got = PM.certisum_mxfp4_gmm_jax(
+        a_bf16, w_main, desc, fbmx, se, gs, n_valid, colfb=colfb, **kw
+    )
+    # Fallback flushes col 0 to +0.0; colfb must match bit-for-bit.
+    assert float(np.asarray(ref)[0, 0]) == 0.0
+    np.testing.assert_array_equal(_i32(got), _i32(ref))
+
+
+def test_certisum_elem_pass_ea_boundaries():
+    """Verify exact lower (-119/-120) and K-scaled upper (EA_MAX/EA_MAX+1) bounds."""
+    # Lower boundary: ea=-119 passes, ea=-120 fails (with a_e=-122, w_e=ew=+5).
+    assert _synth_elem_pass(a_e=-122, ea=-119, w_e=5, ew=5)
+    assert not _synth_elem_pass(a_e=-122, ea=-120, w_e=5, ew=5)
+
+    # Upper boundary: EA_MAX = 100 - ceil(log2(K / 2048)) for K > 2048, else 100.
+    for k_dim, ea_max in ((256, 100), (2048, 100), (2049, 99), (4096, 99), (8192, 98)):
+        # Pick a_e = ea_max - 2 (<= 98), w_e = ew = 0 -> na=1, nw=1, all other checks pass.
+        a_e = ea_max - 2
+        assert _synth_elem_pass(a_e=a_e, ea=ea_max, w_e=0, ew=0, k_dim=k_dim), (
+            f"Expected PASS at K={k_dim}, ea={ea_max}"
+        )
+        assert not _synth_elem_pass(a_e=a_e, ea=ea_max + 1, w_e=0, ew=0, k_dim=k_dim), (
+            f"Expected FAIL at K={k_dim}, ea={ea_max + 1}"
+        )
+
