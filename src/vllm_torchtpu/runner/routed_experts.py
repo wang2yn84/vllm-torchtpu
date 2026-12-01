@@ -37,6 +37,7 @@ from vllm_torchtpu.distributed.aux_output_connector import (
     num_rejected_rows,
     use_capturer,
 )
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.routed_experts_capturer import (
     HostSnapshot,
@@ -233,6 +234,20 @@ class RoutedExpertsCapture:
     ) -> None:
         _reject_uncapturable_layers(model)
         moe_layer_ids = _moe_layer_ids(model)
+        placed_slot_tables: dict[int, torch.Tensor] = {}
+        for module in model.modules():
+            if isinstance(module, MoERunner):
+                routed = getattr(module, "routed_experts", None)
+                table = (
+                    expert_placement.physical_to_logical_slot_table(routed)
+                    if routed is not None
+                    else None
+                )
+                if table is not None:
+                    # Each MoE layer writes the table column of its own `layer_id`.
+                    placed_slot_tables[module.layer_id] = torch.tensor(
+                        table, dtype=torch.long
+                    )
         num_gathered_dp_ranks, gathered_rows_index = _gathered_dp_rows(model)
         self._connector = get_aux_output_connector(model, vllm_config, kv_cache_config)
         # Every rank runs the same compiled forward, but vLLM's connector takes
@@ -244,6 +259,7 @@ class RoutedExpertsCapture:
             copies_to_host=get_tp_group().is_first_rank,
             num_gathered_dp_ranks=num_gathered_dp_ranks,
             gathered_rows_index=gathered_rows_index,
+            placed_slot_tables=placed_slot_tables,
         )
         # `hbm_reserve_bytes` sizes the tables from the config before the
         # capturer exists, so a row format vLLM changes must fail here.

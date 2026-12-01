@@ -48,6 +48,7 @@ class HostSnapshot:
         num_tokens: int,
         shape_per_token: tuple[int, int],
         dtype: torch.dtype,
+        placed_slot_tables: dict[int, torch.Tensor] | None = None,
     ) -> None:
         num_copied = sum(copy.num_tokens for copy in forward_copies)
         # vLLM's connector slices each request's rows by its scheduled tokens
@@ -57,6 +58,7 @@ class HostSnapshot:
             f"{num_tokens} tokens"
         )
         self._forward_copies = forward_copies
+        self._placed_slot_tables = dict(placed_slot_tables) if placed_slot_tables else {}
         # Recorded now, after every copy of this step has started, so it
         # covers them all and none of the next step's work.
         self._copies_done_event = TpuEvent()
@@ -75,6 +77,13 @@ class HostSnapshot:
                 copy.host_table[: copy.num_tokens] for copy in self._forward_copies
             ]
             torch.cat(parts, out=self.rows)
+        # Remap placed physical slot IDs -> checkpoint logical expert IDs on host CPU.
+        # Clear `_placed_slot_tables` afterward so a second `wait()` is idempotent.
+        for col_idx, slot_table in self._placed_slot_tables.items():
+            self.rows[:, col_idx, :] = slot_table[
+                self.rows[:, col_idx, :].long()
+            ].to(self.rows.dtype)
+        self._placed_slot_tables = {}
         # Releases the forwards' tables on the device.
         self._forward_copies = []
 
@@ -103,6 +112,7 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         copies_to_host: bool,
         num_gathered_dp_ranks: int,
         gathered_rows_index: int,
+        placed_slot_tables: dict[int, torch.Tensor] | None = None,
     ) -> None:
         """
         Args:
@@ -144,6 +154,7 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         # Copies of this step's forwards, in the order they ran.
         self._step_copies: list[_ForwardCopy] = []
         self._latest_snapshot: HostSnapshot | None = None
+        self._placed_slot_tables = placed_slot_tables or {}
 
     def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
         if layer_id == self._first_moe_layer_id:
@@ -250,7 +261,11 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         that wait.
         """
         self._latest_snapshot = HostSnapshot(
-            self._step_copies, num_tokens, self.shape_per_token, self.output_dtype
+            self._step_copies,
+            num_tokens,
+            self.shape_per_token,
+            self.output_dtype,
+            placed_slot_tables=self._placed_slot_tables,
         )
         self._step_copies = []
         return self._latest_snapshot.rows

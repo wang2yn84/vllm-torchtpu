@@ -61,6 +61,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -385,7 +386,14 @@ def _router_tensors(runner) -> list[tuple[str, torch.Tensor]]:
     for one indexed by expert along dim 0, "ids" for one holding expert ids."""
     layer = runner.routed_experts
     gate = runner.gate
-    tensors = [("rows", gate.weight)]
+    gate_weight_kind = (
+        "cols"
+        if getattr(gate, WEIGHT_FLIPPED_ATTR, False)
+        and gate.weight.ndim == 2
+        and gate.weight.shape[1] == layer.global_num_experts
+        else "rows"
+    )
+    tensors = [(gate_weight_kind, gate.weight)]
     if getattr(gate, "bias", None) is not None:
         tensors.append(("rows", gate.bias))
     if layer.e_score_correction_bias is not None:
@@ -404,13 +412,56 @@ def _router_tensors(runner) -> list[tuple[str, torch.Tensor]]:
             "which renumbering its experts does not cover"
         )
     experts = layer.global_num_experts
-    shapes = [tuple(t.shape) for kind, t in tensors if kind == "rows"]
-    if any(shape[0] != experts for shape in shapes):
+    row_shapes = [tuple(t.shape) for kind, t in tensors if kind == "rows"]
+    col_shapes = [tuple(t.shape) for kind, t in tensors if kind == "cols"]
+    if any(shape[0] != experts for shape in row_shapes) or any(
+        len(shape) < 2 or shape[1] != experts for shape in col_shapes
+    ):
         raise ValueError(
-            f"expert placement: {layer.layer_name}'s router tensors {shapes} "
-            f"are not all indexed by its {experts} experts"
+            f"expert placement: {layer.layer_name}'s router tensors "
+            f"{row_shapes + col_shapes} are not all indexed by its {experts} experts"
         )
     return tensors
+
+
+def reset_router_renumbering(
+    model: torch.nn.Module,
+    updated_keys: set[str] | None = None,
+) -> int:
+    """Clear ROUTER_RENUMBERED_ATTR on placed MoE layers whose logical routers reloaded."""
+    param_names: dict[int, str] | None = None
+    if updated_keys is not None:
+        param_names = {id(p): name for name, p in model.named_parameters()}
+    cleared = 0
+    for module in model.modules():
+        layer = getattr(module, "routed_experts", None)
+        if layer is None or expert_order(layer) is None:
+            continue
+        if param_names is not None:
+            gate = getattr(module, "gate", None)
+            gw = getattr(gate, "weight", None)
+            if gw is None or param_names.get(id(gw)) not in updated_keys:
+                continue
+        setattr(layer, ROUTER_RENUMBERED_ATTR, False)
+        cleared += 1
+    return cleared
+
+
+def repermute_placed_routers_after_sync(
+    model: torch.nn.Module,
+    updated_keys: set[str] | None = None,
+) -> int:
+    """Re-permute placed routers after direct online RL sync (handles [E,H], (k,n) [H,E], & partial syncs)."""
+    cleared = reset_router_renumbering(model, updated_keys=updated_keys)
+    if cleared:
+        permute_routers(model)
+    return cleared
+
+
+def physical_to_logical_slot_table(layer: torch.nn.Module) -> list[int] | None:
+    """Return `slot_order` mapping placed physical slot index -> checkpoint logical expert ID."""
+    order = expert_order(layer)
+    return list(order) if order is not None else None
 
 
 def permute_routers(model: torch.nn.Module) -> None:
@@ -438,7 +489,12 @@ def permute_routers(model: torch.nn.Module) -> None:
         slots[rows] = torch.arange(len(order))
         for kind, tensor in tensors:
             host = tensor.data.to("cpu")
-            permuted = host[rows] if kind == "rows" else slots[host.long()]
+            if kind == "rows":
+                permuted = host[rows]
+            elif kind == "cols":
+                permuted = host[:, rows]
+            else:
+                permuted = slots[host.long()]
             # One whole-tensor copy: slice writes into a device tensor leak on
             # this backend (see _HostStagedParams in the DeepSeek-V4 model).
             tensor.data.copy_(permuted.to(host.dtype))
