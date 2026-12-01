@@ -120,6 +120,7 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    topk_weights_float32=False,
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
@@ -142,6 +143,7 @@ def _gmm_layer(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        topk_weights_float32=topk_weights_float32,
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
@@ -185,6 +187,7 @@ def _layer(
     max_tokens,
     shared_gated=True,
     routed_scale=1.0,
+    topk_weights_float32=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -208,6 +211,7 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            topk_weights_float32=topk_weights_float32,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -254,6 +258,7 @@ def _build_op(
     max_tokens: int,
     shared_gated: bool = True,
     routed_scale: float = 1.0,
+    topk_weights_float32: bool = False,
 ):
     key = (
         id(mesh),
@@ -263,6 +268,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        topk_weights_float32,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -276,6 +282,7 @@ def _build_op(
         max_tokens=max_tokens,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
+        topk_weights_float32=topk_weights_float32,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a
@@ -433,9 +440,6 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if not isinstance(qm, VllmFp8MoEMethodTPU) or not sharded_ok:
         return None
     if qm._tpu_activation_str != "silu":
-        return None
-    if qm._tpu_topk_weights_float32:
-        # The kernel rounds the top-k weights to bfloat16.
         return None
     # apply_monolithic dispatches to an armed fused EP kernel first, so arming
     # here would strip the runner's shared expert and routed scale for an op
@@ -616,6 +620,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 max_tokens,
                 shared_gated,
                 routed_scale,
+                runner._quant_method._tpu_topk_weights_float32,
             ),
         )
         for name, tensor in zip(_SHARED_BUFFERS, shared):
